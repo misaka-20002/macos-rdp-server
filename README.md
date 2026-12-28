@@ -64,7 +64,9 @@ published descriptions and hasn't been tried on it.
   for 2 seconds: the Mac locks, the session ends, and nobody can connect for 30 seconds. If the Mac can't be locked, the
   session goes on, so that the desktop isn't shown. Mirroring between displays has to be off. macOS hides Esc from the
   server while a password field has the focus. The screens go black when the session starts and show the desktop, not
-  locked, when it ends normally, so lock the Mac before you disconnect if others can reach it.
+  locked, when it ends normally. With `--lock-on-disconnect` ("Lock the Mac afterwards" in the settings) the Mac locks
+  first, as Windows does, and the next session starts at the lock screen, which wants the Mac's password. Try that once
+  while you are at the Mac.
 - **Extend**: the same without the black screens. This is the default.
 - **Mirror**: the session shows the Mac's own screen.
 
@@ -120,7 +122,7 @@ like. It allows the app to use the keyboard and mouse and to start at login, and
 | `Mode` | `control`, `extend` or `mirror` |
 | `SignIn` | `kerberos` or `password` |
 | `AllowedUser`, `OtherNames`, `DomainController`, `UserName` | Text, as in the settings; empty text means the default |
-| `MultipleMonitors`, `Clipboard`, `Drives`, `Camera`, `Microphone`, `SecurityKeys` | `true` or `false` |
+| `LockOnDisconnect` (with `Mode` `control`), `MultipleMonitors`, `Clipboard`, `Drives`, `Camera`, `Microphone`, `SecurityKeys` | `true` or `false` |
 
 The settings app shows these greyed out, and the server doesn't start with other values, or with a value that it doesn't
 understand. They take effect when the server starts. The person at the Mac still has to allow screen recording, because

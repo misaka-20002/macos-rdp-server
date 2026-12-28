@@ -273,7 +273,10 @@ MACRDP_TCP_DROP_SECS=10   # config TCP_DROP_SECS: drop an RDP connection after
                           #   virtual display the client sees (no Ctrl+Alt+G).
                           #   Reuses the Ctrl+Alt+G gather machinery. Config:
                           #   RESTORE_WINDOWS_ON_DISCONNECT. macOS-only.
---lock-on-disconnect      # EXPERIMENTAL. Lock the local macOS session when the last
+--lock-on-disconnect      # EXPERIMENTAL. With --blank-mac-while-connected: lock the
+                          #   Mac at the end of the session, before its screens show
+                          #   anything. The next session starts at the lock screen.
+                          #   The rest is about the other modes. Lock the local macOS session when the last
                           #   RDP client genuinely disconnects (opt-in; needs
                           #   --detach-primary/--capture-primary/--shield-primary).
                           #   Fires via `open ScreenSaverEngine.app` after the

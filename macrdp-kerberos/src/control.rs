@@ -18,6 +18,7 @@
 //! focus, so Esc isn't seen then.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -32,11 +33,32 @@ const HOLD: Duration = Duration::from_secs(2);
 const REFUSE: Duration = Duration::from_secs(30);
 
 static DISCONNECT: OnceLock<ErrorInfoDisconnectHandle> = OnceLock::new();
+static LOCK_AT_END: AtomicBool = AtomicBool::new(false);
 static REFUSE_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// What ends the session when the Mac is taken back. Set once the server exists.
 pub fn set_disconnect(handle: ErrorInfoDisconnectHandle) {
     let _ = DISCONNECT.set(handle);
+}
+
+/// `--lock-on-disconnect` with black screens.
+pub fn set_lock_at_end() {
+    LOCK_AT_END.store(true, Ordering::Relaxed);
+}
+
+/// Lock the Mac while its screens are still black, as Windows stays locked
+/// after a remote session, so the desktop is never shown in between. True if
+/// it is locked, false also when that isn't asked for.
+pub fn lock_at_end() -> bool {
+    LOCK_AT_END.load(Ordering::Relaxed) && lock()
+}
+
+#[cfg(target_os = "macos")]
+use macos::lock;
+
+#[cfg(not(target_os = "macos"))]
+fn lock() -> bool {
+    false
 }
 
 fn refusing(now: Instant) -> bool {
@@ -323,19 +345,28 @@ mod macos {
         Some(tap)
     }
 
+    /// Lock the Mac and wait until it is. False if it doesn't.
+    pub(super) fn lock() -> bool {
+        if virtual_display::screen_is_locked() == Some(true) {
+            return true;
+        }
+        crate::input::lock_screen();
+        let deadline = Instant::now() + LOCK_TIMEOUT;
+        while virtual_display::screen_is_locked() != Some(true) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        true
+    }
+
     /// Lock the Mac, and only if that worked end the session.
     fn take_back() -> bool {
         tracing::info!("Esc was held on the Mac: locking it and ending the session");
-        if virtual_display::screen_is_locked() != Some(true) {
-            crate::input::lock_screen();
-            let deadline = Instant::now() + LOCK_TIMEOUT;
-            while virtual_display::screen_is_locked() != Some(true) {
-                if Instant::now() >= deadline {
-                    tracing::error!("the Mac didn't lock, so the session goes on");
-                    return false;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
+        if !lock() {
+            tracing::error!("the Mac didn't lock, so the session goes on");
+            return false;
         }
         *REFUSE_UNTIL.lock().unwrap_or_else(PoisonError::into_inner) =
             Some(Instant::now() + REFUSE);

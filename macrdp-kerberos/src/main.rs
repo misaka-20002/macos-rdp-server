@@ -516,7 +516,11 @@ struct Args {
     #[arg(long, requires = "main_display_while_connected")]
     blank_mac_while_connected: bool,
 
-    /// Lock the local macOS session when the last RDP client genuinely
+    /// With --blank-mac-while-connected: lock the Mac when the session ends,
+    /// before its screens show anything. The next session starts at the lock
+    /// screen, which wants the Mac account's password.
+    ///
+    /// Otherwise: lock the local macOS session when the last RDP client genuinely
     /// disconnects (opt-in; only meaningful with --detach-primary/
     /// --capture-primary/--shield-primary). Fires via `open
     /// ScreenSaverEngine.app` after the existing disconnect-confirmation
@@ -2615,6 +2619,13 @@ fn spawn_primary_overlay_watcher<T: Send + 'static>(
                     // slot after a re-mode.
                     let taken = slot.lock().expect("overlay mutex poisoned").take();
                     if let Some(ovr) = taken {
+                        // (--lock-on-disconnect, black screens) Before they show anything.
+                        let locked = tokio::task::spawn_blocking(control::lock_at_end)
+                            .await
+                            .unwrap_or(false);
+                        if locked {
+                            info!(label, "the Mac is locked");
+                        }
                         // Drop runs the actual restore + emits its own
                         // success/warn logs; don't claim a result here.
                         drop(ovr);
@@ -2703,7 +2714,7 @@ fn spawn_primary_overlay_watcher<T: Send + 'static>(
                         // watcher-observed last-client-disconnect, never on server
                         // shutdown/kill. Heuristic, not a guarantee — see
                         // docs/known-quirks.md.
-                        if let Some(activity) = lock_on_disconnect.clone() {
+                        if let Some(activity) = lock_on_disconnect.clone().filter(|_| !locked) {
                             let tracker_for_lock = tracker.clone();
                             // A later disconnect supersedes this one's pending
                             // lock (it arms its own, timed from ITS edge).
@@ -3939,7 +3950,9 @@ async fn async_main() -> Result<()> {
              --shield-primary (it needs the headless session watcher); ignoring"
         );
     }
-    if args.lock_on_disconnect {
+    if args.lock_on_disconnect && args.blank_mac_while_connected {
+        control::set_lock_at_end();
+    } else if args.lock_on_disconnect {
         match screen_lock_delay_is_immediate() {
             Some(false) => warn!(
                 "--lock-on-disconnect is set, but this account's \"require \

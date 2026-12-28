@@ -36,7 +36,8 @@ const TEXTS: [(&str, &str); 4] = [
 ];
 
 /// On/off keys, and the argument that is there when the key is `.1`.
-const SWITCHES: [(&str, bool, &str); 7] = [
+const SWITCHES: [(&str, bool, &str); 8] = [
+    ("LockOnDisconnect", true, "--lock-on-disconnect"),
     ("MultipleMonitors", true, "--multi-monitor"),
     ("Clipboard", false, "--no-clipboard"),
     ("Drives", true, "--enable-drive-redirection"),
@@ -122,6 +123,7 @@ pub fn apply(policy: &Policy, lines: Vec<String>) -> Result<Vec<String>> {
                 "--virtual-display",
                 "--main-display-while-connected",
                 "--blank-mac-while-connected",
+                "--lock-on-disconnect",
                 "--multi-monitor",
                 "--restore-windows-on-disconnect",
                 "--width",
@@ -155,6 +157,7 @@ pub fn apply(policy: &Policy, lines: Vec<String>) -> Result<Vec<String>> {
     }
     if text(policy, MODE)? == Some("mirror") {
         lines.remove("--multi-monitor");
+        lines.remove("--lock-on-disconnect");
     }
     Ok(lines.0)
 }

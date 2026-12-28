@@ -226,6 +226,12 @@ struct SettingsView: View {
             .pickerStyle(.segmented)
             .disabled(server.managed.contains("Mode"))
             Text(modeDetail).font(.callout).foregroundStyle(.secondary)
+            if server.draft.mode == .control {
+                flag("--lock-on-disconnect", L("断开后锁定 Mac", "Lock the Mac afterwards"),
+                     L("像 Windows 一样。下次连接后，要在锁屏上输入 Mac 的密码。",
+                       "As Windows does. The next session starts at the lock screen, which wants the Mac's password."))
+                    .disabled(server.managed.contains("LockOnDisconnect"))
+            }
             if server.draft.ownDisplay {
                 Picker(L("缩放", "Scaling"), selection: $server.draft.scaling) {
                     Text(L("自动", "Automatic")).tag(Settings.Scaling.fit)

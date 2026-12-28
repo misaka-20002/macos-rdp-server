@@ -1600,6 +1600,8 @@ mod macos {
         left_down: bool,
         right_down: bool,
         middle_down: bool,
+        /// The back and forward buttons.
+        side_down: [bool; 2],
         mods: ModifierState,
         // `None` → use CGDisplay::main() bounds; `Some(id)` → look up
         // that specific display. Re-queried (through a short TTL cache —
@@ -1754,6 +1756,7 @@ mod macos {
                 left_down: false,
                 right_down: false,
                 middle_down: false,
+                side_down: [false; 2],
                 mods: ModifierState::default(),
                 target_display_id,
                 active_monitors: std::sync::Arc::default(),
@@ -1991,6 +1994,13 @@ mod macos {
             }
             if rel_middle {
                 self.button(CGMouseButton::Center, false);
+            }
+            if trigger == super::ResyncTrigger::ConnectionEdge {
+                for side in 0..self.side_down.len() {
+                    if self.side_down[side] {
+                        self.side_button(side, false);
+                    }
+                }
             }
 
             // Keys whose key-up never came, posted with the modifier flags
@@ -2737,8 +2747,32 @@ mod macos {
                 MouseButton::Left => self.button(CGMouseButton::Left, pressed),
                 MouseButton::Right => self.button(CGMouseButton::Right, pressed),
                 MouseButton::Middle => self.button(CGMouseButton::Center, pressed),
-                _ => trace!(?button, pressed, "extra mouse buttons not implemented"),
+                MouseButton::X1 => self.side_button(0, pressed),
+                MouseButton::X2 => self.side_button(1, pressed),
+                _ => trace!(?button, pressed, "mouse button not implemented"),
             }
+        }
+
+        /// Back (0) or forward (1), which macOS numbers 3 and 4.
+        fn side_button(&mut self, side: usize, down: bool) {
+            self.side_down[side] = down;
+            let kind = if down {
+                CGEventType::OtherMouseDown
+            } else {
+                CGEventType::OtherMouseUp
+            };
+            let at = CGPoint::new(self.last_x, self.last_y);
+            // The type of the button has no name for these; the number says it.
+            let Ok(ev) =
+                CGEvent::new_mouse_event(self.source.clone(), kind, at, CGMouseButton::Center)
+            else {
+                warn!("CGEvent mouse button create failed");
+                return;
+            };
+            ev.set_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER, 3 + side as i64);
+            ev.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, 1);
+            ev.set_flags(self.mouse_flags(false));
+            ev.post(CGEventTapLocation::HID);
         }
 
         /// --multi-monitor: the global point for desktop `(x, y)` on the
