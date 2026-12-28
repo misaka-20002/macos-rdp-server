@@ -171,6 +171,14 @@ impl ServerProperties {
     }
 }
 
+impl ServerProperties {
+    /// Whether the client may ask for this service: the primary one or an additional one.
+    pub(crate) fn serves(&self, sname: &PrincipalName) -> bool {
+        same_service(&self.service_name, sname)
+            || self.additional_service_keys.iter().any(|(spn, _)| same_service(spn, sname))
+    }
+}
+
 /// Compares service principals by name components, ignoring ASCII case as Active Directory does: the ticket carries
 /// the host name in the case that the user typed.
 fn same_service(expected: &PrincipalName, actual: &PrincipalName) -> bool {

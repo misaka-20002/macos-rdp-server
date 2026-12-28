@@ -134,7 +134,8 @@ final class Server: ObservableObject {
     /// Ask the server's own program, which reads the key file as the server does.
     nonisolated static func check(_ settings: Settings, _ keytab: URL) -> SignIn {
         let (_, output) = runWithCode(Paths.app.appendingPathComponent("Contents/MacOS/macrdp").path,
-                                      ["--check-sign-in", keytab.path, settings.allowedUser, settings.domainController])
+                                      ["--check-sign-in", keytab.path, settings.allowedUser, settings.domainController,
+                                       settings.otherNames])
         return (try? JSONDecoder().decode(SignIn.self, from: Data(output.utf8))) ?? SignIn(error: "macrdp --check-sign-in")
     }
 
@@ -171,6 +172,7 @@ final class Server: ObservableObject {
 
     var signInChanged: Bool {
         hasNewKeytab || draft.allowedUser != saved.allowedUser || draft.domainController != saved.domainController
+            || draft.otherNames != saved.otherNames
     }
 
     nonisolated static func look() -> Status {
@@ -214,6 +216,7 @@ final class Server: ObservableObject {
     func apply() async -> Outcome {
         busy = true
         defer { busy = false }
+        draft.tidy()
         let before = saved, signIn = signInChanged, newKeytab = hasNewKeytab
         if signIn {
             let settings = draft, keytab = newKeytab ? Paths.newKeytab : Paths.keytab

@@ -243,26 +243,34 @@ fn load(keytab: &Path, user: Option<&str>) -> Result<(ServiceKey, AllowedUser)> 
     Ok((service, allowed))
 }
 
-pub fn auth_from_keytab(keytab: &Path, user: Option<&str>, kdc: Option<&str>) -> Result<KerberosAuth> {
+pub fn auth_from_keytab(
+    keytab: &Path,
+    user: Option<&str>,
+    names: &[String],
+    kdc: Option<&str>,
+) -> Result<KerberosAuth> {
     let (service, allowed) = load(keytab, user)?;
     info!(
         service = %format!("{SERVICE}/{}@{}", service.host, service.realm),
         kvno = service.kvno,
+        other_names = names.join(","),
         %allowed,
         "Kerberos logon enabled; password logons are refused"
     );
-    build_auth(&service, allowed, kdc)
+    build_auth(&service, allowed, names, kdc)
 }
 
-/// The settings app runs this program with `<this> <keytab> <allowed user or ""> <domain controller or "">`.
+/// The settings app runs this program with `<this> <keytab> <allowed user or ""> <domain controller or "">
+/// <other names or "">`.
 pub const CHECK_ARG: &str = "--check-sign-in";
 
 /// Check these settings as the server would and print, as JSON, what they mean (never the key) or what is wrong.
 pub fn run_check(mut args: impl Iterator<Item = String>) -> i32 {
     let mut next = || args.next().filter(|arg| !arg.is_empty());
-    let (keytab, user, kdc) = (next().unwrap_or_default(), next(), next());
+    let (keytab, user, kdc, names) = (next().unwrap_or_default(), next(), next(), next());
+    let names: Vec<String> = names.iter().flat_map(|names| names.split(',')).map(str::to_owned).collect();
     let checked = load(Path::new(&keytab), user.as_deref()).and_then(|(service, allowed)| {
-        build_auth(&service, allowed.clone(), kdc.as_deref())?;
+        build_auth(&service, allowed.clone(), &names, kdc.as_deref())?;
         Ok(serde_json::json!({
             "host": service.host,
             "realm": service.realm,
@@ -275,7 +283,7 @@ pub fn run_check(mut args: impl Iterator<Item = String>) -> i32 {
     i32::from(failed)
 }
 
-fn build_auth(service: &ServiceKey, allowed: AllowedUser, kdc: Option<&str>) -> Result<KerberosAuth> {
+fn build_auth(service: &ServiceKey, allowed: AllowedUser, names: &[String], kdc: Option<&str>) -> Result<KerberosAuth> {
     let kdc = kdc
         .map(|kdc| {
             let kdc = if kdc.contains("://") { kdc.to_owned() } else { format!("tcp://{kdc}:88") };
@@ -288,7 +296,7 @@ fn build_auth(service: &ServiceKey, allowed: AllowedUser, kdc: Option<&str>) -> 
         key: service.key.to_vec().into(),
         key_enctype: CipherSuite::Aes256CtsHmacSha196,
     };
-    let properties = ServerProperties::new(
+    let mut properties = ServerProperties::new(
         &[SERVICE, &service.host],
         Some(CredentialsBuffers::Keytab(identity)),
         MAX_TIME_SKEW,
@@ -297,6 +305,15 @@ fn build_auth(service: &ServiceKey, allowed: AllowedUser, kdc: Option<&str>) -> 
         Arc::new(Mutex::new(Default::default())),
     )
     .map_err(|e| anyhow!("Kerberos server properties: {e}"))?;
+    for name in names {
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b)) {
+            bail!("--kerberos-names: \"{name}\" is not a host name");
+        }
+        // The SPNs of one AD account share its key.
+        properties
+            .add_service_key(&[SERVICE, name], service.key.to_vec().into())
+            .map_err(|e| anyhow!("--kerberos-names {name}: {e}"))?;
+    }
     Ok(KerberosAuth {
         config: KerberosServerConfig {
             kerberos_config: KerberosConfig::new(KdcResolution::KdcUrl(kdc), service.host.clone()),
@@ -324,7 +341,7 @@ pub fn test_auth(host: &str, realm: &str, key: &[u8], user: &str, kdc: &str) -> 
         key: Zeroizing::new(key.to_vec()),
         kvno: 1,
     };
-    build_auth(&service, AllowedUser::parse(&format!("{user}@{realm}"))?, Some(kdc))
+    build_auth(&service, AllowedUser::parse(&format!("{user}@{realm}"))?, &[], Some(kdc))
 }
 
 #[cfg(test)]

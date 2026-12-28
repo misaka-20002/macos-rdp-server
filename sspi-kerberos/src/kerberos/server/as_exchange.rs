@@ -34,7 +34,7 @@ pub(crate) async fn request_tgt(
     tgt_req: &TgtReq,
     yield_point: &mut YieldPointLocal,
 ) -> Result<Ticket> {
-    let service_name = &server
+    let properties = server
         .server
         .as_ref()
         .ok_or_else(|| {
@@ -42,17 +42,16 @@ pub(crate) async fn request_tgt(
                 ErrorKind::InvalidHandle,
                 "Kerberos server properties are not initialized",
             )
-        })?
-        .service_name;
+        })?;
     // [6.2.  Principal Names](https://www.rfc-editor.org/rfc/rfc4120#section-6.2)
     // Only the components identify the service, `name-type` is a hint.
     // MIT-based clients such as FreeRDP send `NT-SRV-HST` while the acceptor is configured with `NT-SRV-INST`.
-    if !super::same_service(service_name, &tgt_req.server_name.0) {
+    if !properties.serves(&tgt_req.server_name.0) {
         return Err(Error::new(
             ErrorKind::InvalidToken,
             format!(
                 "invalid ticket service name ({:?}): Kerberos server is configured for {:?}",
-                tgt_req.server_name.0, service_name
+                tgt_req.server_name.0, properties.service_name
             ),
         ));
     }
@@ -179,6 +178,10 @@ pub(crate) async fn request_tgt(
         )
     })?;
     let (session_key, _) = session_key_extractor.session_key(&as_rep)?;
+    // From here on the client's ticket is encrypted with this key, whichever of the service's names it carries.
+    for (_, key) in &mut server_props.additional_service_keys {
+        *key = session_key.key.expose_secret().to_vec().into();
+    }
     server_props.ticket_decryption_key = Some(session_key.key);
 
     Ok(as_rep.0.ticket.0)

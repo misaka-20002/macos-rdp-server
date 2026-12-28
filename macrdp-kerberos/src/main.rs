@@ -317,6 +317,12 @@ struct Args {
     #[arg(long, requires = "kerberos_keytab")]
     kerberos_user: Option<String>,
 
+    /// More names that clients may connect to, separated by commas, besides the
+    /// one in the --kerberos-keytab. Each needs its TERMSRV/<name> SPN on the
+    /// same AD account, whose key they share.
+    #[arg(long, requires = "kerberos_keytab", value_delimiter = ',')]
+    kerberos_names: Vec<String>,
+
     /// Domain controller for --kerberos-keytab (host name, IP address or
     /// tcp://host:port). Defaults to the ones found in DNS.
     #[arg(long, requires = "kerberos_keytab")]
@@ -4000,7 +4006,7 @@ async fn async_main() -> Result<()> {
     let kerberos = args
         .kerberos_keytab
         .as_deref()
-        .map(|keytab| kerberos::auth_from_keytab(keytab, args.kerberos_user.as_deref(), args.kerberos_kdc.as_deref()))
+        .map(|keytab| kerberos::auth_from_keytab(keytab, args.kerberos_user.as_deref(), &args.kerberos_names, args.kerberos_kdc.as_deref()))
         .transpose()?;
     // Only the Keychain and a password file can change while we wait; the
     // terminal prompt and --password are one-shot, so they never wait.

@@ -33,6 +33,11 @@ enum Test {
         precondition(!settings["--security-key"])
         settings.allowedUser = "someone@EXAMPLE.COM"
         precondition(settings.value("--kerberos-user") == "someone@EXAMPLE.COM")
+        settings.otherNames = "mac, mac.example.com，"
+        settings.tidy()
+        precondition(settings.value("--kerberos-names") == "mac,mac.example.com")
+        settings.otherNames = ""
+        precondition(settings.value("--kerberos-names") == nil)
         settings.allowedUser = ""
         precondition(settings.value("--kerberos-user") == nil)
         // Arguments without a switch here survive.

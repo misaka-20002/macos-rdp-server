@@ -65,6 +65,17 @@ struct Settings: Equatable {
         set { set("--kerberos-user", newValue.isEmpty ? nil : newValue) }
     }
 
+    /// Besides the one in the keytab, separated by commas.
+    var otherNames: String {
+        get { value("--kerberos-names") ?? "" }
+        set { set("--kerberos-names", newValue.isEmpty ? nil : newValue) }
+    }
+
+    /// The names as the server reads them; while someone types, they stay as typed.
+    mutating func tidy() {
+        otherNames = otherNames.split { ",， ".contains($0) }.joined(separator: ",")
+    }
+
     /// Empty finds it in DNS.
     var domainController: String {
         get { value("--kerberos-kdc") ?? "" }

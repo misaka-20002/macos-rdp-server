@@ -130,6 +130,8 @@ struct SettingsView: View {
                 Label(error, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
             }
             LabeledContent(L("连接时用的名字", "Connect to")) { Text(now?.host ?? "–").textSelection(.enabled) }
+            TextField(L("其他名字", "Other names"), text: $server.draft.otherNames,
+                      prompt: Text(L("可选，用逗号隔开，要先加到 AD", "Optional, separated by commas; add them to AD first")))
             TextField(L("允许登录的账号", "Allowed account"), text: $server.draft.allowedUser,
                       prompt: Text(server.saved.allowedUser.isEmpty ? now?.allowed ?? "" : L("这台 Mac 关联的账号", "The account linked to this Mac")))
             TextField(L("域控制器", "Domain controller"), text: $server.draft.domainController,

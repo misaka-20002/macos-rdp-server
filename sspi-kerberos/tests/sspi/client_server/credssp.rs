@@ -221,6 +221,7 @@ impl KeytabLogon {
             key_password,
             client_mode,
             spn_host,
+            false,
         )
     }
 
@@ -230,6 +231,7 @@ impl KeytabLogon {
         key_password: &str,
         client_mode: Option<ClientMode>,
         spn_host: fn(&str) -> String,
+        also_target: bool,
     ) -> Self {
         let KrbEnvironment {
             realm,
@@ -272,7 +274,7 @@ impl KeytabLogon {
             )
         };
         let service = format!("TERMSRV/{}", spn_host(&host));
-        let server_config = KerberosServerConfig {
+        let mut server_config = KerberosServerConfig {
             kerberos_config: config(SERVER_COMPUTER_NAME),
             server_properties: ServerProperties::new(
                 &["TERMSRV", &spn_host(&host)],
@@ -287,6 +289,12 @@ impl KeytabLogon {
             )
             .unwrap(),
         };
+        if also_target {
+            server_config
+                .server_properties
+                .add_service_key(&["TERMSRV", &host], key.to_vec().into())
+                .unwrap();
+        }
         let seen_principals = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&seen_principals);
         let authorizer = KerberosAuthorizer::new(move |principal| {
@@ -376,7 +384,7 @@ fn a_keytab_server_accepts_the_authorized_kerberos_client() {
 
 #[test]
 fn a_keytab_server_accepts_remote_credential_guard_without_a_password() {
-    let mut logon = KeytabLogon::with_mode(CredSspMode::RemoteGuard, true, SERVICE_PASSWORD, None, str::to_owned);
+    let mut logon = KeytabLogon::with_mode(CredSspMode::RemoteGuard, true, SERVICE_PASSWORD, None, str::to_owned, false);
 
     let identity = logon.run().unwrap();
 
@@ -387,7 +395,7 @@ fn a_keytab_server_accepts_remote_credential_guard_without_a_password() {
 
 #[test]
 fn a_keytab_server_refuses_remote_credential_guard_of_another_user() {
-    let mut logon = KeytabLogon::with_mode(CredSspMode::RemoteGuard, false, SERVICE_PASSWORD, None, str::to_owned);
+    let mut logon = KeytabLogon::with_mode(CredSspMode::RemoteGuard, false, SERVICE_PASSWORD, None, str::to_owned, false);
 
     assert_eq!(logon.run().unwrap_err(), ErrorKind::LogonDenied);
 }
@@ -397,6 +405,19 @@ fn a_keytab_server_ignores_the_case_of_the_host_name() {
     let mut logon = KeytabLogon::new(true, SERVICE_PASSWORD, None, str::to_ascii_uppercase);
 
     logon.run().unwrap();
+}
+
+/// Several names of one service account share its key; the client's ticket names the one that the user typed.
+#[test]
+fn a_keytab_server_answers_to_its_additional_names_only() {
+    let old_name = |_: &str| "old-name.example.com".to_owned();
+    for mode in [CredSspMode::WithCredentials, CredSspMode::RemoteGuard] {
+        let logon = |also_target| KeytabLogon::with_mode(mode, true, SERVICE_PASSWORD, None, old_name, also_target);
+        logon(true).run().unwrap();
+        assert!(logon(false).run().is_err());
+    }
+    let mut logon = KeytabLogon::with_mode(CredSspMode::WithCredentials, true, SERVICE_PASSWORD, None, old_name, true);
+    send_kerberos_without_spnego(&mut logon).unwrap();
 }
 
 #[test]

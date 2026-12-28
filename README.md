@@ -48,7 +48,8 @@ Opening the app shows its settings, which also sit in the menu bar while the ser
 described here, starting and stopping, and what macOS has yet to allow. They are saved as the server's arguments in
 `~/Library/Application Support/macOS RDP Server/arguments`, which `start.sh` reads.
 
-The keytab, the allowed account and the domain controller can be changed there too. New ones are checked first, and
+The keytab, the allowed account, the domain controller and more names to connect to can be changed there too. Another
+name needs a DNS record and `setspn -S TERMSRV/<name> <account>` for the account of the keytab; the keytab stays. New ones are checked first, and
 the previous ones come back unless someone signs in with the new ones within 10 minutes. This only works while the
 settings app keeps running. The keytab before stays next to the new one as `macrdp.keytab.previous`.
 
