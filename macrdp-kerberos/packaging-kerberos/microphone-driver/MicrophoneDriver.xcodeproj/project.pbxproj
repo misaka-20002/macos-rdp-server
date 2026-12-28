@@ -1,0 +1,20 @@
+// !$*UTF8*$!
+{ archiveVersion = 1; classes = {}; objectVersion = 60; rootObject = C00000000000000000000001; objects = {
+C00000000000000000000020 = {isa = PBXFileReference; lastKnownFileType = sourcecode.iig; path = MicrophoneDriver.iig; sourceTree = "<group>"; };
+C00000000000000000000040 = {isa = PBXBuildFile; fileRef = C00000000000000000000020; };
+C00000000000000000000021 = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = MicrophoneDriver.cpp; sourceTree = "<group>"; };
+C00000000000000000000041 = {isa = PBXBuildFile; fileRef = C00000000000000000000021; };
+C00000000000000000000022 = {isa = PBXFileReference; lastKnownFileType = sourcecode.iig; path = MicrophoneClient.iig; sourceTree = "<group>"; };
+C00000000000000000000042 = {isa = PBXBuildFile; fileRef = C00000000000000000000022; };
+C00000000000000000000023 = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = MicrophoneClient.cpp; sourceTree = "<group>"; };
+C00000000000000000000043 = {isa = PBXBuildFile; fileRef = C00000000000000000000023; };
+C00000000000000000000001 = {isa = PBXProject; buildConfigurationList = C00000000000000000000003; compatibilityVersion = "Xcode 15.0"; mainGroup = C00000000000000000000002; targets = (C00000000000000000000010); };
+C00000000000000000000002 = {isa = PBXGroup; children = (C00000000000000000000020, C00000000000000000000021, C00000000000000000000022, C00000000000000000000023, C00000000000000000000012); sourceTree = "<group>"; };
+C00000000000000000000012 = {isa = PBXFileReference; explicitFileType = "wrapper.driver-extension"; path = MicrophoneDriver.dext; sourceTree = BUILT_PRODUCTS_DIR; };
+C00000000000000000000015 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (C00000000000000000000040, C00000000000000000000041, C00000000000000000000042, C00000000000000000000043); runOnlyForDeploymentPostprocessing = 0; };
+C00000000000000000000010 = {isa = PBXNativeTarget; name = MicrophoneDriver; productName = MicrophoneDriver; productType = "com.apple.product-type.driver-extension"; productReference = C00000000000000000000012; buildPhases = (C00000000000000000000015); buildRules = (); dependencies = (); buildConfigurationList = C00000000000000000000004; };
+C00000000000000000000003 = {isa = XCConfigurationList; buildConfigurations = (C00000000000000000000005); defaultConfigurationName = Release; };
+C00000000000000000000004 = {isa = XCConfigurationList; buildConfigurations = (C00000000000000000000006); defaultConfigurationName = Release; };
+C00000000000000000000005 = {isa = XCBuildConfiguration; name = Release; buildSettings = {ALWAYS_SEARCH_USER_PATHS = NO; }; };
+C00000000000000000000006 = {isa = XCBuildConfiguration; name = Release; buildSettings = {SDKROOT = driverkit; DRIVERKIT_DEPLOYMENT_TARGET = 24.0; PRODUCT_NAME = "$(PRODUCT_BUNDLE_IDENTIFIER)"; PRODUCT_MODULE_NAME = MicrophoneDriver; PRODUCT_BUNDLE_IDENTIFIER = "$(APP_ID).microphone"; CODE_SIGN_STYLE = Automatic; CODE_SIGN_IDENTITY = "Apple Development"; CODE_SIGN_ENTITLEMENTS = Driver.entitlements; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_FILE = Info.plist; OTHER_LDFLAGS = ("-framework", AudioDriverKit); CLANG_CXX_LANGUAGE_STANDARD = "gnu++20"; GCC_WARN_UNUSED_VARIABLE = YES; }; };
+}; }

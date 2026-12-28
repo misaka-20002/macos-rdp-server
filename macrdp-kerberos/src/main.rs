@@ -2827,6 +2827,22 @@ fn boost_thread_qos() {
     }
 }
 
+/// Open the settings app inside this app. `false` when there is none.
+#[cfg(target_os = "macos")]
+fn open_settings_app() -> bool {
+    let Some(app) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.parent()?.join("Helpers/Settings.app")))
+        .filter(|app| app.is_dir())
+    else {
+        return false;
+    };
+    std::process::Command::new("/usr/bin/open")
+        .arg(app)
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 fn main() -> Result<()> {
     // One-shot helpers exit before config, credentials, runtime or server setup.
     #[cfg(target_os = "macos")]
@@ -2841,6 +2857,13 @@ fn main() -> Result<()> {
             Some(input_source::NEXT_ARG) => std::process::exit(input_source::run_next()),
             Some(arg) if webauthn::is_native_host_arg(arg) => {
                 std::process::exit(webauthn::run_native_host())
+            }
+            // Opened from Finder: the app's settings, if it has them (packaging-kerberos/settings-app).
+            None if open_settings_app() => return Ok(()),
+            Some(system_extension::MANAGE_ARG) => {
+                let action = argv.next().unwrap_or_default();
+                let name = argv.next().unwrap_or_default();
+                std::process::exit(system_extension::manage(&action, &name));
             }
             Some(permissions::PROBE_ARG) => std::process::exit(permissions::run_probe()),
             // --multi-monitor's display arrangement (see
@@ -4854,7 +4877,9 @@ async fn async_main() -> Result<()> {
     // DVC is advertised only when the flag is set; inert (byte-identical) when off.
     let audin_factory: Option<Box<dyn ironrdp_server::AudinServerFactory>> =
         if args.enable_microphone_redirection {
-            Some(Box::new(audin::MacAudin::new()))
+            // Only our own app carries the driver; macrdp's feeds the Core Audio plug-in.
+            let driver = system_extension::install(system_extension::Extension::Microphone);
+            Some(Box::new(audin::MacAudin::new(driver)))
         } else {
             None
         };

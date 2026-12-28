@@ -1,0 +1,40 @@
+// build.sh compiles this with Settings.swift and runs it.
+import Foundation
+
+@main
+enum Test {
+    static func main() throws {
+        let text = try String(contentsOfFile: CommandLine.arguments[1], encoding: .utf8)
+        let original = Settings(text)
+        precondition(original.text == text, "an untouched file stays the same")
+        precondition(original.bitrate == 20 && original.ownDisplay && original.scaling == .fit && original.authenticator)
+
+        var settings = original
+        settings["--multi-monitor"] = false
+        precondition(!settings.lines.contains("--multi-monitor"))
+        settings["--multi-monitor"] = true
+        settings["--multi-monitor"] = true
+        precondition(Set(settings.lines) == Set(original.lines) && settings.lines.count == original.lines.count)
+
+        // Without its own display, nothing is left that the server refuses without one.
+        settings.ownDisplay = false
+        for line in settings.lines {
+            precondition(!line.contains("virtual-display") && !line.contains("main-display") && line != "--multi-monitor"
+                && !line.hasPrefix("--width") && !line.hasPrefix("--height"), line)
+        }
+        settings.ownDisplay = true
+        precondition(settings.scaling == .fit && settings.value("--width") == "2880")
+        settings.scaling = .off
+        precondition(settings.value("--virtual-display-hidpi") == nil && settings.scaling == .off)
+
+        settings.bitrate = 35
+        settings.authenticator = false
+        precondition(settings.lines.filter { $0.hasPrefix("--bitrate") } == ["--bitrate=35"])
+        precondition(!settings["--security-key"])
+        // Arguments without a switch here survive.
+        settings = Settings(" --fps=90 \n\n--stretch\n")
+        settings.bitrate = 10
+        precondition(settings.text == "--fps=90\n--stretch\n--bitrate=10\n")
+        print("settings app: ok")
+    }
+}

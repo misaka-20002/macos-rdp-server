@@ -19,21 +19,20 @@ mod wav_dump;
 use wav_dump::WavDumpSink;
 
 #[cfg(target_os = "macos")]
+mod driver_sink;
+#[cfg(target_os = "macos")]
 mod shm_sink;
 
 /// The macrdp MS-RDPEAI factory. Cross-platform; the virtual-mic sink it builds is
 /// macOS-only.
-pub struct MacAudin;
-
-impl MacAudin {
-    pub fn new() -> Self {
-        Self
-    }
+pub struct MacAudin {
+    /// The app has its own microphone driver, so the plug-in isn't fed.
+    driver: bool,
 }
 
-impl Default for MacAudin {
-    fn default() -> Self {
-        Self::new()
+impl MacAudin {
+    pub fn new(driver: bool) -> Self {
+        Self { driver }
     }
 }
 
@@ -43,6 +42,7 @@ impl AudinServerFactory for MacAudin {
         //  * `MACRDP_MIC_DUMP=1` → WAV dump under `$TMPDIR` (debug: play it back to
         //    verify the decode; the audio analogue of `MACRDP_CAMERA_DUMP`).
         //    Overrides the feed.
+        //  * with the app's own microphone driver → `DriverSink`.
         //  * otherwise (macOS) → `SharedMemSink`, feeding the "macrdp Microphone"
         //    plug-in. It creates nothing until the client negotiates the mic, so a
         //    connection that never gets that far (including an unauthenticated
@@ -56,7 +56,9 @@ impl AudinServerFactory for MacAudin {
             Some(Box::new(WavDumpSink::new()))
         } else {
             #[cfg(target_os = "macos")]
-            {
+            if self.driver {
+                Some(Box::<driver_sink::DriverSink>::default())
+            } else {
                 Some(Box::new(shm_sink::SharedMemSink::new()))
             }
             #[cfg(not(target_os = "macos"))]

@@ -1,4 +1,4 @@
-// Asks macOS to install a system extension that is inside the app (OSSystemExtensionRequest).
+// Asks macOS to install or remove a system extension that is inside the app (OSSystemExtensionRequest).
 #import <Foundation/Foundation.h>
 #import <SystemExtensions/SystemExtensions.h>
 
@@ -30,9 +30,9 @@ enum { StatusReady, StatusNeedsApproval, StatusNeedsRestart, StatusFailed };
 }
 @end
 
-/// Installs `<app's bundle ID>.<name>`. False when this program isn't an app with that extension inside.
+/// Installs or removes `<app's bundle ID>.<name>`. False when this program isn't an app with that extension inside.
 /// Otherwise `report` is called, from another thread.
-bool macrdp_install_system_extension(const char *name, MacrdpExtensionStatus report) {
+bool macrdp_request_system_extension(const char *name, bool install, MacrdpExtensionStatus report) {
     @autoreleasepool {
         NSBundle *app = NSBundle.mainBundle;
         if (app.bundleIdentifier == nil) {
@@ -57,7 +57,8 @@ bool macrdp_install_system_extension(const char *name, MacrdpExtensionStatus rep
         }
         dispatch_queue_t queue = dispatch_queue_create("macrdp.system-extension", DISPATCH_QUEUE_SERIAL);
         OSSystemExtensionRequest *request =
-            [OSSystemExtensionRequest activationRequestForExtension:identifier queue:queue];
+            install ? [OSSystemExtensionRequest activationRequestForExtension:identifier queue:queue]
+                    : [OSSystemExtensionRequest deactivationRequestForExtension:identifier queue:queue];
         request.delegate = delegate;
         [OSSystemExtensionManager.sharedManager submitRequest:request];
         return true;

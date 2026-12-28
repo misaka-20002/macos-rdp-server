@@ -1,0 +1,16 @@
+--bitrate=20
+--client-display
+--capture-nv12
+--map-ctrl-to-cmd
+--windows-shortcuts
+--webauthn
+--security-key
+--virtual-display
+--width=2880
+--height=1920
+--virtual-display-hidpi=fit
+--main-display-while-connected
+--multi-monitor
+--enable-drive-redirection
+--enable-camera-redirection
+--enable-microphone-redirection

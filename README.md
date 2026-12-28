@@ -44,16 +44,20 @@ With `--client-display`, which `start.sh` uses, the client decides the frame rat
 does not carry a refresh rate, so to state one add `alternate shell:s:fps=144` to the `.rdp` file; without it
 the rate is what the Mac's display and encoder allow at the client's resolution.
 
+Opening the app shows its settings, which also sit in the menu bar while the server runs: the switches for what is
+described here, starting and stopping, and what macOS has yet to allow. They are saved as the server's arguments in
+`~/Library/Application Support/macOS RDP Server/arguments`, which `start.sh` reads.
+
 `start.sh` also gives the session a virtual display of its own, at the client's resolution, with the largest
 scaling (up to 2x) that leaves room for 1440x900 points, on each of the client's monitors. While a
 client is connected it is the main display, with the menu bar and the Dock; the Mac's own screen stays on. With
 `--client-display` it runs at the refresh rate of the Mac's display.
 
 It also accepts the client's drives, camera and microphone, which the client has to offer (`drivestoredirect:s:*`,
-`camerastoredirect:s:*` and `audiocapturemode:i:1` in the `.rdp` file). macOS asks to allow the camera extension
-once. The microphone needs a Core Audio plug-in, installed once with an administrator's password by
-`/Applications/macOS RDP Server.app/Contents/Resources/install-audio-plugin.sh` (`--uninstall` removes it). While a
-client's microphone is in use, other accounts on the Mac can read its sound.
+`camerastoredirect:s:*` and `audiocapturemode:i:1` in the `.rdp` file). The camera and the microphone are
+extensions inside the app, which macOS asks to allow once each. Only the server can feed the microphone. Like the
+security key, its driver has Apple's development entitlements, so it runs only on Macs registered in the developer
+account that signed it.
 
 **The keytab is as good as a password. Never commit it.**
 

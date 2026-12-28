@@ -1,0 +1,19 @@
+#ifndef MicrophoneClient_h
+#define MicrophoneClient_h
+#include <Availability.h>
+#include <DriverKit/IOUserClient.iig>
+
+/// The connection of "macOS RDP Server", which sends the client's sound.
+class MicrophoneClient : public IOUserClient
+{
+public:
+    virtual bool init() override;
+    virtual void free() override;
+    virtual kern_return_t Start(IOService * provider) override;
+    virtual kern_return_t Stop(IOService * provider) override;
+    virtual kern_return_t ExternalMethod(uint64_t selector, IOUserClientMethodArguments * arguments,
+                                         const IOUserClientMethodDispatch * dispatch, OSObject * target,
+                                         void * reference) override;
+};
+
+#endif
