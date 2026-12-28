@@ -29,6 +29,7 @@ struct SettingsView: View {
         VStack(spacing: 0) {
             Form {
                 status
+                signIn
                 display
                 input
                 devices
@@ -51,7 +52,11 @@ struct SettingsView: View {
                 ? L("远程连接会断开。如果你现在是远程操作，之后要到这台 Mac 前面才能再启动。",
                     "Remote connections end. If you are connected remotely, you need to be at this Mac to start it again.")
                 : L("远程连接会断开几秒，之后可以重新连接。新设置启动不了时，会自动换回原来的设置。",
-                    "Remote connections drop for a few seconds; then connect again. If the server doesn't start with the new settings, the previous ones come back."))
+                    "Remote connections drop for a few seconds; then connect again. If the server doesn't start with the new settings, the previous ones come back.")
+                + (question == .apply && server.signInChanged
+                    ? L("你改了登录验证：10 分钟内没有人用新设置登录成功，也会自动换回。",
+                        " You changed how people sign in: if nobody signs in with the new settings within 10 minutes, the previous ones come back too.")
+                    : ""))
         }
         .alert(message ?? "", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {}
     }
@@ -76,6 +81,7 @@ struct SettingsView: View {
         switch outcome {
         case .started: break
         case .wentBack: message = L("新设置启动不了，已换回原来的设置。", "The server didn't start with the new settings. The previous ones are back.")
+        case .refused(let reason): message = L("登录验证的设置不能用，没有应用：", "These sign-in settings don't work, so nothing was applied: ") + reason
         case .failed: message = L("服务器没有启动，请看日志。", "The server didn't start. See the log.")
         }
     }
@@ -114,6 +120,53 @@ struct SettingsView: View {
         var parts = ["\(stats.width) × \(stats.height)", "\(stats.fps) fps"]
         if stats.rtt_ms > 0 { parts.append("\(stats.rtt_ms) ms") }
         return parts.joined(separator: " · ")
+    }
+
+    private var signIn: some View {
+        Section {
+            let now = server.status.signIn
+            LabeledContent(L("方式", "Method"), value: L("Active Directory（Kerberos），不收密码", "Active Directory (Kerberos), no passwords"))
+            if let error = now?.error {
+                Label(error, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            }
+            LabeledContent(L("连接时用的名字", "Connect to")) { Text(now?.host ?? "–").textSelection(.enabled) }
+            TextField(L("允许登录的账号", "Allowed account"), text: $server.draft.allowedUser,
+                      prompt: Text(server.saved.allowedUser.isEmpty ? now?.allowed ?? "" : L("这台 Mac 关联的账号", "The account linked to this Mac")))
+            TextField(L("域控制器", "Domain controller"), text: $server.draft.domainController,
+                      prompt: Text(L("自动查找", "Found automatically")))
+            LabeledContent(L("密钥文件（keytab）", "Key file (keytab)")) {
+                Text(server.hasNewKeytab ? L("新文件，待应用", "New file, not applied yet") : now?.kvno.map { L("版本 \($0)", "Version \($0)") } ?? "–")
+                Button(L("更换…", "Replace…"), action: chooseKeytab)
+            }
+            LabeledContent(L("上次登录", "Last sign-in")) {
+                if let logon = server.status.logon {
+                    Text(logon.accepted ? logon.account : logon.account + L("，被拒绝", ", refused"))
+                    Text(logon.time, format: .dateTime.month().day().hour().minute())
+                } else {
+                    Text("–")
+                }
+            }
+            LabeledContent(L("服务器证书到期", "Server certificate expires"), value: server.status.certificateEnds ?? "–")
+        } header: {
+            Text(L("登录验证", "Sign-in"))
+        } footer: {
+            if let end = server.provingUntil {
+                Text(L("新的登录设置在等第一次成功登录，\(end.formatted(date: .omitted, time: .shortened)) 前没有就换回原来的。",
+                       "Waiting for someone to sign in with the new settings. Without that, the previous ones come back at \(end.formatted(date: .omitted, time: .shortened))."))
+                    .foregroundStyle(.orange)
+            }
+        }
+    }
+
+    private func chooseKeytab() {
+        let panel = NSOpenPanel()
+        panel.message = L("选择域控制器导出的 keytab 文件", "Choose the keytab file from the domain controller")
+        guard panel.runModal() == .OK, let file = panel.url else { return }
+        Task {
+            if let error = await server.choose(keytab: file) {
+                message = L("这个文件不能用：", "This file can't be used: ") + error
+            }
+        }
     }
 
     private var display: some View {
@@ -244,12 +297,12 @@ struct SettingsView: View {
         HStack {
             Button(L("打开日志", "Open Log")) { NSWorkspace.shared.open(Paths.log) }
             Spacer()
-            if server.draft != server.saved {
-                Button(L("还原", "Revert")) { server.draft = server.saved }
+            if server.changed {
+                Button(L("还原", "Revert")) { server.revert() }
             }
             Button(L("应用并重启", "Apply and Restart")) { question = .apply }
                 .keyboardShortcut(.defaultAction)
-                .disabled(server.draft == server.saved || server.busy)
+                .disabled(!server.changed || server.busy)
         }
     }
 }

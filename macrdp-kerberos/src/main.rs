@@ -2860,6 +2860,7 @@ fn main() -> Result<()> {
             }
             // Opened from Finder: the app's settings, if it has them (packaging-kerberos/settings-app).
             None if open_settings_app() => return Ok(()),
+            Some(kerberos::CHECK_ARG) => std::process::exit(kerberos::run_check(argv)),
             Some(system_extension::MANAGE_ARG) => {
                 let action = argv.next().unwrap_or_default();
                 let name = argv.next().unwrap_or_default();

@@ -31,6 +31,10 @@ enum Test {
         settings.authenticator = false
         precondition(settings.lines.filter { $0.hasPrefix("--bitrate") } == ["--bitrate=35"])
         precondition(!settings["--security-key"])
+        settings.allowedUser = "someone@EXAMPLE.COM"
+        precondition(settings.value("--kerberos-user") == "someone@EXAMPLE.COM")
+        settings.allowedUser = ""
+        precondition(settings.value("--kerberos-user") == nil)
         // Arguments without a switch here survive.
         settings = Settings(" --fps=90 \n\n--stretch\n")
         settings.bitrate = 10

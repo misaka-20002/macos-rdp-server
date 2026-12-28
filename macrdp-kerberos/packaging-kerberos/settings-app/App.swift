@@ -22,13 +22,16 @@ enum Main {
         let sample = Server.Status(
             pid: 1, address: "192.0.2.10:3389", stats: Stats(connected: true, width: 2880, height: 1920, fps: 60, rtt_ms: 4),
             permissions: Permissions(pid: 1, screen: true, accessibility: true),
-            plugIns: [.securityKey: .on, .camera: .on, .microphone: .waiting], startsAtLogin: true)
+            plugIns: [.securityKey: .on, .camera: .on, .microphone: .waiting], startsAtLogin: true,
+            signIn: SignIn(host: "mac.example.com", realm: "EXAMPLE.COM", allowed: "someone@EXAMPLE.COM", kvno: 3),
+            logon: Logon(time: Date(timeIntervalSince1970: 1_798_434_054), account: "someone@EXAMPLE.COM", accepted: true),
+            certificateEnds: "Dec 24 20:37:14 2036 GMT")
         let server = Server(sample: sample)
         server.saved["--enable-camera-redirection"] = false
         server.draft = server.saved
         let view = SettingsView(server: server).environment(\.controlActiveState, .key)
         let host = NSHostingView(rootView: view)
-        host.frame = NSRect(x: 0, y: 0, width: 560, height: 1360)
+        host.frame = NSRect(x: 0, y: 0, width: 560, height: 1760)
         let window = KeyWindow(contentRect: host.frame, styleMask: .borderless, backing: .buffered, defer: false)
         window.appearance = NSAppearance(named: .aqua)
         window.contentView = host

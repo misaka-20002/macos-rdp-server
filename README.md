@@ -48,6 +48,10 @@ Opening the app shows its settings, which also sit in the menu bar while the ser
 described here, starting and stopping, and what macOS has yet to allow. They are saved as the server's arguments in
 `~/Library/Application Support/macOS RDP Server/arguments`, which `start.sh` reads.
 
+The keytab, the allowed account and the domain controller can be changed there too. New ones are checked first, and
+the previous ones come back unless someone signs in with the new ones within 10 minutes. This only works while the
+settings app keeps running. The keytab before stays next to the new one as `macrdp.keytab.previous`.
+
 `start.sh` also gives the session a virtual display of its own, at the client's resolution, with the largest
 scaling (up to 2x) that leaves room for 1440x900 points, on each of the client's monitors. While a
 client is connected it is the main display, with the menu bar and the Dock; the Mac's own screen stays on. With

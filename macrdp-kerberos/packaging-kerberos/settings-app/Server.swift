@@ -12,6 +12,25 @@ struct Permissions: Decodable, Equatable {
     var screen = false, accessibility = false
 }
 
+/// What the server makes of the sign-in settings, or why it refuses them.
+struct SignIn: Decodable, Equatable {
+    var host: String?, realm: String?, allowed: String?, error: String?
+    var kvno: Int?
+}
+
+/// The newest logon in the server's log.
+struct Logon: Equatable {
+    var time: Date, account: String, accepted: Bool
+
+    /// Times in the log are ISO 8601 in UTC.
+    static func last(in log: String) -> Logon? {
+        let line = log.split(separator: "\n").last { $0.contains(" macrdp::kerberos: Kerberos logon ") }
+        guard let line, let account = line.components(separatedBy: "client=\"").dropFirst().first?.prefix(while: { $0 != "\"" }),
+              let time = ISO8601DateFormatter().date(from: line.prefix(19) + "Z") else { return nil }
+        return Logon(time: time, account: String(account), accepted: line.contains("logon accepted"))
+    }
+}
+
 enum ExtensionState { case on, waiting, off }
 
 /// The app's plug-ins, by the end of their bundle IDs, and the argument that makes the server use each.
@@ -56,6 +75,11 @@ enum Paths {
     static let home = FileManager.default.homeDirectoryForCurrentUser
     static let support = home.appendingPathComponent("Library/Application Support/macOS RDP Server")
     static let arguments = support.appendingPathComponent("arguments")
+    static let keytab = support.appendingPathComponent("macrdp.keytab")
+    /// Chosen, but not applied yet.
+    static let newKeytab = support.appendingPathComponent("macrdp.keytab.new")
+    static let oldKeytab = support.appendingPathComponent("macrdp.keytab.previous")
+    static let certificate = support.appendingPathComponent("cert/cert.pem")
     static let login = home.appendingPathComponent("Library/LaunchAgents/\(appID).login.plist")
     static let log = home.appendingPathComponent("Library/Logs/macrdp.log")
     static let status = home.appendingPathComponent("Library/Application Support/macrdp")
@@ -70,14 +94,21 @@ final class Server: ObservableObject {
         var permissions: Permissions?
         var plugIns: [PlugIn: ExtensionState] = [:]
         var startsAtLogin = false
+        var signIn: SignIn?
+        var logon: Logon?
+        var certificateEnds: String?
     }
 
-    enum Outcome { case started, wentBack, failed }
+    enum Outcome { case started, wentBack, failed, refused(String) }
 
     @Published var status = Status()
     @Published var saved: Settings
     @Published var draft: Settings
     @Published var busy = false
+    /// A new key file is waiting to be applied.
+    @Published var hasNewKeytab = false
+    /// New sign-in settings go back at this time unless someone logs on with them.
+    @Published var provingUntil: Date?
     /// Being installed or removed.
     @Published var changing: Set<PlugIn> = []
 
@@ -86,13 +117,60 @@ final class Server: ObservableObject {
         let settings = Settings(text ?? (try? String(contentsOf: Self.defaults, encoding: .utf8)) ?? "")
         saved = settings
         draft = settings
-        if let sample { status = sample }
+        if let sample { status = sample } else { try? FileManager.default.removeItem(at: Paths.newKeytab) }
     }
 
     static let defaults = Paths.scripts.appendingPathComponent("default-arguments")
 
     func refresh() async {
-        status = await Task.detached { Self.look() }.value
+        let settings = saved
+        status = await Task.detached {
+            var status = Self.look()
+            status.signIn = Self.check(settings, Paths.keytab)
+            return status
+        }.value
+    }
+
+    /// Ask the server's own program, which reads the key file as the server does.
+    nonisolated static func check(_ settings: Settings, _ keytab: URL) -> SignIn {
+        let (_, output) = runWithCode(Paths.app.appendingPathComponent("Contents/MacOS/macrdp").path,
+                                      ["--check-sign-in", keytab.path, settings.allowedUser, settings.domainController])
+        return (try? JSONDecoder().decode(SignIn.self, from: Data(output.utf8))) ?? SignIn(error: "macrdp --check-sign-in")
+    }
+
+    nonisolated static func lastLogon() -> Logon? {
+        guard let log = try? FileHandle(forReadingFrom: Paths.log), let end = try? log.seekToEnd() else { return nil }
+        try? log.seek(toOffset: end > 4_000_000 ? end - 4_000_000 : 0)
+        return (try? log.readToEnd()).flatMap { Logon.last(in: String(decoding: $0, as: UTF8.self)) }
+    }
+
+    /// Take a copy of a key file that the server can use, to be applied later. Returns what is wrong with it.
+    func choose(keytab: URL) async -> String? {
+        let settings = draft
+        let error = await Task.detached { () -> String? in
+            let files = FileManager.default
+            try? files.removeItem(at: Paths.newKeytab)
+            guard let key = try? Data(contentsOf: keytab),
+                  files.createFile(atPath: Paths.newKeytab.path, contents: key, attributes: [.posixPermissions: 0o600])
+            else { return keytab.path }
+            let error = Self.check(settings, Paths.newKeytab).error
+            if error != nil { try? files.removeItem(at: Paths.newKeytab) }
+            return error
+        }.value
+        hasNewKeytab = error == nil
+        return error
+    }
+
+    func revert() {
+        draft = saved
+        hasNewKeytab = false
+        try? FileManager.default.removeItem(at: Paths.newKeytab)
+    }
+
+    var changed: Bool { draft != saved || hasNewKeytab }
+
+    var signInChanged: Bool {
+        hasNewKeytab || draft.allowedUser != saved.allowedUser || draft.domainController != saved.domainController
     }
 
     nonisolated static func look() -> Status {
@@ -125,6 +203,9 @@ final class Server: ObservableObject {
                 }
             }
         }
+        status.logon = lastLogon()
+        status.certificateEnds = run("/usr/bin/openssl", ["x509", "-noout", "-enddate", "-in", Paths.certificate.path])?
+            .trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "notAfter=", with: "")
         status.startsAtLogin = FileManager.default.fileExists(atPath: Paths.login.path)
         return status
     }
@@ -133,15 +214,66 @@ final class Server: ObservableObject {
     func apply() async -> Outcome {
         busy = true
         defer { busy = false }
-        let before = saved
-        guard write(draft) else { return .failed }
+        let before = saved, signIn = signInChanged, newKeytab = hasNewKeytab
+        if signIn {
+            let settings = draft, keytab = newKeytab ? Paths.newKeytab : Paths.keytab
+            if let error = await Task.detached(operation: { Self.check(settings, keytab).error }).value {
+                return .refused(error)
+            }
+        }
+        guard write(draft), !newKeytab || Self.swapKeytab() else {
+            _ = write(before)
+            return .failed
+        }
+        saved = draft
+        hasNewKeytab = false
+        let started = Date()
         if await restart() {
-            saved = draft
+            // That it runs doesn't show that anyone can log on, and whoever changed this may only have this way in.
+            proving?.cancel()
+            proving = signIn ? prove(since: started, before, newKeytab) : nil
             return .started
         }
-        guard write(before) else { return .failed }
-        return await restart() ? .wentBack : .failed
+        return await goBack(before, newKeytab) ? .wentBack : .failed
     }
+
+    private var proving: Task<Void, Never>?
+    static var timeToProve: TimeInterval = 600
+
+    private func prove(since start: Date, _ before: Settings, _ keytab: Bool) -> Task<Void, Never> {
+        provingUntil = start.addingTimeInterval(Self.timeToProve)
+        return Task {
+            while let end = provingUntil, !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                let logon = await Task.detached { Self.lastLogon() }.value
+                if Task.isCancelled { return }
+                if let logon, logon.accepted, logon.time >= start {
+                    provingUntil = nil
+                } else if Date() > end, !busy {
+                    busy = true
+                    provingUntil = nil
+                    _ = await goBack(before, keytab)
+                    busy = false
+                }
+            }
+        }
+    }
+
+    private func goBack(_ before: Settings, _ keytab: Bool) async -> Bool {
+        guard write(before), !keytab || Self.unswapKeytab() else { return false }
+        saved = before
+        draft = before
+        return await restart()
+    }
+
+    /// The key file before stays, as macrdp.keytab.previous.
+    private static func swapKeytab() -> Bool {
+        try? FileManager.default.removeItem(at: Paths.oldKeytab)
+        try? FileManager.default.copyItem(at: Paths.keytab, to: Paths.oldKeytab)
+        return rename(Paths.newKeytab.path, Paths.keytab.path) == 0
+    }
+
+    private static func unswapKeytab() -> Bool { rename(Paths.oldKeytab.path, Paths.keytab.path) == 0 }
 
     func start() async -> Outcome {
         busy = true

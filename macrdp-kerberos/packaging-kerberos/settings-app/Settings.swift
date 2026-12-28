@@ -59,6 +59,18 @@ struct Settings: Equatable {
         }
     }
 
+    /// The one account that may log on; empty is the Mac user's own.
+    var allowedUser: String {
+        get { value("--kerberos-user") ?? "" }
+        set { set("--kerberos-user", newValue.isEmpty ? nil : newValue) }
+    }
+
+    /// Empty finds it in DNS.
+    var domainController: String {
+        get { value("--kerberos-kdc") ?? "" }
+        set { set("--kerberos-kdc", newValue.isEmpty ? nil : newValue) }
+    }
+
     enum Scaling: String, CaseIterable { case fit, on, off }
 
     var scaling: Scaling {

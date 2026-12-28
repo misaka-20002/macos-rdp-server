@@ -226,7 +226,7 @@ fn linked_account() -> Result<AllowedUser> {
 }
 
 /// Builds the CredSSP configuration. Without `user`, the account that Platform SSO linked to this Mac user is allowed.
-pub fn auth_from_keytab(keytab: &Path, user: Option<&str>, kdc: Option<&str>) -> Result<KerberosAuth> {
+fn load(keytab: &Path, user: Option<&str>) -> Result<(ServiceKey, AllowedUser)> {
     let bytes = crate::read_private_file(keytab, "keytab")?;
     let service = ServiceKey::from_keytab(&bytes).with_context(|| format!("keytab {}", keytab.display()))?;
     let allowed = match user {
@@ -240,6 +240,11 @@ pub fn auth_from_keytab(keytab: &Path, user: Option<&str>, kdc: Option<&str>) ->
             service.realm
         );
     }
+    Ok((service, allowed))
+}
+
+pub fn auth_from_keytab(keytab: &Path, user: Option<&str>, kdc: Option<&str>) -> Result<KerberosAuth> {
+    let (service, allowed) = load(keytab, user)?;
     info!(
         service = %format!("{SERVICE}/{}@{}", service.host, service.realm),
         kvno = service.kvno,
@@ -247,6 +252,27 @@ pub fn auth_from_keytab(keytab: &Path, user: Option<&str>, kdc: Option<&str>) ->
         "Kerberos logon enabled; password logons are refused"
     );
     build_auth(&service, allowed, kdc)
+}
+
+/// The settings app runs this program with `<this> <keytab> <allowed user or ""> <domain controller or "">`.
+pub const CHECK_ARG: &str = "--check-sign-in";
+
+/// Check these settings as the server would and print, as JSON, what they mean (never the key) or what is wrong.
+pub fn run_check(mut args: impl Iterator<Item = String>) -> i32 {
+    let mut next = || args.next().filter(|arg| !arg.is_empty());
+    let (keytab, user, kdc) = (next().unwrap_or_default(), next(), next());
+    let checked = load(Path::new(&keytab), user.as_deref()).and_then(|(service, allowed)| {
+        build_auth(&service, allowed.clone(), kdc.as_deref())?;
+        Ok(serde_json::json!({
+            "host": service.host,
+            "realm": service.realm,
+            "kvno": service.kvno,
+            "allowed": allowed.to_string(),
+        }))
+    });
+    let failed = checked.is_err();
+    println!("{}", checked.unwrap_or_else(|e| serde_json::json!({ "error": format!("{e:#}") })));
+    i32::from(failed)
 }
 
 fn build_auth(service: &ServiceKey, allowed: AllowedUser, kdc: Option<&str>) -> Result<KerberosAuth> {
