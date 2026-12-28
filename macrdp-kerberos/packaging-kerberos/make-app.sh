@@ -1,23 +1,29 @@
 #!/bin/bash
 # Build "macOS RDP Server.app": its own name and bundle ID, so its permissions are separate from macrdp.app
-# and from the program that starts it. Signed with a self-signed certificate in the login keychain, so macOS
-# keeps the permissions across rebuilds; CODESIGN_IDENTITY=- signs ad hoc, which loses them each time.
+# and from the program that starts it. Signed with the Apple developer certificate in the login keychain
+# (Developer ID if there is one, else Apple Development). The signature names the bundle ID and the team, not
+# the certificate, so macOS keeps the permissions across rebuilds and across certificates of the same team.
 # STAGE_ONLY=1 builds and signs without installing.
-#   [SKIP_BUILD=1] [STAGE_ONLY=1] [APP_DIR=/Applications] [BUNDLE_ID=local.macos-rdp-server] packaging-kerberos/make-app.sh
+#   [SKIP_BUILD=1] [STAGE_ONLY=1] [APP_DIR=/Applications] [BUNDLE_ID=…] [CODESIGN_IDENTITY=…] packaging-kerberos/make-app.sh
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_DIR="${APP_DIR:-/Applications}"
-ID="${BUNDLE_ID:-local.macos-rdp-server}"
+ID="${BUNDLE_ID:-io.github.misaka-20002.macos-rdp-server}"
 APP="$APP_DIR/macOS RDP Server.app"
 STAGE="$ROOT/target/macOS RDP Server.app"
+IDENTITY="${CODESIGN_IDENTITY:-$(security find-identity -v -p codesigning |
+    awk '/Developer ID Application/ {d=$2} /Apple Development/ {a=$2} END {print d ? d : a}')}"
+[ -n "$IDENTITY" ] || { echo "no Apple developer certificate; create one in Xcode > Settings > Accounts" >&2; exit 1; }
 VERSION="$(grep -m1 '^version' "$ROOT/Cargo.toml" | cut -d'"' -f2)"
 
 [ "${SKIP_BUILD:-0}" = 1 ] || ( cd "$ROOT" && cargo build --release )
 
-# Only replace an app that this script made.
-if [ -e "$APP" ] && [ "$(defaults read "$APP/Contents/Info" CFBundleIdentifier 2>/dev/null)" != "$ID" ]; then
-    echo "$APP belongs to something else" >&2
-    exit 1
+# Only replace an app that this script made; the second ID is from before the Apple certificate.
+if [ -e "$APP" ]; then
+    case "$(defaults read "$APP/Contents/Info" CFBundleIdentifier 2>/dev/null)" in
+        "$ID" | local.macos-rdp-server) ;;
+        *) echo "$APP belongs to something else" >&2; exit 1 ;;
+    esac
 fi
 
 rm -rf "$STAGE"
@@ -27,7 +33,11 @@ plutil -replace CFBundleName -string "macOS RDP Server" "$STAGE/Contents/Info.pl
 plutil -replace CFBundleDisplayName -string "macOS RDP Server" "$STAGE/Contents/Info.plist"
 cp "$ROOT/target/release/macrdp" "$STAGE/Contents/MacOS/macrdp"
 "$ROOT/packaging/make-bundle-icon.sh" "$STAGE" "$ROOT/packaging/icon.png"
-codesign --force --timestamp=none -s "${CODESIGN_IDENTITY:-macrdp Kerberos local signing}" "$STAGE"
+codesign --force --timestamp=none -s "$IDENTITY" "$STAGE"
+TEAM="$(codesign -dv "$STAGE" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
+[ -n "$TEAM" ] && [ "$TEAM" != "not set" ] || { echo "the certificate has no Apple team" >&2; exit 1; }
+codesign --force --timestamp=none -s "$IDENTITY" \
+    -r="designated => anchor apple generic and identifier \"$ID\" and certificate leaf[subject.OU] = \"$TEAM\"" "$STAGE"
 codesign --verify --deep --strict "$STAGE"
 [ "${STAGE_ONLY:-0}" = 1 ] && { echo "$STAGE"; exit 0; }
 rm -rf "$APP"
