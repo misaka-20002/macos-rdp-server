@@ -2,15 +2,15 @@
 
 use std::sync::Arc;
 
-use ironrdp_core::{decode, encode_vec};
+use ironrdp_core::{ReadCursor, decode, encode_vec};
 use ironrdp_rdpdr::pdu::RdpdrPdu;
 use ironrdp_rdpdr::pdu::efs::{
     DeviceAnnounceHeader, NtStatus, RDPDR_PRINTER_ANNOUNCE_FLAG_ASCII, RDPDR_PRINTER_ANNOUNCE_FLAG_DEFAULTPRINTER,
     RDPDR_PRINTER_ANNOUNCE_FLAG_NETWORKPRINTER, ServerDeviceAnnounceResponse,
 };
 use ironrdp_rdpdr::pdu::epc::{
-    AddPrinterCacheData, DeletePrinterCacheData, PrinterCacheData, PrinterUsingXps, RenamePrinterCacheData,
-    UpdatePrinterCacheData,
+    AddPrinterCacheData, DeletePrinterCacheData, PrinterAnnounce, PrinterCacheData, PrinterUsingXps,
+    RenamePrinterCacheData, UpdatePrinterCacheData,
 };
 use ironrdp_rdpdr::{
     InMemoryRdpdrPrinterCacheStore, NoopRdpdrBackend, Rdpdr, RdpdrPort, RdpdrPortKind, RdpdrPrinter,
@@ -213,6 +213,18 @@ fn printer_cache_data_pdus_round_trip() {
         flags: 0xDEAD_BEEF,
     };
     assert_eq!(decode::<PrinterUsingXps>(&encode_vec(&xps).unwrap()).unwrap(), xps);
+}
+
+#[test]
+fn printer_announce_is_read_back() {
+    let device = DeviceAnnounceHeader::new_printer_announce(5, 2, 0x12, "Some Driver", "Büro", &[1, 2, 3]);
+    let data = device.device_data();
+    let printer = PrinterAnnounce::decode_device_data(&mut ReadCursor::new(data)).unwrap();
+    assert_eq!(printer.driver_name, "Some Driver");
+    assert_eq!(printer.printer_name, "Büro");
+    assert!(printer.accepts_xps() && printer.is_default());
+    // Without the 3 cached bytes it is still whole, and with less it isn't.
+    assert!(PrinterAnnounce::decode_device_data(&mut ReadCursor::new(&data[..data.len() - 4])).is_err());
 }
 
 #[test]

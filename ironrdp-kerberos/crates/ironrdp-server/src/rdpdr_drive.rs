@@ -37,6 +37,7 @@ use ironrdp_rdpdr::pdu::efs::{
     ServerDriveQueryDirectoryRequest, ServerDriveSetInformationRequest, SharedAccess, VERSION_MAJOR,
     VERSION_MINOR_RDP51, VersionAndIdPdu, VersionAndIdPduKind,
 };
+use ironrdp_rdpdr::pdu::epc::{PrinterAnnounce, PrinterUsingXps};
 use ironrdp_rdpdr::pdu::esc::{
     CardProtocol, CardStateFlags, ConnectCall, ConnectCommon, ConnectReturn, ContextCall, EstablishContextCall,
     EstablishContextReturn, GetStatusChangeCall, GetStatusChangeReturn, HCardAndDispositionCall, ListReadersCall,
@@ -58,6 +59,8 @@ pub struct AnnouncedDevice {
     pub device_type: DeviceType,
     /// The 8-char PreferredDosName the client sent (e.g. a drive/share label).
     pub name: String,
+    /// What the client says about a printer.
+    pub printer: Option<PrinterAnnounce>,
 }
 
 /// Backend hooks for the macrdp side of RDPDR.
@@ -67,6 +70,10 @@ pub trait RdpdrServerHandler: Send + fmt::Debug {
     fn set_handle(&mut self, _handle: RdpdrHandle) {}
     /// Called when the client announces (or re-announces) its device list.
     fn on_devices_announced(&mut self, devices: &[AnnouncedDevice]);
+    /// Whether to offer the printer capability to the client.
+    fn wants_printers(&self) -> bool {
+        false
+    }
 }
 
 /// Builds the macrdp-side backend + supplies connection config.
@@ -642,6 +649,41 @@ impl RdpdrHandle {
         Ok(resp.length)
     }
 
+    /// Tells the client that this printer gets XPS from now on. Only for one that accepts it.
+    pub fn use_xps(&self, printer_id: u32) -> Result<()> {
+        self.send_message(SvcMessage::from(PrinterUsingXps { printer_id, flags: 0 }))
+    }
+
+    /// Prints one document on the client's printer, in the format that the printer wants.
+    pub async fn print(&self, device_id: u32, document: &[u8]) -> Result<()> {
+        // Small, so that the picture and the sound get through in between.
+        const CHUNK: usize = 128 * 1024;
+        let file_id = self
+            .open_with(
+                device_id,
+                "",
+                DesiredAccess::FILE_WRITE_DATA_OR_FILE_ADD_FILE,
+                CreateDisposition::FILE_OPEN_IF,
+                CreateOptions::FILE_NON_DIRECTORY_FILE,
+            )
+            .await?;
+        let result = async {
+            let mut sent = 0;
+            while sent < document.len() {
+                let chunk = &document[sent..document.len().min(sent + CHUNK)];
+                let written = self.write(device_id, file_id, sent as u64, chunk).await? as usize;
+                if written == 0 || written > chunk.len() {
+                    return Err(anyhow!("the client took {written} of {} bytes", chunk.len()));
+                }
+                sent += written;
+            }
+            Ok(())
+        }
+        .await;
+        self.close(device_id, file_id).await?;
+        result
+    }
+
     async fn set_information(&self, device_id: u32, file_id: u32, info: FileInformationClass) -> Result<()> {
         let (completion_id, rx) = self.router.register();
         let mut header = self.io_header(device_id, completion_id, MajorFunction::SetInformation);
@@ -955,7 +997,10 @@ impl RdpdrHandle {
     }
 
     fn send_scard(&self, req: ScardControlRequest) -> Result<()> {
-        let msg = SvcMessage::from(req);
+        self.send_message(SvcMessage::from(req))
+    }
+
+    fn send_message(&self, msg: SvcMessage) -> Result<()> {
         self.sender
             .send(ServerEvent::RdpdrDrive(RdpdrDriveMessage::SendMessages(vec![msg])))
             .map_err(|_| anyhow!("RDPDR event channel closed"))
@@ -1062,9 +1107,12 @@ impl RdpdrDriveServer {
     /// The capabilities the server advertises. The client keeps only the
     /// capabilities the server also advertises, so the Drive capability must be
     /// present for drive redirection to survive.
-    fn server_capabilities() -> CoreCapability {
+    fn server_capabilities(printers: bool) -> CoreCapability {
         let mut caps = Capabilities::new(); // GENERAL
         caps.add_drive();
+        if printers {
+            caps.add_printer();
+        }
         CoreCapability {
             capabilities: caps.clone_inner(),
             kind: CoreCapabilityKind::ServerCoreCapabilityRequest,
@@ -1112,7 +1160,9 @@ impl SvcProcessor for RdpdrDriveServer {
                 debug!(client_id = reply.client_id, "RDPDR: Client Announce Reply");
                 self.client_id = reply.client_id;
                 Ok(vec![
-                    SvcMessage::from(RdpdrPdu::CoreCapability(Self::server_capabilities())),
+                    SvcMessage::from(RdpdrPdu::CoreCapability(Self::server_capabilities(
+                        self.backend.wants_printers(),
+                    ))),
                     SvcMessage::from(self.version_and_id(VersionAndIdPduKind::ServerClientIdConfirm)),
                 ])
             }
@@ -1137,6 +1187,9 @@ impl SvcProcessor for RdpdrDriveServer {
                         device_id: d.device_id(),
                         device_type: d.device_type(),
                         name: d.preferred_dos_name().to_owned(),
+                        printer: (d.device_type() == DeviceType::Print)
+                            .then(|| PrinterAnnounce::decode_device_data(&mut ReadCursor::new(d.device_data())))
+                            .and_then(|p| p.inspect_err(|e| warn!(error = %e, "RDPDR: unreadable printer")).ok()),
                     })
                     .collect();
                 for d in &devices {
@@ -1341,6 +1394,75 @@ mod tests {
         }
         body.extend_from_slice(tail);
         body
+    }
+
+    /// A client that takes at most 100,000 bytes per write gets the whole document, in order.
+    #[tokio::test]
+    async fn a_document_is_printed_in_pieces() {
+        use ironrdp_core::{WriteCursor, encode_vec};
+        use ironrdp_rdpdr::pdu::efs::Information;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let router = IoRouter::new();
+        let handle = RdpdrHandle::new(tx, router.clone());
+        let client = tokio::spawn(async move {
+            let mut printed = Vec::new();
+            let mut id = 0;
+            while let Some(ServerEvent::RdpdrDrive(RdpdrDriveMessage::SendMessages(messages))) = rx.recv().await {
+                let request = messages[0].encode_unframed_pdu().unwrap();
+                let mut src = ReadCursor::new(&request);
+                SharedHeader::decode(&mut src).unwrap();
+                let io = DeviceIoRequest::decode(&mut src).unwrap();
+                let device_io_reply = DeviceIoResponse {
+                    device_id: 3,
+                    completion_id: id,
+                    io_status: NtStatus::SUCCESS,
+                };
+                let body = match io.major_function {
+                    MajorFunction::Create => {
+                        // The path's length, which has to be 0.
+                        assert_eq!(request[request.len() - 4..], [0; 4]);
+                        let response = DeviceCreateResponse {
+                            device_io_reply,
+                            file_id: 7,
+                            information: Information::empty(),
+                        };
+                        let mut body = vec![0; response.size()];
+                        response.encode(&mut WriteCursor::new(&mut body)).unwrap();
+                        body
+                    }
+                    MajorFunction::Write => {
+                        assert_eq!((io.device_id, io.file_id), (3, 7));
+                        let data = DeviceWriteRequest::decode(io, &mut src).unwrap().write_data;
+                        let taken = &data[..data.len().min(100_000)];
+                        printed.extend_from_slice(taken);
+                        let mut body = vec![0; device_io_reply.size()];
+                        device_io_reply.encode(&mut WriteCursor::new(&mut body)).unwrap();
+                        body.extend(u32::try_from(taken.len()).unwrap().to_le_bytes());
+                        body
+                    }
+                    MajorFunction::Close => {
+                        let mut body = vec![0; device_io_reply.size()];
+                        device_io_reply.encode(&mut WriteCursor::new(&mut body)).unwrap();
+                        router.deliver(id, body);
+                        return printed;
+                    }
+                    other => panic!("{other:?}"),
+                };
+                router.deliver(id, body);
+                id += 1;
+            }
+            panic!("not closed");
+        });
+        let document: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        handle.print(3, &document).await.unwrap();
+        assert_eq!(client.await.unwrap(), document);
+        // RDPDR_CTYP_PRN, PAKID_PRN_USING_XPS
+        let xps = PrinterUsingXps {
+            printer_id: 3,
+            flags: 0,
+        };
+        assert_eq!(encode_vec(&xps).unwrap()[..8], [0x52, 0x50, 0x43, 0x55, 3, 0, 0, 0]);
     }
 
     #[test]

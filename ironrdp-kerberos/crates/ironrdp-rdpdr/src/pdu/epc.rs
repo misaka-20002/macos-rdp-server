@@ -12,7 +12,11 @@ use ironrdp_core::{
     ensure_size, invalid_field_err, unsupported_value_err,
 };
 use ironrdp_pdu::utils::{CharacterSet, encoded_str_len, from_utf16_bytes, write_string_to_cursor};
+use ironrdp_svc::SvcEncode;
 
+use super::efs::{
+    RDPDR_PRINTER_ANNOUNCE_FLAG_ASCII, RDPDR_PRINTER_ANNOUNCE_FLAG_DEFAULTPRINTER, RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT,
+};
 use super::{Component, PacketId, SharedHeader};
 
 /// [MS-RDPEPC 2.2.1.1] `RDPDR_ADD_PRINTER_EVENT`.
@@ -275,6 +279,52 @@ impl<'de> Decode<'de> for PrinterCacheData {
     }
 }
 
+/// What a client says about a printer it redirects: the DeviceData of [MS-RDPEPC 2.2.2.1]
+/// (`DR_PRN_DEVICE_ANNOUNCE`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrinterAnnounce {
+    /// `RDPDR_PRINTER_ANNOUNCE_FLAG_*`, see [`super::efs`].
+    pub flags: u32,
+    pub driver_name: String,
+    pub printer_name: String,
+}
+
+impl PrinterAnnounce {
+    const NAME: &'static str = "PrinterAnnounce";
+
+    pub fn decode_device_data(src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
+        ensure_size!(ctx: Self::NAME, in: src, size: 6 * 4);
+        let flags = src.read_u32();
+        let _code_page = src.read_u32();
+        let pnp_name_len = read_length(src, "PnPNameLen")?;
+        let driver_name_len = read_length(src, "DriverNameLen")?;
+        let print_name_len = read_length(src, "PrintNameLen")?;
+        let _cached_fields_len = src.read_u32();
+        read_bytes(src, pnp_name_len)?;
+        let driver_name = read_bytes(src, driver_name_len)?;
+        let driver_name = if flags & RDPDR_PRINTER_ANNOUNCE_FLAG_ASCII != 0 {
+            String::from_utf8_lossy(&driver_name).into_owned()
+        } else {
+            from_utf16_bytes(&driver_name)
+        };
+        let printer_name = from_utf16_bytes(&read_bytes(src, print_name_len)?);
+        Ok(Self {
+            flags,
+            driver_name: driver_name.trim_end_matches('\0').to_owned(),
+            printer_name: printer_name.trim_end_matches('\0').to_owned(),
+        })
+    }
+
+    /// Whether the client can print XPS for this printer, whatever its driver.
+    pub fn accepts_xps(&self) -> bool {
+        self.flags & RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT != 0
+    }
+
+    pub fn is_default(&self) -> bool {
+        self.flags & RDPDR_PRINTER_ANNOUNCE_FLAG_DEFAULTPRINTER != 0
+    }
+}
+
 /// [MS-RDPEPC 2.2.2.2] Server Printer Set XPS Mode (`DR_PRN_USING_XPS`).
 ///
 /// The server sends this only for printers announced with `RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT`,
@@ -323,6 +373,8 @@ impl Encode for PrinterUsingXps {
         Self::FIXED_PART_SIZE
     }
 }
+
+impl SvcEncode for PrinterUsingXps {}
 
 impl<'de> Decode<'de> for PrinterUsingXps {
     fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {

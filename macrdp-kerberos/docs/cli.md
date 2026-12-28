@@ -375,6 +375,11 @@ MACRDP_TCP_DROP_SECS=10   # config TCP_DROP_SECS: drop an RDP connection after
                           #   each as a real NFS volume in Finder. The client must
                           #   opt in too (mstsc Local Resources → Drives; FreeRDP
                           #   /drive:NAME,PATH). macOS-only.
+--enable-printer-redirection # Printer redirection (opt-in, MS-RDPEPC): the
+                          #   client's printers are in the Mac's print dialog
+                          #   while it is connected. The client must offer them
+                          #   (mstsc Local Resources → Printers) and the Mac user
+                          #   must be an administrator. macOS-only.
 --enable-smartcard-redirection # RDPDR smart-card redirection (opt-in,
                           #   MS-RDPESC): the client redirects its smart-card
                           #   reader and macOS apps use the card through it.

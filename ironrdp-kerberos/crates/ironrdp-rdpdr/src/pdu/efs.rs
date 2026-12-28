@@ -2691,16 +2691,24 @@ impl DeviceCreateRequest {
         dst.write_u32(self.create_options.bits());
         // Round-trips through decode's from_utf16_bytes(..).trim_end_matches('\0'), so the
         // written PathLength must include the null terminator decode expects to trim.
-        dst.write_u32(cast_length!(
-            "DeviceCreateRequest",
-            "path_length",
-            encoded_str_len(&self.path, CharacterSet::Unicode, true)
-        )?);
+        dst.write_u32(cast_length!("DeviceCreateRequest", "path_length", self.path_len())?);
+        if self.path.is_empty() {
+            return Ok(());
+        }
         write_string_to_cursor(dst, &self.path, CharacterSet::Unicode, true)
     }
 
+    /// 0 for no path, as [MS-RDPEPC 2.2.2.7] requires for a printer.
+    fn path_len(&self) -> usize {
+        if self.path.is_empty() {
+            0
+        } else {
+            encoded_str_len(&self.path, CharacterSet::Unicode, true)
+        }
+    }
+
     pub fn size(&self) -> usize {
-        self.device_io_request.size() + Self::FIXED_PART_SIZE + encoded_str_len(&self.path, CharacterSet::Unicode, true)
+        self.device_io_request.size() + Self::FIXED_PART_SIZE + self.path_len()
     }
 }
 

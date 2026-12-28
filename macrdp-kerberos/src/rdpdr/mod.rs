@@ -13,9 +13,15 @@
 //! Opt-in via `--enable-drive-redirection`. Read-write.
 
 #[cfg(target_os = "macos")]
+mod pdf;
+#[cfg(target_os = "macos")]
+mod printer;
+#[cfg(target_os = "macos")]
 mod smartcard;
 #[cfg(target_os = "macos")]
 mod surface;
+#[cfg(any(target_os = "macos", test))]
+mod xps;
 
 /// Unmount any RDPDR NFS volumes still mounted at process exit. macrdp's signal
 /// handler `std::process::exit`s, which skips `Surface::Drop`, so without this a
@@ -25,7 +31,10 @@ mod surface;
 /// redirected, and off macOS.
 pub fn shutdown_cleanup() {
     #[cfg(target_os = "macos")]
-    surface::shutdown_cleanup();
+    {
+        surface::shutdown_cleanup();
+        printer::shutdown_cleanup();
+    }
 }
 
 /// Reap RDPDR NFS-mount leftovers from a PRIOR macrdp process that died
@@ -35,7 +44,10 @@ pub fn shutdown_cleanup() {
 /// nothing was left behind. See `surface::reap_stale` and `crate::reaper`.
 pub fn reap_stale() {
     #[cfg(target_os = "macos")]
-    surface::reap_stale();
+    {
+        surface::reap_stale();
+        printer::reap_stale();
+    }
 }
 
 /// Map a client-returned [`NtStatus`] to the closest NFS status.
@@ -76,19 +88,21 @@ use tracing::info;
 use crate::side_thread::{Side, SideThread};
 
 /// Factory for the RDPDR static channel (mirrors `MacCliprdr` / `MacRdpsnd`).
-/// The one channel carries both drive redirection and smart-card redirection;
+/// The one channel carries drive, smart-card and printer redirection;
 /// the flags select which the backend acts on.
 #[derive(Debug, Default)]
 pub struct MacRdpdr {
     enable_drive: bool,
     enable_smartcard: bool,
+    enable_printer: bool,
 }
 
 impl MacRdpdr {
-    pub fn new(enable_drive: bool, enable_smartcard: bool) -> Self {
+    pub fn new(enable_drive: bool, enable_smartcard: bool, enable_printer: bool) -> Self {
         Self {
             enable_drive,
             enable_smartcard,
+            enable_printer,
         }
     }
 }
@@ -106,6 +120,7 @@ impl RdpdrBackendFactory for MacRdpdr {
         let _ = (self.enable_drive, self.enable_smartcard);
         let handler = MacRdpdrHandler {
             handle: None,
+            enable_printer: self.enable_printer,
             #[cfg(target_os = "macos")]
             enable_drive: self.enable_drive,
             #[cfg(target_os = "macos")]
@@ -114,8 +129,13 @@ impl RdpdrBackendFactory for MacRdpdr {
             surfaces: HashMap::new(),
             #[cfg(target_os = "macos")]
             smartcard: None,
+            #[cfg(target_os = "macos")]
+            printers: HashMap::new(),
         };
-        Box::new(Side::new(SideThread::new("devices", 100), handler))
+        Box::new(Devices {
+            printers: self.enable_printer,
+            side: Side::new(SideThread::new("devices", 100), handler),
+        })
     }
 
     fn computer_name(&self) -> String {
@@ -125,14 +145,24 @@ impl RdpdrBackendFactory for MacRdpdr {
 
 impl RdpdrDriveServerFactory for MacRdpdr {}
 
-impl RdpdrServerHandler for Side<MacRdpdrHandler> {
+#[derive(Debug)]
+struct Devices {
+    printers: bool,
+    side: Side<MacRdpdrHandler>,
+}
+
+impl RdpdrServerHandler for Devices {
+    fn wants_printers(&self) -> bool {
+        self.printers
+    }
+
     fn set_handle(&mut self, handle: RdpdrHandle) {
-        self.call(|h| h.set_handle(handle));
+        self.side.call(|h| h.set_handle(handle));
     }
 
     fn on_devices_announced(&mut self, devices: &[AnnouncedDevice]) {
         let devices = devices.to_vec();
-        self.call(move |h| h.on_devices_announced(&devices));
+        self.side.call(move |h| h.on_devices_announced(&devices));
     }
 }
 
@@ -142,6 +172,8 @@ impl RdpdrServerHandler for Side<MacRdpdrHandler> {
 #[derive(Debug)]
 struct MacRdpdrHandler {
     handle: Option<RdpdrHandle>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    enable_printer: bool,
     #[cfg(target_os = "macos")]
     enable_drive: bool,
     #[cfg(target_os = "macos")]
@@ -153,6 +185,9 @@ struct MacRdpdrHandler {
     /// The smart-card IFD bridge, started once for the first redirected reader.
     #[cfg(target_os = "macos")]
     smartcard: Option<smartcard::SmartcardBridge>,
+    /// By device id, as above. `None` for one that can't be used.
+    #[cfg(target_os = "macos")]
+    printers: HashMap<u32, Option<printer::Printer>>,
 }
 
 impl RdpdrServerHandler for MacRdpdrHandler {
@@ -191,6 +226,17 @@ impl RdpdrServerHandler for MacRdpdrHandler {
                     info!(device_id = dev.device_id, name = %dev.name, "drive redirection: mounting client drive as NFS volume");
                     let surface = surface::Surface::start(handle.clone(), dev.device_id, &dev.name);
                     self.surfaces.insert(dev.device_id, surface);
+                }
+            }
+
+            if self.enable_printer {
+                for dev in devices {
+                    let Some(announced) = &dev.printer else {
+                        continue;
+                    };
+                    self.printers.entry(dev.device_id).or_insert_with(|| {
+                        printer::Printer::start(handle.clone(), dev.device_id, announced)
+                    });
                 }
             }
 

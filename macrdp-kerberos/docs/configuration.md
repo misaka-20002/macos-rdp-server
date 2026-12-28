@@ -186,6 +186,11 @@ packaging side, see [../packaging/README.md](../packaging/README.md).
                           read-write volume in Finder (in-process NFS + built-in
                           mount_nfs, no root/kext/FUSE). Off by default. See
                           [drive-redirection.md](drive-redirection.md). macOS-only.
+--enable-printer-redirection  Put the client's printers (mstsc: Local
+                          Resources → Printers) in the Mac's print dialog while
+                          it is connected. The Mac user must be an administrator.
+                          Off by default. Config key: ENABLE_PRINTER_REDIRECTION=1.
+                          macOS-only.
 --enable-smartcard-redirection  Let the connecting client redirect its
                           smart-card reader (mstsc: Local Resources → More →
                           Smart cards; FreeRDP: /smartcard) so macOS apps can use

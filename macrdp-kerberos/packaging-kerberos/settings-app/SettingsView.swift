@@ -285,6 +285,10 @@ struct SettingsView: View {
                    isOn: Binding(get: { !server.draft["--no-clipboard"] }, set: { server.draft["--no-clipboard"] = !$0 }))
                 .disabled(server.managed.contains("Clipboard"))
             flag("--enable-drive-redirection", L("磁盘", "Drives")).disabled(server.managed.contains("Drives"))
+            flag("--enable-printer-redirection", L("打印机", "Printers"),
+                 L("连接期间，对方的打印机出现在 Mac 的打印窗口里。Mac 用户要是管理员。",
+                   "While connected, the client's printers are in the Mac's print dialog. Needs an administrator of the Mac."))
+                .disabled(server.managed.contains("Printers"))
             if PlugIn.included {
                 flag("--enable-camera-redirection", L("摄像头", "Camera")).disabled(server.managed.contains("Camera"))
                 flag("--enable-microphone-redirection", L("麦克风", "Microphone")).disabled(server.managed.contains("Microphone"))
@@ -304,9 +308,9 @@ struct SettingsView: View {
             Text(L("剪贴板和连接的电脑带来的设备", "Clipboard and devices of the client"))
         } footer: {
             Text(PlugIn.included
-                ? L("磁盘、摄像头和麦克风还要在连接的电脑上勾选。", "Drives, camera and microphone also have to be ticked on the client.")
-                : L("磁盘还要在连接的电脑上勾选。这个版本不带摄像头、麦克风和安全密钥，它们需要 Apple 批准。",
-                    "Drives also have to be ticked on the client. This build has no camera, microphone or security key, which need Apple's approval."))
+                ? L("磁盘、打印机、摄像头和麦克风还要在连接的电脑上勾选。", "Drives, printers, camera and microphone also have to be ticked on the client.")
+                : L("磁盘和打印机还要在连接的电脑上勾选。这个版本不带摄像头、麦克风和安全密钥，它们需要 Apple 批准。",
+                    "Drives and printers also have to be ticked on the client. This build has no camera, microphone or security key, which need Apple's approval."))
         }
     }
 

@@ -36,11 +36,12 @@ const TEXTS: [(&str, &str); 4] = [
 ];
 
 /// On/off keys, and the argument that is there when the key is `.1`.
-const SWITCHES: [(&str, bool, &str); 9] = [
+const SWITCHES: [(&str, bool, &str); 10] = [
     ("LockOnDisconnect", true, "--lock-on-disconnect"),
     ("MultipleMonitors", true, "--multi-monitor"),
     ("Clipboard", false, "--no-clipboard"),
     ("Drives", true, "--enable-drive-redirection"),
+    ("Printers", true, "--enable-printer-redirection"),
     ("Camera", true, "--enable-camera-redirection"),
     ("Microphone", true, "--enable-microphone-redirection"),
     ("SecurityKeys", true, "--webauthn"),

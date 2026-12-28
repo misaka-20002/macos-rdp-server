@@ -800,6 +800,12 @@ struct Args {
     #[arg(long)]
     enable_smartcard_redirection: bool,
 
+    /// Printer redirection (MS-RDPEPC): the client's printers are in the Mac's print dialog while it
+    /// is connected. Off by default. The client must offer them too (mstsc: Local Resources ->
+    /// Printers), and the Mac user must be an administrator. macOS-only.
+    #[arg(long)]
+    enable_printer_redirection: bool,
+
     /// EXPERIMENTAL, opt-in (default OFF). Generic USB redirection (MS-RDPEUSB /
     /// the URBDRC dynamic channel): the connecting client redirects a physical USB
     /// device and macrdp presents it as a REAL local device via a user-space virtual
@@ -3144,6 +3150,9 @@ fn args_from_config_with_notes(path: &Path) -> Result<(Args, Vec<String>)> {
     if on("ENABLE_SMARTCARD_REDIRECTION", false) {
         argv.push("--enable-smartcard-redirection".into());
     }
+    if on("ENABLE_PRINTER_REDIRECTION", false) {
+        argv.push("--enable-printer-redirection".into());
+    }
     if on("ENABLE_USB_REDIRECTION", false) {
         argv.push("--enable-usb-redirection".into());
     }
@@ -3513,6 +3522,7 @@ const CONFIG_KEYS: &[&str] = &[
     "ENABLE_LOSSY_AUDIO",
     "ENABLE_MAC_POINTER_MOVES",
     "ENABLE_MICROPHONE_REDIRECTION",
+    "ENABLE_PRINTER_REDIRECTION",
     "ENABLE_SMARTCARD_REDIRECTION",
     "ENABLE_UDP_MULTITRANSPORT",
     "ENABLE_USB_REDIRECTION",
@@ -4948,12 +4958,16 @@ async fn async_main() -> Result<()> {
     // RDPDR is opt-in. Drive redirection (--enable-drive-redirection) lets the
     // Mac browse/read the client's redirected drive; smart-card redirection
     // (--enable-smartcard-redirection) lets macOS apps use the client's reader.
-    // Both ride the one RDPDR channel, so attach the factory if either is on.
+    // Printers too. All ride the one RDPDR channel, so attach the factory if any is on.
     let rdpdr_factory: Option<Box<dyn ironrdp_server::RdpdrDriveServerFactory>> =
-        if args.enable_drive_redirection || args.enable_smartcard_redirection {
+        if args.enable_drive_redirection
+            || args.enable_smartcard_redirection
+            || args.enable_printer_redirection
+        {
             Some(Box::new(rdpdr::MacRdpdr::new(
                 args.enable_drive_redirection,
                 args.enable_smartcard_redirection,
+                args.enable_printer_redirection,
             )))
         } else {
             None

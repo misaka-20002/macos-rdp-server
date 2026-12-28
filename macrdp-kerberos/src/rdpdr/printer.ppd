@@ -1,0 +1,18 @@
+*PPD-Adobe: "4.3"
+*FormatVersion: "4.3"
+*FileVersion: "1.0"
+*LanguageVersion: English
+*LanguageEncoding: ISOLatin1
+*PCFileName: "MACRDP.PPD"
+*Manufacturer: "macrdp"
+*Product: "(macrdp)"
+*ModelName: "Redirected Printer"
+*ShortNickName: "Redirected Printer"
+*NickName: "Redirected Printer"
+*PSVersion: "(3010.000) 0"
+*LanguageLevel: "3"
+*ColorDevice: True
+*DefaultColorSpace: RGB
+*FileSystem: False
+*cupsVersion: 2.3
+*cupsFilter2: "@FORMAT@ 0 -"

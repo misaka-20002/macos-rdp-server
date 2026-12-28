@@ -26,8 +26,9 @@ async-trait = "0.1"
 bytes = "1"
 rpassword = "7"
 libc = "0.2"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 zeroize = "1"
+crc32fast = "1"  # the ZIP file around a printed XPS document
 rubato = "0.16"  # 48 kHz SCK capture -> 44.1 kHz output, advertised to client
 
 # TLS for RDP security layer
@@ -98,6 +99,7 @@ cc = "1"
 [target.'cfg(target_os = "macos")'.dependencies]
 core-graphics = { version = "0.24", features = ["highsierra"] }
 core-foundation = "0.10"
+foreign-types = "0.5"  # core-graphics 0.24 has its context's pointer behind this
 # ScreenCaptureKit bindings — verify the crate name/version against crates.io;
 # alternatives: `screencapturekit`, or direct `objc2`/`objc2-screen-capture-kit`.
 objc2 = "0.5"

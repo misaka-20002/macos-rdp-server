@@ -146,6 +146,9 @@ says otherwise.
   Upstream-issue candidate. Upstream's `RdpdrServer` has no smart card path, so it cannot replace ours.
   `list_dir` stops at 100,000 entries and skips names no Windows file can have (empty, `/`, `\`,
   NUL, over 255 UTF-16 units), since the client decides both how many entries it sends and their names.
+  Printers: `AnnouncedDevice::printer` (`PrinterAnnounce` in `ironrdp-rdpdr`'s `epc.rs`),
+  `RdpdrHandle::use_xps` and `print`, and the printer capability only if the handler `wants_printers`.
+  `DeviceCreateRequest` sends an empty path with length 0, as MS-RDPEPC 2.2.2.7 requires.
 - **(12)** Configuration stays on `RdpServer` (`MtState`); each connection's state is an
   `MtConnection` in `ConnectionState`, and its `Drop` retires the tunnel (lowers the handles and the
   bound flag, evicts the cookie) on every entry point. The offer uses acceptor (5): `OfferRng`

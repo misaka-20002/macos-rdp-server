@@ -130,6 +130,13 @@ It also accepts the client's drives, camera and microphone, which the client has
 extensions inside the app, which macOS asks to allow once each. Only the server can feed the microphone. Its driver has Apple's development entitlements, so it runs only on Macs registered in the developer
 account that signed it.
 
+With `--enable-printer-redirection` ("Printers" in the settings) the client's printers are in the Mac's print dialog
+while it is connected (`redirectprinters:i:1` in the `.rdp` file). It is off by default, and the Mac user has to be an
+administrator. Windows clients get each page as a picture at 300 dpi in an XPS document, which works without the printer's
+driver on the Mac. The page's size and direction go along; two-sided printing and trays are as set on the client. Other
+clients get PostScript or PDF. Like any printer of the Mac, it can be reached by the Mac's other accounts. It hasn't been
+tried with a real printer yet.
+
 The client's touch screen works too (`--touch`). From macOS 27, apps get up to five real fingers. On older versions, and
 in the downloadable app, a tap clicks, a held finger right-clicks, one finger drags and two scroll.
 
@@ -149,7 +156,7 @@ like. It allows the app to use the keyboard and mouse and to start at login, and
 | `Mode` | `control`, `extend` or `mirror` |
 | `SignIn` | `kerberos` or `password` |
 | `AllowedUser`, `OtherNames`, `DomainController`, `UserName` | Text, as in the settings; empty text means the default |
-| `LockOnDisconnect` (with `Mode` `control`), `MultipleMonitors`, `Clipboard`, `Drives`, `Camera`, `Microphone`, `SecurityKeys`, `Touch` | `true` or `false` |
+| `LockOnDisconnect` (with `Mode` `control`), `MultipleMonitors`, `Clipboard`, `Drives`, `Printers`, `Camera`, `Microphone`, `SecurityKeys`, `Touch` | `true` or `false` |
 
 The settings app shows these greyed out, and the server doesn't start with other values, or with a value that it doesn't
 understand. They take effect when the server starts. The person at the Mac still has to allow screen recording, because
