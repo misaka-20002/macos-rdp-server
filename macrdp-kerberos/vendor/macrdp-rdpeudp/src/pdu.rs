@@ -376,8 +376,8 @@ impl VectorElementState {
     }
 }
 
-/// One run in the ACK vector: a `state` shared by `run_length` consecutive
-/// datagrams. One byte on the wire: `(state << 6) | run_length` — 2-bit state in
+/// One run in the ACK vector: a `state` shared by `run_length + 1` consecutive
+/// datagrams (Windows writes a run of n as n - 1). One byte on the wire: `(state << 6) | run_length` — 2-bit state in
 /// the high bits, 6-bit length in the low bits (MS-RDPEUDP "ACK Vector Element").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AckVectorElement {
@@ -401,7 +401,7 @@ impl AckVectorElement {
 
 /// RDPUDP_ACK_VECTOR_HEADER (MS-RDPEUDP 2.2.2.7) — the selective-ACK vector,
 /// present when [`FecFlags::ACK`] is set. Run-length-encoded datagram states for
-/// the window after `FecHeader::snd_source_ack`. On the wire, `uAckVectorSize`
+/// the window going down from `FecHeader::snd_source_ack`. On the wire, `uAckVectorSize`
 /// (the element count) plus the element bytes are zero-padded to a multiple of
 /// 4 bytes (confirmed against the spec's ACK-packet capture).
 #[derive(Debug, Clone, PartialEq, Eq)]

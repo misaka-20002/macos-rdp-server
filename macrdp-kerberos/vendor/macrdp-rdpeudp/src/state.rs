@@ -10,14 +10,12 @@
 //!
 //! - Passive (server) **and** active (client) open, so two instances can talk.
 //! - Reliable, in-order, de-duplicated delivery: the receiver buffers
-//!   out-of-order datagrams and delivers contiguous runs; the sender uses the
-//!   **cumulative** ACK (`snSourceAck`) to release in-flight packets and
-//!   retransmits the unacked window on RTO. Outbound ACKs carry a populated
-//!   `RDPUDP_ACK_VECTOR_HEADER` marking the in-order run `Received` — required
-//!   for mstsc to retire datagrams (an empty vector is ignored). Selective NACK
-//!   runs for out-of-order gaps are a later refinement.
-//! - Fixed send window bounded by the peer's `uReceiveWindowSize`. No congestion
-//!   control / FEC yet.
+//!   out-of-order datagrams and delivers contiguous runs, and reports what it has
+//!   and misses in the ACK vector. The sender releases exactly the packets the
+//!   peer's vector reports, and resends one when three sent later have arrived, or
+//!   on RTO. `snSourceAck` alone releases nothing: it is the highest number seen.
+//! - The send window is bounded by the peer's `uReceiveWindowSize` and a NewReno
+//!   congestion window that also reacts to the peer's CN flag. No FEC.
 //!
 //! The on-wire framing is v1 ([`crate::datagram`]); the algorithm here is
 //! framing-agnostic and is what an RDPEUDP2 codec would later reuse.
@@ -26,7 +24,8 @@ use std::collections::{BTreeMap, VecDeque};
 
 use crate::datagram::{Datagram, SourcePacket};
 use crate::pdu::{
-    AckVectorElement, AckVectorHeader, SourcePayloadHeader, UdpVersion, VectorElementState,
+    AckVectorElement, AckVectorHeader, FecFlags, FecHeader, SourcePayloadHeader, UdpVersion,
+    VectorElementState,
 };
 
 /// Which end of the connection this instance is. macrdp (the RDP server) is the
@@ -122,8 +121,8 @@ pub struct StepOutput {
     pub delivered: Vec<Vec<u8>>,
     /// Encoded datagrams to transmit.
     pub to_send: Vec<Vec<u8>>,
-    /// Diagnostics: how many in-flight **data** segments were retransmitted this
-    /// step because their RTO elapsed. The state machine is sans-I/O and silent;
+    /// Diagnostics: how many **data** segments were retransmitted this step, because
+    /// the peer reported later ones without them or their RTO elapsed. The state machine is sans-I/O and silent;
     /// the caller (the UDP listener) logs this so a lossy-link soak can confirm
     /// the recovery path is actually firing. Zero on a clean link.
     pub retransmits: usize,
@@ -151,15 +150,90 @@ enum ConnState {
 
 struct Unacked {
     seq: u32,
+    /// `snCoded` of the latest transmission. Every transmission takes a new one,
+    /// so it orders them in time, which `seq` can't for a retransmission.
+    coded: u32,
     payload: Vec<u8>,
     last_sent_ms: u64,
-    /// RTO retransmissions so far; each doubles the wait before the next.
+    /// Retransmissions so far; each doubles the RTO.
     retries: u32,
+    /// The peer has it, but not yet everything before it.
+    acked: bool,
+    /// Taken to be lost: due for retransmission, and no longer in flight.
+    lost: bool,
 }
 
 /// The largest RTO backoff shift: the wait grows to `rto_ms << MAX_RTO_BACKOFF_SHIFT`
 /// (16x, 4.8 s at the default 300 ms) and stays there.
 const MAX_RTO_BACKOFF_SHIFT: u32 = 4;
+
+/// A datagram is lost once one sent this many transmissions later has arrived
+/// (MS-RDPEUDP 3.1.1.4.1).
+const LOSS_THRESHOLD: u32 = 3;
+
+/// Send an ACK of ACKs with every this many data packets (MS-RDPEUDP 2.2.2.6).
+const ACK_OF_ACKS_INTERVAL: u32 = 20;
+
+/// Congestion window limits, in datagrams.
+///
+/// `MIN_CWND` is above a textbook minimum, and a loss takes 30%, not half: a video
+/// stream that loses 1-2% on Wi-Fi would otherwise fall seconds behind (see
+/// `video_over_a_lossy_link_keeps_flowing`). The encoder lowers its bitrate itself.
+const INITIAL_CWND: usize = 10;
+const MIN_CWND: usize = 16;
+/// The window after an RTO, when ACKs have stopped altogether.
+const RTO_CWND: usize = 4;
+
+/// `a` is after `b` in 32-bit wrapping sequence space.
+fn seq_after(a: u32, b: u32) -> bool {
+    a != b && seq_leq(b, a)
+}
+
+/// NewReno (MS-RDPEUDP 3.1.1.8 asks for some variant of it), in datagrams.
+struct Congestion {
+    cwnd: usize,
+    ssthresh: usize,
+    /// Datagrams acknowledged towards the next increase in congestion avoidance.
+    credit: usize,
+    /// First sequence number not yet sent at the last reduction. Losses below it
+    /// belong to the same event and don't reduce the window again.
+    recovery_end: u32,
+}
+
+impl Congestion {
+    fn new(first_seq: u32) -> Self {
+        Self {
+            cwnd: INITIAL_CWND,
+            ssthresh: usize::MAX,
+            credit: 0,
+            recovery_end: first_seq,
+        }
+    }
+
+    fn on_ack(&mut self, acked: usize) {
+        if self.cwnd < self.ssthresh {
+            self.cwnd = (self.cwnd + acked).min(self.ssthresh);
+            return;
+        }
+        self.credit += acked;
+        if self.credit >= self.cwnd {
+            self.credit -= self.cwnd;
+            self.cwnd += 1;
+        }
+    }
+
+    /// React to the loss of `seq`; `false` if that event was already handled.
+    fn on_loss(&mut self, seq: u32, send_next: u32) -> bool {
+        if !seq_leq(self.recovery_end, seq) {
+            return false;
+        }
+        self.ssthresh = (self.cwnd * 7 / 10).max(MIN_CWND);
+        self.cwnd = self.ssthresh;
+        self.credit = 0;
+        self.recovery_end = send_next;
+        true
+    }
+}
 
 /// A reliable RDPEUDP v1 transport endpoint.
 pub struct RdpeudpState {
@@ -179,8 +253,19 @@ pub struct RdpeudpState {
 
     // Send side.
     send_next: u32,
+    /// `snCoded` of the next data packet, retransmissions included.
+    coded_next: u32,
     out_queue: VecDeque<u8>,
+    /// Sent and not cumulatively acknowledged, with no gaps in `seq`.
     unacked: VecDeque<Unacked>,
+    congestion: Congestion,
+    /// Highest `snCoded` the peer is known to have received.
+    newest_acked_coded: Option<u32>,
+    /// The next data packet must carry CWR.
+    cwr_pending: bool,
+    since_ack_of_acks: u32,
+    /// Smoothed round-trip time, once measured.
+    srtt_ms: Option<u64>,
     syn_last_sent_ms: u64,
     /// When we last emitted any datagram; drives the keepalive.
     last_sent_ms: u64,
@@ -222,8 +307,14 @@ impl RdpeudpState {
             // against mstsc — without the +1 the receiver is off by one and buffers
             // every data packet forever; see `recv_next` init on the SYN below.)
             send_next: cfg.initial_seq.wrapping_add(1),
+            coded_next: cfg.initial_seq.wrapping_add(1),
             out_queue: VecDeque::new(),
             unacked: VecDeque::new(),
+            congestion: Congestion::new(cfg.initial_seq.wrapping_add(1)),
+            newest_acked_coded: None,
+            cwr_pending: false,
+            since_ack_of_acks: 0,
+            srtt_ms: None,
             syn_last_sent_ms: 0,
             last_sent_ms: 0,
             recv_next: 0,
@@ -275,7 +366,7 @@ impl RdpeudpState {
         let mut out = StepOutput::default();
         if let Some(bytes) = inbound {
             if let Ok(dg) = Datagram::decode(bytes) {
-                self.handle(&dg, &mut out);
+                self.handle(now_ms, &dg, &mut out);
             }
             // Malformed datagrams are dropped (UDP — anything can arrive).
         }
@@ -283,7 +374,7 @@ impl RdpeudpState {
         out
     }
 
-    fn handle(&mut self, dg: &Datagram, out: &mut StepOutput) {
+    fn handle(&mut self, now_ms: u64, dg: &Datagram, out: &mut StepOutput) {
         // Learn the peer's first sequence number from its SYN / SYN+ACK.
         if let Some(syn) = &dg.syn {
             self.peer_recv_window = self.peer_recv_window.max(dg.fec.recv_window).max(1);
@@ -334,8 +425,9 @@ impl RdpeudpState {
             }
         }
 
-        // Release packets the peer has cumulatively acknowledged.
-        self.process_ack(dg.fec.snd_source_ack);
+        if let Some(vector) = &dg.ack_vector {
+            self.process_ack(now_ms, &dg.fec, vector);
+        }
 
         // Take in a source payload.
         if let Some(src) = &dg.source {
@@ -343,16 +435,80 @@ impl RdpeudpState {
         }
     }
 
-    fn process_ack(&mut self, snd_source_ack: i32) {
-        let ack = snd_source_ack as u32;
-        while let Some(front) = self.unacked.front() {
-            // Drop everything up to and including the cumulative ack.
-            if seq_leq(front.seq, ack) {
-                self.unacked.pop_front();
-            } else {
-                break;
+    /// MS-RDPEUDP 2.2.2.1 / 2.2.2.7: `snSourceAck` is the **highest** sequence
+    /// number the peer has seen, not a cumulative ACK. The ACK vector walks down
+    /// from it and says which packets arrived; the others still have to be resent.
+    fn process_ack(&mut self, now_ms: u64, fec: &FecHeader, vector: &AckVectorHeader) {
+        let highest = fec.snd_source_ack as u32;
+        if !seq_after(self.send_next, highest) {
+            return; // acknowledges something never sent
+        }
+        let in_flight = self.in_flight();
+        let was_limited = in_flight >= self.congestion.cwnd;
+
+        let mut newly_acked = 0;
+        if let Some(first) = self.unacked.front().map(|e| e.seq) {
+            let mut seq = highest;
+            'vector: for element in &vector.elements {
+                // Windows encodes a run of n as n - 1.
+                for _ in 0..=element.run_length {
+                    if !seq_leq(first, seq) {
+                        break 'vector;
+                    }
+                    let entry = &mut self.unacked[seq.wrapping_sub(first) as usize];
+                    if element.state == VectorElementState::Received && !entry.acked {
+                        entry.acked = true;
+                        entry.payload = Vec::new();
+                        newly_acked += 1;
+                        // The ACK of a retransmitted packet may be for an earlier
+                        // copy, so it says nothing about time or order.
+                        if entry.retries == 0 {
+                            if self
+                                .newest_acked_coded
+                                .is_none_or(|newest| seq_after(entry.coded, newest))
+                            {
+                                self.newest_acked_coded = Some(entry.coded);
+                            }
+                            if !fec.flags.contains(FecFlags::ACK_DELAYED) {
+                                let sample = now_ms.saturating_sub(entry.last_sent_ms);
+                                self.srtt_ms =
+                                    Some(self.srtt_ms.map_or(sample, |s| (7 * s + sample) / 8));
+                            }
+                        }
+                    }
+                    seq = seq.wrapping_sub(1);
+                }
             }
         }
+        while self.unacked.front().is_some_and(|e| e.acked) {
+            self.unacked.pop_front();
+        }
+        if newly_acked > 0 && was_limited {
+            self.congestion.on_ack(newly_acked);
+        }
+
+        if let Some(newest) = self.newest_acked_coded {
+            for entry in self.unacked.iter_mut().filter(|e| !e.acked && !e.lost) {
+                if seq_leq(entry.coded.wrapping_add(LOSS_THRESHOLD), newest) {
+                    entry.lost = true;
+                    self.cwr_pending |= self.congestion.on_loss(entry.seq, self.send_next);
+                }
+            }
+        }
+        if fec.flags.contains(FecFlags::CN) {
+            self.cwr_pending |= self.congestion.on_loss(highest, self.send_next);
+        }
+    }
+
+    /// Datagrams believed to be on the wire.
+    fn in_flight(&self) -> usize {
+        self.unacked.iter().filter(|e| !e.acked && !e.lost).count()
+    }
+
+    /// The RTO before backoff: twice the RTT, but at least `rto_ms`
+    /// (MS-RDPEUDP 3.1.6.1).
+    fn base_rto_ms(&self) -> u64 {
+        self.cfg.rto_ms.max(2 * self.srtt_ms.unwrap_or(0))
     }
 
     fn recv_source(&mut self, src: &SourcePacket, out: &mut StepOutput) {
@@ -423,63 +579,79 @@ impl RdpeudpState {
         let ack_vector = self.ack_vector();
         let mut sent_data = false;
 
-        // Retransmit unacked packets whose RTO elapsed. Each retransmission of the
-        // same packet doubles its wait (up to `MAX_RTO_BACKOFF_SHIFT`), so a peer
-        // that stops acknowledging gets less and less traffic, not a steady stream.
-        for entry in &mut self.unacked {
-            let rto = self.cfg.rto_ms << entry.retries.min(MAX_RTO_BACKOFF_SHIFT);
+        // An RTO that elapsed is a loss too, and a sign that ACKs have stopped, so
+        // the window falls to `RTO_CWND`. Each retransmission of the same packet
+        // doubles its wait (up to `MAX_RTO_BACKOFF_SHIFT`), so a peer that stops
+        // acknowledging gets less and less traffic, not a steady stream.
+        let base_rto = self.base_rto_ms();
+        for entry in self.unacked.iter_mut().filter(|e| !e.acked && !e.lost) {
+            let rto = base_rto << entry.retries.min(MAX_RTO_BACKOFF_SHIFT);
             if now_ms.wrapping_sub(entry.last_sent_ms) >= rto {
-                entry.last_sent_ms = now_ms;
-                entry.retries = entry.retries.saturating_add(1);
-                out.to_send.push(encode_data(
-                    self.recv_next,
-                    self.have_peer_seq,
-                    self.cfg.recv_window,
-                    entry.seq,
-                    &entry.payload,
-                    ack_vector.clone(),
-                ));
-                sent_data = true;
-                out.retransmits += 1;
+                entry.lost = true;
+                self.congestion.on_loss(entry.seq, self.send_next);
+                self.congestion.cwnd = RTO_CWND;
+                self.cwr_pending = true;
             }
         }
 
-        // Send new data while the in-flight window allows.
+        // Resend what was lost, oldest first: the peer can't deliver past a gap.
+        let mut in_flight = self.in_flight();
+        for i in 0..self.unacked.len() {
+            if in_flight >= self.congestion.cwnd {
+                break;
+            }
+            if !self.unacked[i].lost || self.unacked[i].acked {
+                continue;
+            }
+            let coded = self.coded_next;
+            let entry = &mut self.unacked[i];
+            entry.lost = false;
+            entry.coded = coded;
+            entry.last_sent_ms = now_ms;
+            entry.retries = entry.retries.saturating_add(1);
+            let (seq, payload) = (entry.seq, entry.payload.clone());
+            let datagram = self.encode_data(seq, payload, &ack_vector);
+            out.to_send.push(datagram);
+            sent_data = true;
+            in_flight += 1;
+            out.retransmits += 1;
+        }
+
+        // Send new data while the peer's receive window and the congestion window
+        // allow. (Lossy flows keep nothing in `unacked`, so neither blocks them.)
         let max_payload = (self.cfg.mtu as usize)
             .saturating_sub(HEADERS_OVERHEAD)
             .max(1);
-        while !self.out_queue.is_empty() && self.unacked.len() < self.peer_recv_window as usize {
+        while !self.out_queue.is_empty()
+            && self.unacked.len() < self.peer_recv_window as usize
+            && in_flight < self.congestion.cwnd
+        {
             let take = self.out_queue.len().min(max_payload);
             let payload: Vec<u8> = self.out_queue.drain(..take).collect();
             let seq = self.send_next;
             self.send_next = self.send_next.wrapping_add(1);
-            let datagram = encode_data(
-                self.recv_next,
-                self.have_peer_seq,
-                self.cfg.recv_window,
-                seq,
-                &payload,
-                ack_vector.clone(),
-            );
+            // Reliable: keep it until acknowledged. Lossy: send once and forget.
+            if self.cfg.mode == DeliveryMode::Reliable {
+                self.unacked.push_back(Unacked {
+                    seq,
+                    coded: self.coded_next,
+                    payload: payload.clone(),
+                    last_sent_ms: now_ms,
+                    retries: 0,
+                    acked: false,
+                    lost: false,
+                });
+                in_flight += 1;
+            }
+            let datagram = self.encode_data(seq, payload, &ack_vector);
             // Lossy redundancy spike: ship a second identical copy (same seq) so
             // independent loss only costs us at p². The peer de-dups by seq, so
             // the upper layer never sees it. Reliable mode never duplicates (it
-            // has RTO retransmit instead).
+            // retransmits instead).
             if self.cfg.mode == DeliveryMode::Lossy && self.cfg.duplicate_lossy_sends {
                 out.to_send.push(datagram.clone());
             }
             out.to_send.push(datagram);
-            // Reliable: track for RTO retransmit until acked. Lossy: send once and
-            // forget (no retransmit) — `unacked` stays empty, so the window check
-            // above never blocks and the retransmit loop is a no-op.
-            if self.cfg.mode == DeliveryMode::Reliable {
-                self.unacked.push_back(Unacked {
-                    seq,
-                    payload,
-                    last_sent_ms: now_ms,
-                    retries: 0,
-                });
-            }
             sent_data = true;
         }
 
@@ -511,47 +683,90 @@ impl RdpeudpState {
         }
     }
 
+    /// `snSourceAck`: the highest sequence number seen. Before any data that is the
+    /// peer's ISN (or -1 before its SYN).
     fn ack_num(&self) -> i32 {
-        // Cumulative: the highest in-order sequence delivered so far. Before any
-        // data, one below the peer's ISN ("nothing received").
-        if self.have_peer_seq {
-            self.recv_next.wrapping_sub(1) as i32
-        } else {
-            -1
+        if !self.have_peer_seq {
+            return -1;
+        }
+        self.highest_seen() as i32
+    }
+
+    fn highest_seen(&self) -> u32 {
+        // The reorder buffer holds only what is ahead of `recv_next`, but its keys
+        // are plain integers: compare by distance so a wrap doesn't matter.
+        let ahead = self
+            .reorder
+            .keys()
+            .map(|seq| seq.wrapping_sub(self.recv_next))
+            .max();
+        match ahead {
+            Some(ahead) => self.recv_next.wrapping_add(ahead),
+            None => self.recv_next.wrapping_sub(1),
         }
     }
 
-    /// Build the selective-ACK vector for an outbound ACK. MS-RDPEUDP 2.2.2.7: the
-    /// first element describes the datagram at `snSourceAck` (= `recv_next - 1`)
-    /// and subsequent runs go to *decreasing* sequence numbers. We deliver strictly
-    /// in order, so the contiguous source-packet run ending at `snSourceAck` — back
-    /// to the first source packet (`peer_isn + 1`; the SYN at `peer_isn` is acked by
-    /// `snSourceAck` itself, not the source vector) — is all `Received`, emitted as
-    /// run-length elements (≤63 each), bounded by our advertised receive window.
-    ///
-    /// A real (non-empty) vector is REQUIRED for mstsc to retire the datagram —
-    /// with an empty vector mstsc ignores the ACK and retransmits forever (verified
-    /// live). Selective NACK runs (gaps in `reorder`) are a later refinement; while
-    /// the stream stays in order this exact vector is correct.
+    /// The ACK vector: runs of received / missing datagrams from `snSourceAck` down
+    /// (MS-RDPEUDP 2.2.2.7), covering our receive window. Windows writes a run of n
+    /// as n - 1. mstsc ignores an ACK whose vector is empty, so with no data yet
+    /// it acknowledges the SYN, as Windows does.
     fn ack_vector(&self) -> AckVectorHeader {
+        let mut elements: Vec<AckVectorElement> = Vec::new();
         if !self.have_peer_seq {
-            return AckVectorHeader { elements: vec![] };
+            return AckVectorHeader { elements };
         }
-        let mut count = self
-            .recv_next
-            .wrapping_sub(self.peer_isn)
-            .saturating_sub(1)
-            .min(u32::from(self.cfg.recv_window));
-        let mut elements = Vec::new();
-        while count > 0 {
-            let run = count.min(63) as u8;
-            elements.push(AckVectorElement {
-                state: VectorElementState::Received,
-                run_length: run,
-            });
-            count -= u32::from(run);
+        let mut seq = self.highest_seen();
+        let lowest = {
+            let in_order = self.recv_next.wrapping_sub(self.peer_isn).saturating_sub(1);
+            self.recv_next
+                .wrapping_sub(in_order.min(u32::from(self.cfg.recv_window)).max(1))
+        };
+        while seq_leq(lowest, seq) {
+            let state = if seq_after(self.recv_next, seq) || self.reorder.contains_key(&seq) {
+                VectorElementState::Received
+            } else {
+                VectorElementState::NotYetReceived
+            };
+            match elements.last_mut() {
+                Some(run) if run.state == state && run.run_length < 63 => run.run_length += 1,
+                _ => elements.push(AckVectorElement {
+                    state,
+                    run_length: 0,
+                }),
+            }
+            seq = seq.wrapping_sub(1);
         }
         AckVectorHeader { elements }
+    }
+
+    /// One data packet with the current ACK, taking the next `snCoded`.
+    fn encode_data(&mut self, seq: u32, payload: Vec<u8>, ack_vector: &AckVectorHeader) -> Vec<u8> {
+        let coded = self.coded_next;
+        self.coded_next = coded.wrapping_add(1);
+        let mut datagram = Datagram::data(
+            self.ack_num(),
+            self.cfg.recv_window,
+            ack_vector.clone(),
+            SourcePacket {
+                header: SourcePayloadHeader {
+                    sn_coded: coded,
+                    sn_source_start: seq,
+                },
+                payload,
+            },
+        );
+        if self.cfg.mode == DeliveryMode::Reliable {
+            if std::mem::take(&mut self.cwr_pending) {
+                datagram.fec.flags |= FecFlags::CWR;
+            }
+            self.since_ack_of_acks += 1;
+            if self.since_ack_of_acks >= ACK_OF_ACKS_INTERVAL {
+                self.since_ack_of_acks = 0;
+                let cumulative = self.unacked.front().map_or(self.send_next, |e| e.seq);
+                datagram = datagram.with_ack_of_acks(cumulative.wrapping_sub(1));
+            }
+        }
+        datagram.encode().expect("encode data")
     }
 
     fn encode_syn(&self) -> Vec<u8> {
@@ -585,37 +800,8 @@ impl RdpeudpState {
     }
 }
 
-/// FEC header (8) + ACK vector (4, min) + source payload header (8).
-const HEADERS_OVERHEAD: usize = 8 + 4 + 8;
-
-fn encode_data(
-    recv_next: u32,
-    have_peer_seq: bool,
-    recv_window: u16,
-    seq: u32,
-    payload: &[u8],
-    ack_vector: AckVectorHeader,
-) -> Vec<u8> {
-    let ack = if have_peer_seq {
-        recv_next.wrapping_sub(1) as i32
-    } else {
-        -1
-    };
-    Datagram::data(
-        ack,
-        recv_window,
-        ack_vector,
-        SourcePacket {
-            header: SourcePayloadHeader {
-                sn_coded: seq,
-                sn_source_start: seq,
-            },
-            payload: payload.to_vec(),
-        },
-    )
-    .encode()
-    .expect("encode data")
-}
+/// FEC header (8) + ACK vector (4, min) + ACK of ACKs (4) + source payload header (8).
+const HEADERS_OVERHEAD: usize = 8 + 4 + 4 + 8;
 
 #[cfg(test)]
 mod tests {
@@ -635,17 +821,22 @@ mod tests {
 
     /// A DATA datagram whose cumulative ack is `ack`, carrying `payload` at `seq`.
     fn data_with_ack(ack: u32, seq: u32, payload: &[u8]) -> Vec<u8> {
-        // `encode_data` acks `recv_next - 1`.
-        encode_data(
-            ack.wrapping_add(1),
-            true,
+        Datagram::data(
+            ack as i32,
             8,
-            seq,
-            payload,
             AckVectorHeader {
                 elements: Vec::new(),
             },
+            SourcePacket {
+                header: SourcePayloadHeader {
+                    sn_coded: seq,
+                    sn_source_start: seq,
+                },
+                payload: payload.to_vec(),
+            },
         )
+        .encode()
+        .expect("encode data")
     }
 
     /// A server that has answered a SYN from a client with ISN 1000, and the ISN
@@ -1115,6 +1306,241 @@ mod tests {
             out.retransmits, 0,
             "acked segment is no longer retransmitted"
         );
+    }
+
+    // ---- Acknowledgement, loss and congestion --------------------------------
+
+    /// A Windows-style ACK: `runs` go down from `highest` as (received, count).
+    fn windows_ack(highest: u32, flags: FecFlags, runs: &[(bool, u8)]) -> Vec<u8> {
+        let elements = runs
+            .iter()
+            .map(|(received, count)| AckVectorElement {
+                state: if *received {
+                    VectorElementState::Received
+                } else {
+                    VectorElementState::NotYetReceived
+                },
+                run_length: count - 1,
+            })
+            .collect();
+        let mut ack = Datagram::ack(highest as i32, 1024, AckVectorHeader { elements });
+        ack.fec.flags |= flags;
+        ack.encode().unwrap()
+    }
+
+    /// A server with `n` packets (9001..) in flight.
+    fn server_with_in_flight(n: usize) -> (RdpeudpState, u64) {
+        let (_client, mut server, now) = handshook();
+        server.peer_recv_window = 1024;
+        server.congestion.cwnd = 64;
+        let size = usize::from(server.cfg.mtu) - HEADERS_OVERHEAD;
+        assert_eq!(server.enqueue(now, &vec![7; n * size]).to_send.len(), n);
+        (server, now)
+    }
+
+    fn sources(out: &StepOutput) -> Vec<(u32, u32, FecFlags)> {
+        out.to_send
+            .iter()
+            .filter_map(|dg| {
+                let d = Datagram::decode(dg).unwrap();
+                let h = d.source?.header;
+                Some((h.sn_source_start, h.sn_coded, d.fec.flags))
+            })
+            .collect()
+    }
+
+    /// The bug that wedged mstsc: the peer saw 9001 and 9003..=9006 but not 9002.
+    /// `snSourceAck` is then 9006, which must not release 9002; it is resent at
+    /// once, with a new `snCoded` and CWR.
+    #[test]
+    fn a_reported_gap_is_resent_at_once() {
+        let (mut server, now) = server_with_in_flight(6);
+        let ack = windows_ack(9006, FecFlags::CN, &[(true, 4), (false, 1), (true, 1)]);
+        let out = server.step(now + 2, Some(&ack));
+        assert_eq!(out.retransmits, 1);
+        let resent = sources(&out);
+        assert_eq!((resent[0].0, resent[0].1), (9002, 9007));
+        assert!(resent[0].2.contains(FecFlags::CWR));
+        assert_eq!(server.unacked.front().unwrap().seq, 9002);
+
+        // Repeats of the same report neither resend it again nor cut the window again.
+        let cwnd = server.congestion.cwnd;
+        assert_eq!(cwnd, 44);
+        let out = server.step(now + 3, Some(&ack));
+        assert_eq!((out.retransmits, server.congestion.cwnd), (0, cwnd));
+
+        // Once it arrives, everything is released.
+        server.step(now + 4, Some(&windows_ack(9006, FecFlags::empty(), &[(true, 6)])));
+        assert!(server.unacked.is_empty());
+    }
+
+    /// Reordering by one or two packets is not a loss.
+    #[test]
+    fn a_small_gap_waits() {
+        let (mut server, now) = server_with_in_flight(6);
+        let ack = windows_ack(9004, FecFlags::empty(), &[(true, 2), (false, 1), (true, 1)]);
+        assert_eq!(server.step(now + 2, Some(&ack)).retransmits, 0);
+        assert_eq!(server.unacked.len(), 5);
+    }
+
+    /// A retransmission that is lost as well is noticed from later packets,
+    /// without waiting for the RTO.
+    #[test]
+    fn a_lost_retransmission_is_resent() {
+        let (mut server, now) = server_with_in_flight(6);
+        let gap = windows_ack(9006, FecFlags::empty(), &[(true, 5), (false, 1)]);
+        assert_eq!(server.step(now + 2, Some(&gap)).retransmits, 1);
+        let size = usize::from(server.cfg.mtu) - HEADERS_OVERHEAD;
+        assert_eq!(server.enqueue(now + 3, &vec![7; 3 * size]).to_send.len(), 3);
+        let gap = windows_ack(9009, FecFlags::empty(), &[(true, 8), (false, 1)]);
+        let out = server.step(now + 5, Some(&gap));
+        assert_eq!(sources(&out)[0].0, 9001);
+    }
+
+    /// Bytes captured from Windows: after one packet `snSourceAck` 1 with element
+    /// 0x00, after four `snSourceAck` 4 with element 0x03 (count - 1). We write the
+    /// same.
+    #[test]
+    fn ack_runs_are_count_minus_one() {
+        let (mut server, now) = server_with_in_flight(4);
+        let mut ack = 9004u32.to_be_bytes().to_vec();
+        ack.extend([0x00, 0xc6, 0x00, 0x04, 0x00, 0x01, 0x03, 0xb5]);
+        server.step(now, Some(&ack));
+        assert!(server.unacked.is_empty());
+
+        let (_client, mut server, now) = handshook();
+        for (seq, element) in [(1001, 0x00), (1002, 0x01), (1003, 0x02)] {
+            let out = server.step(now, Some(&data_with_ack(9000, seq, b"x")));
+            assert_eq!(out.to_send[0][..4], seq.to_be_bytes());
+            assert_eq!(out.to_send[0][8..11], [0, 1, element]);
+        }
+    }
+
+    /// We report our own gaps the same way.
+    #[test]
+    fn our_ack_reports_a_gap() {
+        let (_client, mut server, now) = handshook();
+        server.step(now, Some(&data_with_ack(9000, 1001, b"x")));
+        let out = server.step(now, Some(&data_with_ack(9000, 1004, b"x")));
+        let ack = Datagram::decode(&out.to_send[0]).unwrap();
+        assert_eq!(ack.fec.snd_source_ack, 1004);
+        let runs: Vec<_> = ack
+            .ack_vector
+            .unwrap()
+            .elements
+            .iter()
+            .map(|e| (e.state, e.run_length))
+            .collect();
+        assert_eq!(
+            runs,
+            [
+                (VectorElementState::Received, 0),
+                (VectorElementState::NotYetReceived, 1),
+                (VectorElementState::Received, 0),
+            ]
+        );
+    }
+
+    /// When ACKs stop, an RTO resends a few of the oldest packets, not the whole
+    /// window.
+    #[test]
+    fn an_rto_does_not_resend_the_whole_window() {
+        let (mut server, now) = server_with_in_flight(40);
+        let out = server.step(now + server.cfg.rto_ms, None);
+        let seqs: Vec<u32> = sources(&out).iter().map(|s| s.0).collect();
+        assert_eq!(seqs, [9001, 9002, 9003, 9004]);
+        // The peer had them all along: one ACK clears everything.
+        let ack = windows_ack(9040, FecFlags::empty(), &[(true, 40)]);
+        server.step(now + server.cfg.rto_ms + 1, Some(&ack));
+        assert!(server.unacked.is_empty());
+    }
+
+    /// The congestion window limits a burst and grows as ACKs arrive.
+    #[test]
+    fn the_congestion_window_limits_and_grows() {
+        let (_client, mut server, now) = handshook();
+        server.peer_recv_window = 1024;
+        let out = server.enqueue(now, &vec![7; 200_000]);
+        assert_eq!(out.to_send.len(), INITIAL_CWND);
+        let ack = windows_ack(9010, FecFlags::empty(), &[(true, 10)]);
+        let out = server.step(now + 1, Some(&ack));
+        assert_eq!(out.to_send.len(), 2 * INITIAL_CWND);
+    }
+
+    /// MS-RDPEUDP 2.2.2.6: every 20 packets the sender says up to where it has
+    /// been acknowledged.
+    #[test]
+    fn every_twentieth_packet_carries_an_ack_of_acks() {
+        let (_client, mut server, now) = handshook();
+        server.peer_recv_window = 1024;
+        server.congestion.cwnd = 64;
+        let mut resets = Vec::new();
+        for i in 1..=40u32 {
+            let out = server.enqueue(now, b"x");
+            let d = Datagram::decode(&out.to_send[0]).unwrap();
+            assert_eq!(d.source.unwrap().payload, b"x");
+            if let Some(reset) = d.ack_of_acks {
+                resets.push((i, reset));
+            }
+            server.step(now, Some(&windows_ack(9000 + i, FecFlags::empty(), &[(true, 1)])));
+        }
+        assert_eq!(resets, [(20, 9019), (40, 9039)]);
+    }
+
+    /// 20 s of 14 Mbit/s video at 60 frames a second over a 5 ms link that
+    /// loses 2% each way: every frame arrives, and none waits long.
+    #[test]
+    fn video_over_a_lossy_link_keeps_flowing() {
+        let (mut client, mut server, start) = handshook();
+        server.peer_recv_window = 1024;
+        client.cfg.recv_window = 1024;
+        let frame = vec![7u8; 29_000];
+        let mut rng = 7u64;
+        let mut wire: VecDeque<(u64, bool, Vec<u8>)> = VecDeque::new();
+        let mut sent_at = VecDeque::new();
+        let (mut got, mut worst) = (0usize, 0);
+        for now in start..start + 20_000 {
+            let mut out = Vec::new();
+            if (now - start).is_multiple_of(17) && now < start + 18_000 {
+                sent_at.push_back(now);
+                out = server.enqueue(now, &frame).to_send;
+            }
+            if now.is_multiple_of(75) {
+                out.extend(server.step(now, None).to_send);
+            }
+            let mut back = Vec::new();
+            while wire.front().is_some_and(|(at, ..)| *at <= now) {
+                let (_, to_client, dg) = wire.pop_front().unwrap();
+                if to_client {
+                    let o = client.step(now, Some(&dg));
+                    got += o.delivered.iter().map(Vec::len).sum::<usize>();
+                    back.extend(o.to_send);
+                } else {
+                    out.extend(server.step(now, Some(&dg)).to_send);
+                }
+            }
+            while got >= frame.len() {
+                got -= frame.len();
+                worst = worst.max(now - sent_at.pop_front().unwrap());
+            }
+            for (to_client, dgs) in [(true, out), (false, back)] {
+                for dg in dgs {
+                    if lcg(&mut rng) % 100 >= 2 {
+                        wire.push_back((now + 5, to_client, dg));
+                    }
+                }
+            }
+        }
+        assert!(sent_at.is_empty(), "{} frames never arrived", sent_at.len());
+        assert!(worst < 200, "worst frame delay {worst} ms");
+    }
+
+    /// An ACK of something never sent is ignored.
+    #[test]
+    fn an_ack_beyond_what_was_sent_is_ignored() {
+        let (mut server, now) = server_with_in_flight(3);
+        server.step(now, Some(&windows_ack(9004, FecFlags::empty(), &[(true, 4)])));
+        assert_eq!(server.unacked.len(), 3);
     }
 
     // ---- P2.2: lossy delivery mode (UdpFecL) -------------------------------

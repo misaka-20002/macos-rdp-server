@@ -35,6 +35,19 @@ root `cargo test`/`fmt --all` don't reach a non-member crate). `target/` and
 
 ## Milestone status
 
+- **Acknowledgement, loss and congestion as the spec says (2026-12-28):** `snSourceAck`
+  is the **highest** source sequence number the peer has seen, not a cumulative ACK
+  (MS-RDPEUDP 2.2.2.1, 3.1.5.1.2). The sender used to release everything up to it, so a
+  lost packet counted as received as soon as a later one arrived and was never resent:
+  the client could not deliver past the gap, stopped acknowledging frames, and the watchdog
+  moved the picture to TCP (what a live mstsc log fits: after 90 s, `since_ack_ms=3002`,
+  `retransmit_delta=0`). Earlier notes here and in `docs/` that call the ACK cumulative, or put the wedge
+  down to congestion alone, predate this. Now the ACK vector decides (runs are
+  **count - 1**, as Windows writes them), a packet is resent once three sent after it have
+  arrived, every transmission has a new `snCoded`, CN is answered with CWR, an ACK of
+  ACKs goes out every 20 packets, our own ACKs report gaps, and a NewReno window limits
+  what is in flight.
+
 - **Property tests (done, 2026-06-28):** `proptest` (a `[dev-dependencies]` — only
   pulled by the standalone test build, so the macrdp build graph is unchanged) drives
   three randomized properties in `state.rs`'s `mod tests`, complementing the

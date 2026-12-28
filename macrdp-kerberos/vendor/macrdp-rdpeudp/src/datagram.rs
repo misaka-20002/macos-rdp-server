@@ -4,10 +4,8 @@
 //!
 //! This is the wire layer the reliability state machine ([`crate::state`]) emits
 //! and consumes. It deliberately models only what that machine needs (SYN /
-//! SYN+ACK / data / ack); it never *produces* the optional FEC or ACK-of-acks
-//! sections. On decode it *skips* an inbound RDPUDP_ACK_OF_ACKVECTOR_HEADER
-//! (real mstsc sets it periodically) so the source payload after it stays
-//! aligned. The RDPEUDP2 (`0x0101`) data framing is a separate, spike-gated
+//! SYN+ACK / data / ack / ACK of ACKs); it never *produces* the optional FEC
+//! sections. The RDPEUDP2 (`0x0101`) data framing is a separate, spike-gated
 //! codec — see the crate docs.
 //!
 //! [`pdu`]: crate::pdu
@@ -38,6 +36,9 @@ pub struct SourcePacket {
 pub struct Datagram {
     pub fec: FecHeader,
     pub ack_vector: Option<AckVectorHeader>,
+    /// RDPUDP_ACK_OF_ACKVECTOR_HEADER: the highest sequence number up to which the
+    /// sender has everything acknowledged.
+    pub ack_of_acks: Option<u32>,
     pub source: Option<SourcePacket>,
     pub syn: Option<SynData>,
     pub correlation: Option<CorrelationId>,
@@ -70,6 +71,7 @@ impl Datagram {
                 flags,
             },
             ack_vector,
+            ack_of_acks: None,
             source: None,
             syn: Some(syn),
             correlation: None,
@@ -97,6 +99,7 @@ impl Datagram {
                 flags: FecFlags::SYN | FecFlags::ACK | FecFlags::SYNEX,
             },
             ack_vector: None,
+            ack_of_acks: None,
             source: None,
             syn: Some(syn),
             correlation: None,
@@ -122,6 +125,7 @@ impl Datagram {
                 flags: FecFlags::DATA | FecFlags::ACK,
             },
             ack_vector: Some(ack_vector),
+            ack_of_acks: None,
             source: Some(source),
             syn: None,
             correlation: None,
@@ -138,11 +142,19 @@ impl Datagram {
                 flags: FecFlags::ACK,
             },
             ack_vector: Some(ack_vector),
+            ack_of_acks: None,
             source: None,
             syn: None,
             correlation: None,
             syn_ex: None,
         }
+    }
+
+    /// Add an ACK of ACKs to a non-SYN datagram.
+    pub fn with_ack_of_acks(mut self, reset_seq: u32) -> Self {
+        self.fec.flags |= FecFlags::ACK_OF_ACKS;
+        self.ack_of_acks = Some(reset_seq);
+        self
     }
 
     /// Peek the FEC flags of a **v1** datagram without a full decode — cheap
@@ -162,7 +174,8 @@ impl Datagram {
 
     pub fn encode(&self) -> EncodeResult<Vec<u8>> {
         // Worst-case size; the cursor encoder only writes what's present.
-        let cap = 8 + 8 + 8 + 4 + 32 + 36 + self.source.as_ref().map_or(0, |s| s.payload.len());
+        let ack = self.ack_vector.as_ref().map_or(0, ironrdp_core::Encode::size);
+        let cap = 8 + ack + 4 + 8 + 8 + 32 + 36 + self.source.as_ref().map_or(0, |s| s.payload.len());
         let mut buf = vec![0u8; cap];
         let written = {
             let mut cursor = WriteCursor::new(&mut buf);
@@ -179,6 +192,9 @@ impl Datagram {
         // source payload; for SYN datagrams the SYN sections follow.
         if let Some(ack) = &self.ack_vector {
             encode_cursor(ack, dst)?;
+        }
+        if let Some(reset_seq) = self.ack_of_acks {
+            dst.write_u32_be(reset_seq);
         }
         if let Some(src) = &self.source {
             encode_cursor(&src.header, dst)?;
@@ -212,14 +228,14 @@ impl Datagram {
 
         // An RDPUDP_ACK_OF_ACKVECTOR_HEADER (single u32 snAckOfAcksSeqNum, 4
         // bytes) sits between the ack vector and the source payload when the
-        // ACK_OF_ACKS flag is set. We don't act on it (cumulative-ACK only), but
-        // it MUST be skipped or the source-payload offset is wrong — real mstsc
-        // sets this periodically, and folding the 4 bytes into the reliable
-        // stream corrupts the TLS record framing (InvalidContentType).
-        if flags.contains(FecFlags::ACK_OF_ACKS) && !flags.contains(FecFlags::SYN) {
+        // ACK_OF_ACKS flag is set. It MUST be read or the source-payload offset is
+        // wrong, which corrupts the TLS record framing.
+        let ack_of_acks = if flags.contains(FecFlags::ACK_OF_ACKS) && !flags.contains(FecFlags::SYN) {
             ensure_size!(in: cursor, size: 4);
-            let _sn_ack_of_acks = cursor.read_u32_be();
-        }
+            Some(cursor.read_u32_be())
+        } else {
+            None
+        };
 
         // For a SYN datagram the trailing bytes are SYN sections, not a source
         // payload; for a data datagram they are the source header + payload.
@@ -253,6 +269,7 @@ impl Datagram {
         Ok(Self {
             fec,
             ack_vector,
+            ack_of_acks,
             source,
             syn,
             correlation,
