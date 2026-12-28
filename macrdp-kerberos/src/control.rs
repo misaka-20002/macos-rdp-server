@@ -164,12 +164,15 @@ mod macos {
     fn run(stop: &AtomicBool) {
         let hold = Rc::new(std::cell::RefCell::new(Hold::default()));
         let mut tap = None;
+        let mut watch = true;
         let mut note = Note::Banner;
         let mut black = None;
         let mut next_check = Instant::now();
         while !stop.load(Ordering::Relaxed) {
             if Instant::now() >= next_check {
-                if tap.is_none() && crate::input::accessibility_access(false) {
+                if watch && crate::input::accessibility_access(false) {
+                    // Once per session: with the permission, trying again won't help.
+                    watch = false;
                     tap = watch_escape(Rc::clone(&hold));
                     if tap.is_some() && note == Note::Banner {
                         note = Note::HoldEscape;

@@ -56,6 +56,8 @@ jobs:
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
           workspaces: macrdp-kerberos
+      - name: Compile the settings app, which takes a minute, before the rest
+        run: DEVELOPER_DIR="$(xcode-select -p)" packaging-kerberos/settings-app/build.sh test 0 packaging/icon.png
       - name: Build the app and its disk image
         run: DEVELOPER_DIR="$(xcode-select -p)" NOTARIZE=0 CODESIGN_IDENTITY=- packaging-kerberos/release.sh
       - name: Check the app

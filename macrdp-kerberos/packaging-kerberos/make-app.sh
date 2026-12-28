@@ -28,8 +28,8 @@ fi
 [ "$IDENTITY" != - ] || [ "${PASSKEYS:-1}" = 0 ] || { echo "CODESIGN_IDENTITY=- needs PASSKEYS=0" >&2; exit 1; }
 
 if [ "${SKIP_BUILD:-0}" != 1 ]; then
-    ( cd "$ROOT" && cargo build --release )
     ( cd "$ROOT/gui" && swift build -c release --product macrdpshield >&2 )
+    ( cd "$ROOT" && cargo build --release )
 fi
 
 # Only replace an app that this script made; the second ID is from before the Apple certificate.
