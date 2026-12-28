@@ -248,6 +248,11 @@ struct SettingsView: View {
                 Slider(value: $server.draft.bitrate, in: 5...60, step: 5)
                 Text("\(Int(server.draft.bitrate)) Mbps").monospacedDigit().frame(width: 64, alignment: .trailing)
             }
+            Toggle(isOn: $server.draft.udp) {
+                Text(L("画面和声音走 UDP（试验）", "Picture and sound over UDP (experimental)"))
+                Text(L("用于 Windows 的远程桌面连接。网络变差时画质会自动降低。延迟高的网络仍走 TCP。",
+                       "For Remote Desktop Connection on Windows. The quality drops while the network is slow. Networks with a high delay stay on TCP."))
+            }
         }
     }
 

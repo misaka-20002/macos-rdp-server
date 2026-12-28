@@ -138,6 +138,16 @@ struct Settings: Equatable {
         set { set("--virtual-display-hidpi", newValue == .off ? nil : newValue.rawValue) }
     }
 
+    /// Like Windows: the picture on a reliable tunnel, sound (which has to be AAC for that) on one that may lose some,
+    /// and fewer bits when the network can't keep up. Clients that can't do it stay on TCP.
+    private static let udpFlags = ["--enable-udp-multitransport", "--udp-migrate-egfx", "--enable-aac",
+                                   "--enable-lossy-audio", "--adaptive-bitrate"]
+
+    var udp: Bool {
+        get { self["--enable-udp-multitransport"] && self["--udp-migrate-egfx"] }
+        set { for flag in Self.udpFlags { self[flag] = newValue } }
+    }
+
     /// The security key answers through the same path as the passkey provider.
     var authenticator: Bool {
         get { self["--webauthn"] }

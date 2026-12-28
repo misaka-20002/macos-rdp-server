@@ -133,6 +133,12 @@ account that signed it.
 The client's touch screen works too (`--touch`). From macOS 27, apps get up to five real fingers. On older versions, and
 in the downloadable app, a tap clicks, a held finger right-clicks, one finger drags and two scroll.
 
+Picture and sound can go over UDP, as with a Windows host. It is experimental and off by default. The switch in the settings
+app stands for `--enable-udp-multitransport --udp-migrate-egfx --enable-aac --enable-lossy-audio --adaptive-bitrate`. The
+server listens for UDP on the port it uses for TCP, so a firewall has to let both through. Only Remote Desktop Connection on
+Windows is known to use it. Other clients, and networks with a delay of 80 ms or more, stay on TCP, and a session goes back to
+TCP if UDP stops working.
+
 ### Managed Macs (MDM)
 
 `packaging-kerberos/make-profile.sh <team ID> [<key>=<value> …]` writes a configuration profile for Intune, Jamf and the

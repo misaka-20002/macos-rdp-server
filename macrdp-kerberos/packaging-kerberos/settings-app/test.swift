@@ -41,6 +41,10 @@ enum Test {
         precondition(settings.ownDisplay && settings["--main-display-while-connected"] && settings["--blank-mac-while-connected"])
 
         settings = original
+        settings.udp = true
+        precondition(settings.udp && settings["--enable-lossy-audio"] && settings["--enable-aac"])
+        settings.udp = false
+        precondition(settings == original)
         settings.allowedUser = "someone@EXAMPLE.COM"
         let kerberos = settings
         settings.usesPassword = true
