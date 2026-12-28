@@ -4,8 +4,9 @@
 //! prompt shows, which is the browser's job. So beyond the user
 //! ([`crate::local_socket::peer_allowed`]), the server accepts only the app's
 //! passkey provider, and its own program when Edge runs it for the extension.
-//! This keeps other programs of the user from asking directly. It can't keep
-//! them from driving the browser itself.
+//! This keeps other programs of the user from asking here. It can't keep them
+//! from driving the browser, or from using the virtual security key
+//! (`--security-key`), which is open to every program like a real one.
 
 use std::os::fd::AsRawFd as _;
 

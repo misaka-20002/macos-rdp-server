@@ -59,8 +59,8 @@ name; where the account in Active Directory has another name or realm, state it 
 
 For passkeys in Edge without the security key driver, open `edge://extensions`, turn on developer mode and load
 `/Applications/macOS RDP Server.app/Contents/Resources/edge-extension`; the server tells Edge which program it runs.
-Requests for passkeys are only taken from Edge and from the app's own passkey provider. That does not stop a program
-of the same user that controls Edge itself.
+The extension's and the passkey provider's requests come over a socket that accepts no other program. The virtual
+security key is open to every browser and app, like a real one, so check the site that the prompt on the client shows.
 
 `start.sh` also gives the session a virtual display of its own, at the client's resolution, with the largest
 scaling (up to 2x) that leaves room for 1440x900 points, on each of the client's monitors. While a

@@ -8,7 +8,7 @@ issues. Each was checked against the code, and all of them were there.
 | # | Issue | Result |
 |---|---|---|
 | 1 | A captured Kerberos request looked new when the unencrypted service name in it was changed | Fixed: the replay cache no longer uses that name. Test added |
-| 2 | Any program of the same user could ask for passkey signatures and choose the site shown | Fixed: only the app's passkey provider and the program that Edge starts are accepted, by code signature, and other code can't be loaded into the app. A program that controls Edge itself can still ask |
+| 2 | Any program of the same user could ask for passkey signatures and choose the site shown | Partly fixed: the socket accepts only the app's passkey provider and the program that Edge starts, by code signature, and other code can't be loaded into the app. With `--security-key`, macOS sees an ordinary FIDO2 key, which serves every browser and app, so any program can still ask it, as with a real key. Every signature needs the user's gesture on the client |
 | 3 | Another change within the 10 minutes cancelled the way back to working sign-in settings | Fixed: the settings and key file that last worked are kept until a logon with the new ones |
 | 4 | "Kerberos logon accepted" counted as proof although the logon could still fail | Fixed: the server logs the end of the logon, and only that counts |
 | 5 | The default account assumes that the Entra user name matches the Active Directory account | Partly fixed: the Mac can't look the account up, so the errors and the README now say to state it |
