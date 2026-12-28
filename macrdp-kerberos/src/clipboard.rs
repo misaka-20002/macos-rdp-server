@@ -1374,8 +1374,18 @@ impl CliprdrBackend for MacCliprdrBackend {
         // decides the descriptor isn't being held. Advertising the cap
         // lets cliprdr issue LockData on the incoming format list and
         // UnlockData on supersession/timeout automatically.
+        //
+        // FILECLIP_NO_FILE_PATHS says file lists carry no source paths.
+        // Without it a client may use paths into its own drives instead
+        // ([MS-RDPECLIP] 3.1.1.3), which only works when they are redirected.
+        // We never send absolute paths (`descriptor_fits_wire`).
+        //
+        // HUGE_FILE_SUPPORT_ENABLED allows reads past 2 GiB; without it
+        // ironrdp-cliprdr refuses to ask for them.
         ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED
+            | ClipboardGeneralCapabilityFlags::FILECLIP_NO_FILE_PATHS
             | ClipboardGeneralCapabilityFlags::CAN_LOCK_CLIPDATA
+            | ClipboardGeneralCapabilityFlags::HUGE_FILE_SUPPORT_ENABLED
     }
 
     fn on_ready(&mut self) {
@@ -2723,6 +2733,13 @@ mod tests {
             initial_remote_copy_pending: false,
         };
         (backend, rx)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn every_file_clipboard_flag_is_offered() {
+        let (backend, _rx) = test_backend();
+        assert_eq!(backend.client_capabilities().bits(), 0x3c);
     }
 
     /// The connect-time fix under test: the client's own initial FormatList
