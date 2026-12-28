@@ -6,6 +6,8 @@ import Network
 @MainActor
 final class ServerConnection {
     struct Failure: LocalizedError {
+        /// Nothing was asked: there is no server, or no client that can answer.
+        static let unavailable = "Unavailable"
         let name: String
         let message: String
         var errorDescription: String? { message }
@@ -48,7 +50,7 @@ final class ServerConnection {
     }
 
     private func unreachable() {
-        end(.failure(Failure(name: "NotAllowedError", message: "macOS RDP Server is not running.")))
+        end(.failure(Failure(name: Failure.unavailable, message: "macOS RDP Server could not be reached.")))
     }
 
     private func end(_ result: Result<[String: Any], Failure>) {
@@ -83,7 +85,7 @@ final class ServerConnection {
             // The server says first whether a client with WebAuthn is connected.
             guard message["active"] as? Bool == true else {
                 return end(.failure(Failure(
-                    name: "NotAllowedError", message: "No Windows computer with Windows Hello is connected.")))
+                    name: Failure.unavailable, message: "No Windows computer with Windows Hello is connected.")))
             }
             if !asked {
                 asked = true

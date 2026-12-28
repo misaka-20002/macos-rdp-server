@@ -6,6 +6,7 @@ import AuthenticationServices
 @MainActor
 final class CredentialProviderViewController: ASCredentialProviderViewController {
     private var server: ServerConnection?
+    private var hasInterface = true
     private let status = NSTextField(wrappingLabelWithString: "Continue on the connected Windows computer.")
 
     override func loadView() {
@@ -42,10 +43,12 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
     /// The user picked a passkey that `remember` saved. The prompt is on the other
     /// computer, so none is needed here.
     override func provideCredentialWithoutUserInteraction(for credentialRequest: any ASCredentialRequest) {
+        hasInterface = false
         signIn(credentialRequest)
     }
 
     override func prepareInterfaceToProvideCredential(for credentialRequest: any ASCredentialRequest) {
+        hasInterface = true
         signIn(credentialRequest)
     }
 
@@ -134,7 +137,14 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 else { self?.fail(.failed); return }
             case .failure(let error):
                 NSLog("remote passkey: %@: %@", error.name, error.message)
-                self?.fail(error.name == "InvalidStateError" ? .matchedExcludedCredential : .failed)
+                switch error.name {
+                case "InvalidStateError": self?.fail(.matchedExcludedCredential)
+                // The other computer said nothing, so say it here; without a window, ask for one first.
+                case ServerConnection.Failure.unavailable where self?.hasInterface == true:
+                    self?.status.stringValue = error.message
+                case ServerConnection.Failure.unavailable: self?.fail(.userInteractionRequired)
+                default: self?.fail(.failed)
+                }
             }
         }
     }
