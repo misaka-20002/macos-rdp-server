@@ -40,9 +40,13 @@ if [ "${CI:-}" = true ]; then
     ID="$(plutil -extract CFBundleIdentifier raw "$APP/Contents/Info.plist")"
     M="/Library/Managed Preferences/$ID.plist"
     sudo mkdir -p "/Library/Managed Preferences"
-    sudo defaults write "$M" Clipboard -bool false
-    sudo defaults write "$M" Mode -string control
-    sudo chmod 644 "$M"
+    # Not with "defaults", which doesn't write there.
+    NEW="$(mktemp)"
+    plutil -create xml1 "$NEW"
+    plutil -insert Clipboard -bool false "$NEW"
+    plutil -insert Mode -string control "$NEW"
+    sudo install -m 644 -o root -g wheel "$NEW" "$M"
+    ls -l "$M"
     sudo killall cfprefsd || true
     sleep 2
     "$APP/Contents/MacOS/macrdp" --managed-keys
