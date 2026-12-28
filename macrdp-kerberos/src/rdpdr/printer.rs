@@ -60,6 +60,9 @@ const PAPERS: [(&str, &str, u32, u32); 6] = [
     ("A5", "A5", 420, 595),
 ];
 
+/// What a printer usually can't print on, in points: 4 mm.
+const MARGIN: u32 = 12;
+
 /// The printer description that tells macOS about the paper sizes and the format to send.
 fn ppd(format: Format, paper: &str) -> String {
     use std::fmt::Write as _;
@@ -87,7 +90,9 @@ fn ppd(format: Format, paper: &str) -> String {
     for (name, title, w, h) in PAPERS {
         let _ = writeln!(
             ppd,
-            "*ImageableArea {name}/{title}: \"0 0 {w} {h}\"\n*PaperDimension {name}/{title}: \"{w} {h}\""
+            "*ImageableArea {name}/{title}: \"{MARGIN} {MARGIN} {} {}\"\n*PaperDimension {name}/{title}: \"{w} {h}\"",
+            w - MARGIN,
+            h - MARGIN
         );
     }
     ppd
