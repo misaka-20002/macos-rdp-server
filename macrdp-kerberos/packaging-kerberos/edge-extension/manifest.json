@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "macOS RDP Server WebAuthn",
+  "description": "During a remote desktop session, websites use the Windows computer's Windows Hello or security key.",
+  "version": "1.0",
+  "minimum_chrome_version": "115",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwZxUQGjdcqdGxYNA4IPTcI/aswQZewYtDe0NzPLNR1i4Vyk74jDPi2JcmNZFEQgrPuzno3H6VXkj61cyaVPhQtc9yz2X5q3ysioysQSmwfd46CPBYV2hYhtBSZAxSt6IuSvK7sZriacICLhTiJWnwnCYCE5na4jnT24WP3KjvZVjyDYwF/15zeCfM5kVb6pZDoJIeK9/6vCcJj1U4d55oROZt6IAiGArZJ/DBuLHrVzONqohBxjKI1OYjkCmf40f57qRoM58HlJWW74LPr+oVaaXuI4235ZceZEfifUPkw5Q0h+y+x5G9h6X2rXtuY7gL1hWWkCYEuhbuAg5SS+xLQIDAQAB",
+  "permissions": ["webAuthenticationProxy", "nativeMessaging", "alarms"],
+  "background": { "service_worker": "background.js" }
+}

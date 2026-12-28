@@ -307,6 +307,60 @@ fn is_remappable_shortcut(vk: u16) -> bool {
     )
 }
 
+/// What a Windows system shortcut does on the Mac under --windows-shortcuts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowsShortcut {
+    /// Win+E: open the home folder in Finder.
+    OpenFinder,
+    /// Win+Shift+S: select an area; the picture goes to the clipboard.
+    SnipToClipboard,
+    /// Win+L, or Ctrl+Alt+L because Windows keeps Win+L for itself.
+    LockScreen,
+    /// Win+Space: the next input source.
+    NextInputSource,
+}
+
+/// Tells a Windows key pressed and released alone (which opens Start on
+/// Windows, Spotlight here) from one held for a shortcut or a click.
+#[derive(Debug, Default)]
+struct WinTap {
+    alone: bool,
+}
+
+impl WinTap {
+    /// A Windows key went down (`others`: another modifier is held) or up.
+    /// Returns true for the release that completes a tap.
+    fn win_key(&mut self, down: bool, others: bool) -> bool {
+        let tapped = !down && !others && self.alone;
+        self.alone = down && !others;
+        tapped
+    }
+
+    /// Any other key, a mouse button or the wheel was used.
+    fn interrupt(&mut self) {
+        self.alone = false;
+    }
+}
+
+/// The Windows shortcut for `vk` with exactly these modifiers held, if any.
+fn windows_shortcut(
+    vk: u16,
+    cmd: bool,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+) -> Option<WindowsShortcut> {
+    match (cmd, ctrl, alt, shift, vk) {
+        (true, false, false, false, 0x0E) => Some(WindowsShortcut::OpenFinder), // E
+        (true, false, false, true, 0x01) => Some(WindowsShortcut::SnipToClipboard), // S
+        (true, false, false, false, 0x25) | (false, true, true, false, 0x25) => {
+            Some(WindowsShortcut::LockScreen) // L
+        }
+        (true, false, false, false, 0x31) => Some(WindowsShortcut::NextInputSource), // Space
+        _ => None,
+    }
+}
+
 /// Pure decision table for the MOUSE half of the Ctrl→Cmd remap: should a
 /// left click's Control be delivered to macOS as Command?
 ///
@@ -922,6 +976,45 @@ mod coord_tests {
     }
 
     #[test]
+    fn only_a_windows_key_used_alone_is_a_tap() {
+        let mut tap = super::WinTap::default();
+        assert!(!tap.win_key(true, false));
+        assert!(tap.win_key(false, false));
+        // One press opens Spotlight once.
+        assert!(!tap.win_key(false, false));
+        // Win+E, or Win and a click.
+        tap.win_key(true, false);
+        tap.interrupt();
+        assert!(!tap.win_key(false, false));
+        // Ctrl held first, or still held at the release.
+        tap.win_key(true, true);
+        assert!(!tap.win_key(false, false));
+        tap.win_key(true, false);
+        assert!(!tap.win_key(false, true));
+    }
+
+    #[test]
+    fn windows_shortcuts_need_exactly_their_modifiers() {
+        use super::{windows_shortcut, WindowsShortcut::*};
+        let (e, s, l, space) = (0x0E, 0x01, 0x25, 0x31);
+        assert_eq!(
+            windows_shortcut(space, true, false, false, false),
+            Some(NextInputSource)
+        );
+        assert_eq!(windows_shortcut(space, false, false, false, false), None);
+        assert_eq!(windows_shortcut(space, false, true, false, false), None);
+        assert_eq!(windows_shortcut(e, true, false, false, false), Some(OpenFinder));
+        assert_eq!(windows_shortcut(s, true, false, false, true), Some(SnipToClipboard));
+        assert_eq!(windows_shortcut(l, true, false, false, false), Some(LockScreen));
+        assert_eq!(windows_shortcut(l, false, true, true, false), Some(LockScreen));
+        // Plain typing, Cmd+S, Ctrl+L and Cmd+Shift+E stay what they are.
+        assert_eq!(windows_shortcut(l, false, false, false, false), None);
+        assert_eq!(windows_shortcut(s, true, false, false, false), None);
+        assert_eq!(windows_shortcut(l, false, true, false, false), None);
+        assert_eq!(windows_shortcut(e, true, false, false, true), None);
+    }
+
+    #[test]
     fn stretch_maps_full_frame() {
         // 16:9 client onto a 16:10 Mac, fill mode: corners map to corners.
         // The far corner clamps to the LAST pixel (1511,981), not the size
@@ -1130,6 +1223,14 @@ static MAP_CTRL_TO_CMD: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 
 pub fn set_map_ctrl_to_cmd(on: bool) {
     MAP_CTRL_TO_CMD.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Run Win+E, Win+Shift+S, Win+L / Ctrl+Alt+L, Win+Space and Win alone as on
+/// Windows (`--windows-shortcuts`).
+static WINDOWS_SHORTCUTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_windows_shortcuts(on: bool) {
+    WINDOWS_SHORTCUTS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Shared per-SERVED-connection reset flag for held-modifier + button state.
@@ -1564,6 +1665,8 @@ mod macos {
         // The held left button went down on the app-switcher HUD: the down was
         // swallowed (it selected or switched apps instead), so its up is too.
         switcher_click: bool,
+        // A Windows key pressed alone (--windows-shortcuts).
+        win_tap: super::WinTap,
         // Monotonic ms of the previous input event, for the idle-gap modifier
         // resync in `resync_modifiers_if_stale`. u64::MAX = no event yet.
         last_event_ms: u64,
@@ -1665,6 +1768,7 @@ mod macos {
                 focus_in: FocusIn::default(),
                 left_click_remapped: false,
                 switcher_click: false,
+                win_tap: super::WinTap::default(),
                 last_event_ms: u64::MAX,
                 reset_request: super::modifier_reset_handle(),
                 layout,
@@ -1917,6 +2021,7 @@ mod macos {
             // Snapshot first so the log shows WHAT was stuck.
             let stuck = self.mods.cg_flags().bits();
             self.mods.clear_non_lock();
+            self.win_tap.interrupt();
 
             if plan.clear_click_latch {
                 // Regardless of whether a modifier was held (see the doc): a
@@ -2069,8 +2174,21 @@ mod macos {
                     CMD_RELEASE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     commit_cycle_session();
                 }
+                if !matches!(vk, VK_LCMD | VK_RCMD) {
+                    self.win_tap.interrupt();
+                } else if changed {
+                    let others =
+                        self.mods.has_ctrl() || self.mods.has_alt() || self.mods.has_shift();
+                    if self.win_tap.win_key(down, others)
+                        && super::WINDOWS_SHORTCUTS.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        tracing::info!("Windows key alone: Spotlight (--windows-shortcuts)");
+                        queue_ax_action(AxAction::Spotlight);
+                    }
+                }
                 return;
             }
+            self.win_tap.interrupt();
 
             tracing::debug!(
                 scancode = format!("0x{scancode:02X}"),
@@ -2393,6 +2511,16 @@ mod macos {
                 return true;
             }
 
+            if super::WINDOWS_SHORTCUTS.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Some(shortcut) = super::windows_shortcut(vk, cmd, ctrl, opt, shift) {
+                    // Once per press: a held key repeats.
+                    if !self.consumed_keys.contains(&vk) {
+                        run_windows_shortcut(shortcut);
+                    }
+                    return true;
+                }
+            }
+
             // Opt+Tab / Opt+Shift+Tab as an alternative app-cycle trigger
             // (opt-in via --alt-tab-switch). Only plain Option (no Cmd/Ctrl) so
             // it doesn't shadow Option-as-AltGr typing or Cmd shortcuts; the
@@ -2560,6 +2688,9 @@ mod macos {
         ) {
             mark_input_activity();
             self.resync_modifiers_if_stale();
+            if !matches!(event, MouseEvent::Move { .. } | MouseEvent::RelMove { .. }) {
+                self.win_tap.interrupt();
+            }
             match event {
                 MouseEvent::Move { x, y } => self.move_to(x, y, desktop_w, desktop_h, letterbox),
                 // A button event carries the pointer position: apply it first, or a
@@ -5750,6 +5881,72 @@ mod macos {
         if let Err(e) = res {
             warn!(error = %e, "screencapture spawn failed");
         }
+    }
+
+    fn run_windows_shortcut(shortcut: super::WindowsShortcut) {
+        use super::WindowsShortcut;
+        tracing::info!(?shortcut, "Windows shortcut (--windows-shortcuts)");
+        let mut command = match shortcut {
+            WindowsShortcut::OpenFinder => {
+                let Some(home) = std::env::var_os("HOME") else {
+                    warn!("open Finder: $HOME unset");
+                    return;
+                };
+                let mut c = Command::new("/usr/bin/open");
+                c.arg(home);
+                c
+            }
+            WindowsShortcut::SnipToClipboard => {
+                let mut c = Command::new("/usr/sbin/screencapture");
+                c.args(["-i", "-c"]);
+                c
+            }
+            WindowsShortcut::LockScreen => {
+                std::thread::spawn(lock_screen);
+                return;
+            }
+            WindowsShortcut::NextInputSource => {
+                let Ok(exe) = std::env::current_exe() else {
+                    warn!("next input source: this program's path is unknown");
+                    return;
+                };
+                let mut c = Command::new(exe);
+                c.arg(crate::input_source::NEXT_ARG);
+                c
+            }
+        };
+        command.stdin(std::process::Stdio::null());
+        // Off the input thread; `output` also reaps the process.
+        std::thread::spawn(move || match command.output() {
+            Ok(out) => tracing::info!(
+                ?shortcut,
+                status = %out.status,
+                output = %String::from_utf8_lossy(&out.stdout).trim(),
+                "Windows shortcut finished"
+            ),
+            Err(e) => warn!(error = %e, ?shortcut, "Windows shortcut failed"),
+        });
+    }
+
+    /// Lock the screen, as Ctrl+Cmd+Q does. That shortcut itself needs a real
+    /// keyboard, so this calls the private function behind it.
+    fn lock_screen() {
+        let path = c"/System/Library/PrivateFrameworks/login.framework/Versions/Current/login";
+        let sym = unsafe {
+            let handle = libc::dlopen(path.as_ptr(), libc::RTLD_LAZY);
+            if handle.is_null() {
+                std::ptr::null_mut()
+            } else {
+                libc::dlsym(handle, c"SACLockScreenImmediate".as_ptr())
+            }
+        };
+        if sym.is_null() {
+            warn!("lock screen: SACLockScreenImmediate not found");
+            return;
+        }
+        let lock: unsafe extern "C" fn() -> i32 = unsafe { std::mem::transmute(sym) };
+        let status = unsafe { lock() };
+        tracing::info!(status, "lock screen requested");
     }
 
     fn open_screenshot_app() {

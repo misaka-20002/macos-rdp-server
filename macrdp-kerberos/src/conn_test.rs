@@ -23,6 +23,7 @@
 //! client gets the server's own size. (Pure-fn coverage of the adopt decision
 //! lives in `capture.rs::adopt_client_size`; this proves the wire path.)
 
+use anyhow::Context as _;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
@@ -2992,4 +2993,175 @@ async fn a_client_without_avc_is_declined_and_stays_connected() -> anyhow::Resul
     assert!(!ready);
     assert!(still_served, "the declined client's connection ended");
     Ok(())
+}
+
+/// Serves the Kerberos TCP transport on loopback for the test realm.
+async fn spawn_test_kdc(config: kdc::config::KerberosServer) -> anyhow::Result<SocketAddr> {
+    use picky_krb::messages::KdcProxyMessage;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let config = config.clone();
+            tokio::spawn(async move {
+                let len = stream.read_u32().await?;
+                let mut message = len.to_be_bytes().to_vec();
+                message.resize(4 + usize::try_from(len).expect("length"), 0);
+                stream.read_exact(&mut message[4..]).await?;
+                let request = KdcProxyMessage::from_raw_kerb_message(&message).expect("request");
+                let reply = kdc::handle_kdc_proxy_message(request, &config, "localhost").expect("reply");
+                stream.write_all(&reply.kerb_message.0 .0).await?;
+                stream.flush().await
+            });
+        }
+    });
+    Ok(addr)
+}
+
+/// One Kerberos logon as `user` over TLS and CredSSP, with the server allowing `alice` only.
+/// Returns the client's result.
+async fn kerberos_logon(user: &str, credssp: bool, kerberos: bool) -> anyhow::Result<()> {
+    kerberos_logon_with(user, credssp, kerberos, false).await
+}
+
+/// [`kerberos_logon`], with `remote_guard` as mstsc's /remoteGuard.
+async fn kerberos_logon_with(user: &str, credssp: bool, kerberos: bool, remote_guard: bool) -> anyhow::Result<()> {
+    use kdc::config::{DomainUser, KerberosServer};
+
+    const REALM: &str = "EXAMPLE.COM";
+    init_tracing();
+    let account = |name: &str, password: &str| DomainUser {
+        username: format!("{name}@{REALM}"),
+        password: password.to_owned().into(),
+        salt: format!("{REALM}{name}"),
+    };
+    // The test KDC knows a principal by its first component.
+    let service_user = account("TERMSRV", "service-password");
+    let service_key = picky_krb::crypto::CipherSuite::Aes256CtsHmacSha196
+        .cipher()
+        .generate_key_from_password(b"service-password", service_user.salt.as_bytes())?;
+    let kdc = spawn_test_kdc(KerberosServer {
+        realm: REALM.to_owned(),
+        users: vec![account("alice", "alice-password"), account("mallory", "mallory-password"), service_user.clone()],
+        max_time_skew: 300,
+        krbtgt_key: vec![7; 32].into(),
+        ticket_decryption_key: Some(service_key.to_vec().into()),
+        service_user: Some(service_user),
+    })
+    .await?;
+    let kdc = format!("tcp://{kdc}");
+
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
+    let cert = certified.cert.der().clone();
+    let public_key = {
+        use der::Decode as _;
+        x509_cert::Certificate::from_der(&cert)?
+            .tbs_certificate
+            .subject_public_key_info
+            .subject_public_key
+            .raw_bytes()
+            .to_vec()
+    };
+    let key = rustls::pki_types::PrivateKeyDer::try_from(certified.key_pair.serialize_der())
+        .map_err(anyhow::Error::msg)?;
+    let tls = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)?;
+    let mut server = RdpServer::builder()
+        .with_addr((Ipv4Addr::LOCALHOST, 3389))
+        .with_hybrid(tokio_rustls::TlsAcceptor::from(Arc::new(tls)), public_key.clone())
+        .with_input_handler(TestInput)
+        .with_display_handler(TestDisplay {
+            size: ServerDesktopSize { width: 1024, height: 768 },
+        })
+        .with_bitmap_codecs(crate::bitmap_codecs())
+        .build();
+    server.set_credentials(None);
+    server.set_kerberos_auth(Some(crate::kerberos::test_auth("localhost", REALM, &service_key, "alice", &kdc)?));
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let mut config = client_config(1024, 768);
+    config.enable_credssp = credssp;
+    config.enable_tls = !credssp;
+    config.domain = Some(REALM.to_owned());
+    config.credentials = Credentials::UsernamePassword {
+        username: user.to_owned(),
+        password: format!("{user}-password"),
+    };
+    let client = async move {
+        let mut connector = ClientConnector::new(config, SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+        if remote_guard {
+            connector = connector.with_remote_guard(ironrdp_dvc::DrdynvcClient::new())?;
+        }
+        let mut framed = TokioFramed::new(client_io);
+        let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector).await?;
+        let mut tls = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoCertVerify))
+            .with_no_client_auth();
+        tls.resumption = rustls::client::Resumption::disabled();
+        let stream = TlsConnector::from(Arc::new(tls))
+            .connect(
+                rustls::pki_types::ServerName::try_from("localhost")?.to_owned(),
+                framed.into_inner_no_leftover(),
+            )
+            .await?;
+        let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
+        let kerberos = kerberos
+            .then(|| {
+                ironrdp_connector::credssp::KerberosConfig::new_with_kdc_url(Some(kdc), "client.example.com".to_owned())
+            })
+            .transpose()?;
+        ironrdp_tokio::connect_finalize(
+            upgraded,
+            connector,
+            &mut TokioFramed::new(stream),
+            &mut ironrdp_tokio::reqwest::ReqwestNetworkClient::new(),
+            "localhost".into(),
+            public_key,
+            kerberos,
+        )
+        .await?
+        .into_connected()?;
+        anyhow::Ok(())
+    };
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            let server_task = tokio::task::spawn_local(async move { server.run_connection(server_io).await });
+            let result = tokio::time::timeout(std::time::Duration::from_secs(10), client).await;
+            server_task.abort();
+            result.context("the logon does not end")?
+        })
+        .await
+}
+
+#[tokio::test]
+async fn the_allowed_kerberos_user_gets_a_session() -> anyhow::Result<()> {
+    kerberos_logon("alice", true, true).await
+}
+
+#[tokio::test]
+async fn kerberos_mode_refuses_everyone_else() {
+    let cases = [
+        ("mallory", true, true), // a valid ticket, but not the allowed user
+        ("alice", true, false),  // NTLM
+        ("alice", false, false), // TLS without CredSSP
+    ];
+    for (user, credssp, kerberos) in cases {
+        let error = kerberos_logon(user, credssp, kerberos).await.unwrap_err();
+        assert!(!error.to_string().contains("does not end"), "{user} {credssp} {kerberos}: {error:#}");
+    }
+}
+
+/// The test KDC has no computer account, so this stops after the server has confirmed Remote Credential Guard.
+/// The CredSSP exchange itself is tested in sspi against a mock KDC that has one.
+#[tokio::test]
+async fn remote_credential_guard_reaches_a_session_or_the_missing_computer_account() {
+    if let Err(error) = kerberos_logon_with("alice", true, true, true).await {
+        let error = format!("{error:#}");
+        println!("remote guard: {error}");
+        assert!(error.contains("sname") || error.contains("HOST"), "{error}");
+    }
 }

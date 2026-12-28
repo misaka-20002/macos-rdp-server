@@ -403,6 +403,13 @@ fn read_password_credentials(data: impl AsRef<[u8]>) -> Result<AuthIdentityBuffe
     })
 }
 
+/// Whether the decrypted `TSCredentials` hold a Remote Credential Guard logon (`TSRemoteGuardCreds`).
+pub(super) fn is_remote_guard_credentials(buffer: &[u8]) -> Result<bool> {
+    let ts_credentials: TsCredentials = picky_asn1_der::from_bytes(buffer)?;
+
+    Ok(ts_credentials.cred_type.0.0 == [picky_krb::constants::cred_ssp::TS_REMOTE_GUARD_CREDS])
+}
+
 pub fn read_ts_credentials(mut buffer: impl Read) -> Result<CredentialsBuffers> {
     let ts_credentials: TsCredentials = picky_asn1_der::from_reader(&mut buffer)?;
 

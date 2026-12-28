@@ -4,14 +4,15 @@ use std::sync::{Arc, Mutex};
 use picky_asn1::restricted_string::IA5String;
 use picky_asn1::wrapper::{Asn1SequenceOf, ExplicitContextTag0, ExplicitContextTag1, IntegerAsn1};
 use picky_krb::constants::key_usages::TICKET_REP;
-use picky_krb::constants::types::NT_SRV_HST;
+use picky_krb::constants::types::{NT_PRINCIPAL, NT_SRV_HST};
 use picky_krb::crypto::CipherSuite;
 use picky_krb::data_types::{EncTicketPart, KerberosStringAsn1, PrincipalName};
 use picky_krb::gss_api::{ApplicationTag0, GssApiNegInit, MechTypeList, NegTokenTarg1};
 use picky_krb::messages::TgsReq;
 use secrecy::{ExposeSecret, SecretString};
 use sspi::credssp::{
-    ClientMode, ClientState, CredSspClient, CredSspMode, CredSspServer, ServerMode, ServerState, TsRequest,
+    ClientMode, ClientState, CredSspClient, CredSspMode, CredSspServer, KerberosAuthorizer, ServerMode, ServerState,
+    SspiContext, TsRequest,
 };
 use sspi::kerberos::ServerProperties;
 use sspi::log_capture::LogCapture;
@@ -19,14 +20,16 @@ use sspi::network_client::NetworkClient;
 use sspi::ntlm::NtlmConfig;
 use sspi::rcg::NtlmRedirectionNames;
 use sspi::{
-    AuthIdentity, Credentials, CredentialsBuffers, ErrorKind, KdcResolution, KerberosConfig, KerberosServerConfig,
-    NegotiateConfig, Username,
+    AuthIdentity, ClientRequestFlags, Credentials, CredentialsBuffers, ErrorKind, KdcResolution, Kerberos,
+    KerberosConfig, KerberosServerConfig, KeytabIdentity, NegotiateConfig, SecurityStatus, Username,
 };
 use url::Url;
 
-use super::kerberos::kdc::{CLIENT_COMPUTER_NAME, KDC_URL, KdcMock, MAX_TIME_SKEW, UserName, Validators};
+use super::kerberos::kdc::{
+    CLIENT_COMPUTER_NAME, KDC_URL, KdcMock, MAX_TIME_SKEW, PasswordCreds, UserName, Validators,
+};
 use super::kerberos::network_client::NetworkClientMock;
-use super::kerberos::{KrbEnvironment, ap_req_authenticator, init_krb_environment};
+use super::kerberos::{KrbEnvironment, ap_req_authenticator, init_krb_environment, initialize_security_context};
 use crate::client_server::TARGET_NAME;
 use crate::client_server::kerberos::kdc::SERVER_COMPUTER_NAME;
 use crate::common::CredentialsProxyImpl;
@@ -197,6 +200,296 @@ fn credssp_kerberos() {
     .unwrap();
 
     run_credssp(&mut client, &mut server, &identity_1, &mut network_client);
+}
+
+const SERVICE_PASSWORD: &str = "service-password";
+
+/// A CredSSP server that holds only the keytab of its service, as a service account in Active Directory has, and a
+/// domain user as the client.
+struct KeytabLogon {
+    client: CredSspClient,
+    server: CredSspServer<CredentialsProxyImpl<'static>>,
+    network: NetworkClientMock,
+    seen_principals: Arc<Mutex<Vec<(Vec<String>, String)>>>,
+}
+
+impl KeytabLogon {
+    fn new(authorize: bool, key_password: &str, client_mode: Option<ClientMode>, spn_host: fn(&str) -> String) -> Self {
+        Self::with_mode(
+            CredSspMode::WithCredentials,
+            authorize,
+            key_password,
+            client_mode,
+            spn_host,
+        )
+    }
+
+    fn with_mode(
+        mode: CredSspMode,
+        authorize: bool,
+        key_password: &str,
+        client_mode: Option<ClientMode>,
+        spn_host: fn(&str) -> String,
+    ) -> Self {
+        let KrbEnvironment {
+            realm,
+            credentials,
+            mut keys,
+            mut users,
+            target_name,
+            target_service_name,
+        } = init_krb_environment();
+        let host = target_name.split_once('/').unwrap().1.to_owned();
+        // A Remote Credential Guard client also asks for a ticket for the computer account.
+        keys.insert(host_principal(&host), vec![0x5a; 32]);
+        let salt = format!("{realm}svc");
+        users.insert(
+            UserName(PrincipalName {
+                name_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![NT_PRINCIPAL])),
+                name_string: ExplicitContextTag1::from(Asn1SequenceOf::from(vec![
+                    KerberosStringAsn1::from(IA5String::from_string("TERMSRV".to_owned()).unwrap()),
+                    KerberosStringAsn1::from(IA5String::from_string(spn_host(&host)).unwrap()),
+                ])),
+            }),
+            PasswordCreds {
+                password: SERVICE_PASSWORD.as_bytes().to_vec(),
+                salt: salt.clone(),
+            },
+        );
+        let service_key = |password: &str| {
+            CipherSuite::Aes256CtsHmacSha196
+                .cipher()
+                .generate_key_from_password(password.as_bytes(), salt.as_bytes())
+                .unwrap()
+        };
+        // Without user-to-user, the ticket is encrypted with the key of the service.
+        keys.insert(UserName(target_service_name), service_key(SERVICE_PASSWORD).to_vec());
+        let key = service_key(key_password);
+        let config = |name: &str| {
+            KerberosConfig::new(
+                KdcResolution::KdcUrl(Some(Url::parse(KDC_URL).unwrap())),
+                name.to_owned(),
+            )
+        };
+        let service = format!("TERMSRV/{}", spn_host(&host));
+        let server_config = KerberosServerConfig {
+            kerberos_config: config(SERVER_COMPUTER_NAME),
+            server_properties: ServerProperties::new(
+                &["TERMSRV", &spn_host(&host)],
+                Some(CredentialsBuffers::Keytab(KeytabIdentity {
+                    principal: Username::new_down_level_logon_name(&service, &realm).unwrap(),
+                    key: key.to_vec().into(),
+                    key_enctype: CipherSuite::Aes256CtsHmacSha196,
+                })),
+                MAX_TIME_SKEW,
+                Some(key.to_vec().into()),
+                Default::default(),
+            )
+            .unwrap(),
+        };
+        let seen_principals = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&seen_principals);
+        let authorizer = KerberosAuthorizer::new(move |principal| {
+            seen.lock()
+                .unwrap()
+                .push((principal.components().to_vec(), principal.realm().to_owned()));
+            authorize
+        });
+        // The mode must not consult the identities, so this one would let nobody in.
+        let nobody = Box::leak(Box::new(AuthIdentity {
+            username: Username::parse("nobody").unwrap(),
+            password: SecretString::from("unused"),
+        }));
+
+        Self {
+            client: CredSspClient::new(
+                PUBLIC_KEY.to_vec(),
+                credentials,
+                mode,
+                client_mode.unwrap_or_else(|| {
+                    ClientMode::Negotiate(NegotiateConfig::new(
+                        Box::new(config(CLIENT_COMPUTER_NAME)),
+                        Some("kerberos,!ntlm".to_owned()),
+                        CLIENT_COMPUTER_NAME.into(),
+                    ))
+                }),
+                target_name,
+            )
+            .unwrap(),
+            server: CredSspServer::new(
+                PUBLIC_KEY.to_vec(),
+                CredentialsProxyImpl::new(nobody),
+                ServerMode::KerberosAuthorized(
+                    // The mode forces Kerberos whatever this list says.
+                    NegotiateConfig::new(
+                        Box::new(server_config),
+                        Some("kerberos,ntlm".to_owned()),
+                        SERVER_COMPUTER_NAME.into(),
+                    ),
+                    authorizer,
+                ),
+            )
+            .unwrap(),
+            network: NetworkClientMock {
+                kdc: KdcMock::new(realm, keys, users, Validators::default()),
+            },
+            seen_principals,
+        }
+    }
+
+    /// Runs the exchange until the server accepts the client or fails.
+    fn run(&mut self) -> Result<AuthIdentity, ErrorKind> {
+        let mut ts_request = TsRequest::default();
+        for _ in 0..6 {
+            ts_request = match self
+                .client
+                .process(mem::take(&mut ts_request))
+                .resolve_with_client(&mut self.network)
+                .expect("the client accepts the answers of the server")
+            {
+                ClientState::ReplyNeeded(ts_request) | ClientState::FinalMessage(ts_request) => ts_request,
+            };
+            match self.server.process(ts_request).resolve_with_client(&mut self.network) {
+                Ok(ServerState::ReplyNeeded(answer)) => ts_request = answer,
+                Ok(ServerState::Finished(identity)) => return Ok(identity),
+                Err(error) => return Err(error.error.error_type),
+            }
+        }
+        panic!("the exchange does not end");
+    }
+}
+
+#[test]
+fn a_keytab_server_accepts_the_authorized_kerberos_client() {
+    let mut logon = KeytabLogon::new(true, SERVICE_PASSWORD, None, str::to_owned);
+
+    let identity = logon.run().unwrap();
+
+    assert_eq!(identity.username.account_name(), "pw13");
+    let seen = logon.seen_principals.lock().unwrap();
+    assert!(!seen.is_empty());
+    assert!(
+        seen.iter()
+            .all(|seen| *seen == (vec!["pw13".to_owned()], "EXAMPLE.COM".to_owned()))
+    );
+}
+
+#[test]
+fn a_keytab_server_accepts_remote_credential_guard_without_a_password() {
+    let mut logon = KeytabLogon::with_mode(CredSspMode::RemoteGuard, true, SERVICE_PASSWORD, None, str::to_owned);
+
+    let identity = logon.run().unwrap();
+
+    assert_eq!(identity.username.account_name(), "pw13");
+    assert!(identity.password.expose_secret().is_empty());
+    assert!(!logon.seen_principals.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_keytab_server_refuses_remote_credential_guard_of_another_user() {
+    let mut logon = KeytabLogon::with_mode(CredSspMode::RemoteGuard, false, SERVICE_PASSWORD, None, str::to_owned);
+
+    assert_eq!(logon.run().unwrap_err(), ErrorKind::LogonDenied);
+}
+
+#[test]
+fn a_keytab_server_ignores_the_case_of_the_host_name() {
+    let mut logon = KeytabLogon::new(true, SERVICE_PASSWORD, None, str::to_ascii_uppercase);
+
+    logon.run().unwrap();
+}
+
+#[test]
+fn a_keytab_server_refuses_the_client_that_the_authorizer_refuses() {
+    let mut logon = KeytabLogon::new(false, SERVICE_PASSWORD, None, str::to_owned);
+
+    assert_eq!(logon.run().unwrap_err(), ErrorKind::LogonDenied);
+    assert_eq!(logon.seen_principals.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_server_with_the_wrong_keytab_accepts_nobody() {
+    let mut logon = KeytabLogon::new(true, "another-password", None, str::to_owned);
+
+    assert!(logon.run().is_err());
+    assert!(logon.seen_principals.lock().unwrap().is_empty());
+}
+
+/// Windows App for iOS sends the `AP-REQ` without SPNEGO around it. Sends one that way and returns what the client makes
+/// of the answer.
+fn send_kerberos_without_spnego(logon: &mut KeytabLogon) -> Result<SecurityStatus, ErrorKind> {
+    let KrbEnvironment {
+        credentials,
+        target_name,
+        ..
+    } = init_krb_environment();
+    let mut client = SspiContext::Kerberos(
+        Kerberos::new_client_from_config(KerberosConfig::new(
+            KdcResolution::KdcUrl(Some(Url::parse(KDC_URL).unwrap())),
+            CLIENT_COMPUTER_NAME.into(),
+        ))
+        .unwrap(),
+    );
+    let mut handle = Some(CredentialsBuffers::try_from(credentials).unwrap());
+    let mut send = |token, network: &mut NetworkClientMock| {
+        let flags = ClientRequestFlags::MUTUAL_AUTH | ClientRequestFlags::CONFIDENTIALITY;
+        initialize_security_context(&mut client, &mut handle, flags, &target_name, token, network)
+    };
+
+    let (_, ap_req) = send(Vec::new(), &mut logon.network);
+    let krb5_oid = [
+        0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x12, 0x01, 0x02, 0x02, 0x01, 0x00,
+    ];
+    assert!(ap_req[..20].windows(krb5_oid.len()).any(|bytes| bytes == krb5_oid));
+
+    let request = TsRequest {
+        nego_tokens: Some(ap_req),
+        ..Default::default()
+    };
+    match logon.server.process(request).resolve_with_client(&mut logon.network) {
+        Ok(ServerState::ReplyNeeded(answer)) => Ok(send(answer.nego_tokens.unwrap(), &mut logon.network).0),
+        Ok(ServerState::Finished(_)) => panic!("the public key is not checked yet"),
+        Err(error) => Err(error.error.error_type),
+    }
+}
+
+#[test]
+fn a_keytab_server_accepts_kerberos_without_spnego() {
+    let mut logon = KeytabLogon::new(true, SERVICE_PASSWORD, None, str::to_owned);
+
+    assert_eq!(send_kerberos_without_spnego(&mut logon).unwrap(), SecurityStatus::Ok);
+    assert_eq!(logon.seen_principals.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn kerberos_without_spnego_gets_the_same_checks() {
+    let mut refused = KeytabLogon::new(false, SERVICE_PASSWORD, None, str::to_owned);
+    assert_eq!(
+        send_kerberos_without_spnego(&mut refused).unwrap_err(),
+        ErrorKind::LogonDenied
+    );
+
+    let mut wrong_key = KeytabLogon::new(true, "another-password", None, str::to_owned);
+    assert!(send_kerberos_without_spnego(&mut wrong_key).is_err());
+    assert!(wrong_key.seen_principals.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_keytab_server_refuses_ntlm() {
+    let ntlm = || NtlmConfig::new(CLIENT_COMPUTER_NAME.to_owned());
+    for mode in [
+        ClientMode::Ntlm(ntlm()),
+        ClientMode::Negotiate(NegotiateConfig::new(
+            Box::new(ntlm()),
+            Some("ntlm,!kerberos,!pku2u".to_owned()),
+            CLIENT_COMPUTER_NAME.into(),
+        )),
+    ] {
+        let mut logon = KeytabLogon::new(true, SERVICE_PASSWORD, Some(mode), str::to_owned);
+
+        assert!(logon.run().is_err());
+        assert!(logon.seen_principals.lock().unwrap().is_empty());
+    }
 }
 
 const MS_KRB5_OID: &str = "1.2.840.48018.1.2.2";

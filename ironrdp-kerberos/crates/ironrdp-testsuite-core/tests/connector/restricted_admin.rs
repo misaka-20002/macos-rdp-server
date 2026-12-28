@@ -204,12 +204,12 @@ fn restricted_admin_credssp_delegates_empty_credentials() {
         nego::ResponseFlags::RESTRICTED_ADMIN_MODE_SUPPORTED,
     );
     assert_eq!(identity.username, Username::new("", None).unwrap());
-    assert_eq!(identity.password.as_ref(), "");
+    assert_eq!(secrecy::ExposeSecret::expose_secret(&identity.password), "");
 
     // Control: ordinary NLA through the same exchange delegates the password.
     let identity = delegated_credentials(connector(), nego::ResponseFlags::empty());
     assert_eq!(identity.username, Username::new("test", Some("example.test")).unwrap());
-    assert_eq!(identity.password.as_ref(), "secret-sentinel");
+    assert_eq!(secrecy::ExposeSecret::expose_secret(&identity.password), "secret-sentinel");
 }
 
 #[test]

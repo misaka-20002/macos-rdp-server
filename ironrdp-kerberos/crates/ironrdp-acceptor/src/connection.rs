@@ -170,6 +170,10 @@ pub struct Acceptor {
     /// Whether the RDP Negotiation Response advertises the Graphics Pipeline Extension.
     /// See `set_graphics_pipeline_offer()`.
     offer_graphics_pipeline: bool,
+    /// See [`Acceptor::set_remote_guard_support`].
+    remote_guard_support: bool,
+    /// Whether the client asked for Remote Credential Guard in its Connection Request.
+    remote_guard_requested: bool,
     /// (macrdp) Adopt a multi-monitor client's layout; see
     /// `set_honor_client_monitor_layout()`.
     honor_client_monitor_layout: bool,
@@ -649,6 +653,8 @@ impl Acceptor {
             reactivation: false,
             honor_client_desktop_size: None,
             offer_graphics_pipeline: false,
+            remote_guard_support: false,
+            remote_guard_requested: false,
             honor_client_monitor_layout: false,
             monitor_layout: None,
             offer_multitransport: None,
@@ -753,6 +759,13 @@ impl Acceptor {
             self.honor_client_monitor_layout,
             self.honor_client_desktop_size,
         );
+    }
+
+    /// Confirms Remote Credential Guard ([MS-RDPBCGR] 2.2.1.2.1) to clients that ask for it.
+    ///
+    /// Only for an acceptor that is given a [`KerberosAuth`](crate::KerberosAuth): the client then sends no password.
+    pub fn set_remote_guard_support(&mut self, supported: bool) {
+        self.remote_guard_support = supported;
     }
 
     /// Selects the CredSSP authentication provider before negotiation begins.
@@ -989,6 +1002,8 @@ impl Acceptor {
             reactivation: true,
             honor_client_desktop_size: consumed.honor_client_desktop_size,
             offer_graphics_pipeline: consumed.offer_graphics_pipeline,
+            remote_guard_support: consumed.remote_guard_support,
+            remote_guard_requested: consumed.remote_guard_requested,
             honor_client_monitor_layout: consumed.honor_client_monitor_layout,
             monitor_layout: consumed.monitor_layout,
             offer_multitransport: consumed.offer_multitransport,
@@ -1220,7 +1235,7 @@ impl Acceptor {
         self.received_credentials = Some(ReceivedCredentials {
             credentials: Credentials {
                 username,
-                password: identity.password.as_ref().clone(),
+                password: secrecy::ExposeSecret::expose_secret(&identity.password).to_owned(),
                 domain,
             },
             origin: CredentialOrigin::CredSspDelegated,
@@ -1502,6 +1517,9 @@ impl Sequence for Acceptor {
                     Some(nego::NegoRequestData::RoutingToken(token)) => Some(token.0.clone()),
                     _ => None,
                 };
+                self.remote_guard_requested = connection_request
+                    .flags
+                    .contains(nego::RequestFlags::REDIRECTED_AUTHENTICATION_MODE_REQUIRED);
 
                 (
                     Written::Nothing,
@@ -1551,6 +1569,12 @@ impl Sequence for Acceptor {
                 let mut flags = nego::ResponseFlags::EXTENDED_CLIENT_DATA_SUPPORTED;
                 if self.offer_graphics_pipeline {
                     flags |= nego::ResponseFlags::DYNVC_GFX_PROTOCOL_SUPPORTED;
+                }
+                if self.remote_guard_support
+                    && self.remote_guard_requested
+                    && protocol.intersects(SecurityProtocol::HYBRID | SecurityProtocol::HYBRID_EX)
+                {
+                    flags |= nego::ResponseFlags::REDIRECTED_AUTHENTICATION_MODE_SUPPORTED;
                 }
                 let connection_confirm = nego::ConnectionConfirm::Response { flags, protocol };
 

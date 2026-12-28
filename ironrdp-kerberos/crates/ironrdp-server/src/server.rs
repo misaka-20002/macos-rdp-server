@@ -1587,6 +1587,7 @@ pub struct RdpServer {
     staged_events: Vec<ServerEvent>,
     creds: Option<Vec<Credentials>>,
     credssp_backend: CredsspBackend,
+    kerberos_auth: Option<ironrdp_acceptor::KerberosAuth>,
     credential_validator: Option<Arc<dyn CredentialValidator>>,
     connection_binder: Option<Arc<dyn ConnectionBinder>>,
     pending_authenticated_credentials: Arc<StdMutex<Option<Credentials>>>,
@@ -2227,6 +2228,8 @@ struct ServerCredentialsHandler {
     auth_observer: Option<SharedConnectionHandler>,
     /// The client's address, reported with the CredSSP outcome; see [`ConnectionHandler::on_authenticated_from`].
     peer: Option<SocketAddr>,
+    /// Set when CredSSP accepts Kerberos tickets only, see [`RdpServer::set_kerberos_auth`].
+    kerberos_auth: Option<ironrdp_acceptor::KerberosAuth>,
 }
 
 #[async_trait::async_trait(?Send)]
@@ -3573,6 +3576,7 @@ where
         // placeholder; it's unclear whether CredSSP/NTLM actually
         // uses this value in practice.
         let client_name = "rdp-client".to_owned();
+        let kerberos_auth = credentials_handler.kerberos_auth.clone();
 
         let result = ironrdp_acceptor::accept_credssp_with(
             framed,
@@ -3580,7 +3584,7 @@ where
             &mut ironrdp_tokio::reqwest::ReqwestNetworkClient::new(),
             client_name.into(),
             pub_key.clone(),
-            None,
+            kerberos_auth,
             credentials_handler,
         )
         .await;
@@ -3773,6 +3777,7 @@ struct NegotiationContext {
     opts: RdpServerOptions,
     creds: Option<Vec<Credentials>>,
     credssp_backend: CredsspBackend,
+    kerberos_auth: Option<ironrdp_acceptor::KerberosAuth>,
     display: Arc<Mutex<Box<dyn RdpServerDisplay>>>,
     credential_validator: Option<Arc<dyn CredentialValidator>>,
     requires_authenticated_credentials: bool,
@@ -3824,10 +3829,12 @@ where
             require_authenticated: ctx.requires_authenticated_credentials,
             auth_observer: ctx.connection_handler.clone(),
             peer,
+            kerberos_auth: ctx.kerberos_auth.clone(),
             ..ServerCredentialsHandler::default()
         },
     );
     pending.acceptor.set_credssp_backend(ctx.credssp_backend);
+    pending.acceptor.set_remote_guard_support(ctx.kerberos_auth.is_some());
     #[cfg(feature = "egfx")]
     pending
         .acceptor
@@ -3982,6 +3989,7 @@ impl RdpServer {
             staged_events: Vec::new(),
             creds: None,
             credssp_backend: CredsspBackend::default(),
+            kerberos_auth: None,
             credential_validator: None,
             connection_binder: None,
             pending_authenticated_credentials: Arc::new(StdMutex::new(None)),
@@ -4764,6 +4772,7 @@ impl RdpServer {
             opts: self.opts.clone(),
             creds: self.creds.clone(),
             credssp_backend: self.credssp_backend,
+            kerberos_auth: self.kerberos_auth.clone(),
             display: Arc::clone(&self.display),
             credential_validator: self.credential_validator.clone(),
             requires_authenticated_credentials: self.connection_binder.is_some(),
@@ -5002,10 +5011,12 @@ impl RdpServer {
                 require_authenticated: self.connection_binder.is_some(),
                 auth_observer: self.connection_handler.clone(),
                 peer,
+                kerberos_auth: self.kerberos_auth.clone(),
                 ..ServerCredentialsHandler::default()
             },
         );
         pending.acceptor.set_credssp_backend(self.credssp_backend);
+        pending.acceptor.set_remote_guard_support(self.kerberos_auth.is_some());
         // The response that advertises the graphics pipeline goes out before any channel is attached, so only the
         // factory configured here can be known at that point, not a pipeline a `DynamicChannelFactory` adds.
         #[cfg(feature = "egfx")]
@@ -7702,6 +7713,14 @@ impl RdpServer {
         self.credssp_backend = backend;
     }
 
+    /// Accept only Kerberos tickets in CredSSP, from the principals that the authorizer allows.
+    ///
+    /// The credentials set with [`Self::set_credentials`] or [`Self::set_credential_list`] are then not used by
+    /// CredSSP, and NTLM is refused. Applies to subsequent connections, and only with hybrid security.
+    pub fn set_kerberos_auth(&mut self, auth: Option<ironrdp_acceptor::KerberosAuth>) {
+        self.kerberos_auth = auth;
+    }
+
     /// Tell the server which local address the next client reached, for
     /// connections driven through [`Self::run_connection`] or
     /// [`Self::run_connection_with`]. [`Self::run`] sets it itself.
@@ -8628,6 +8647,7 @@ mod preempt_tests {
             },
             creds: None,
             credssp_backend: CredsspBackend::default(),
+            kerberos_auth: None,
             display: Arc::new(Mutex::new(Box::new(NoDisplay))),
             credential_validator: None,
             requires_authenticated_credentials: false,

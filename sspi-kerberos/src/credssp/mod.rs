@@ -2,14 +2,15 @@
 pub mod sspi_cred_ssp;
 mod ts_request;
 
-use std::io;
+use std::sync::Arc;
+use std::{fmt, io};
 
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use num_derive::{FromPrimitive, ToPrimitive};
 use num_traits::{FromPrimitive, ToPrimitive};
 use rand::rngs::{StdRng, SysRng};
 use rand_core::{Rng as _, SeedableRng as _};
-use ts_request::{NONCE_SIZE, TS_REQUEST_VERSION};
+use ts_request::{NONCE_SIZE, TS_REQUEST_VERSION, is_remote_guard_credentials};
 pub use ts_request::{NStatusCode, TsRequest, read_ts_credentials, write_ts_credentials};
 
 #[cfg(feature = "tsssp")]
@@ -20,7 +21,7 @@ use crate::generator::{
     Generator, GeneratorAcceptSecurityContext, GeneratorChangePassword, GeneratorInitSecurityContext, NetworkRequest,
     YieldPointLocal,
 };
-use crate::kerberos::{self, Kerberos};
+use crate::kerberos::{self, ClientPrincipal, Kerberos};
 use crate::network_client::NetworkClient;
 use crate::ntlm::{self, Ntlm, NtlmConfig, SIGNATURE_SIZE};
 use crate::pku2u::{self, Pku2u, Pku2uConfig};
@@ -576,8 +577,32 @@ fn check_client_mode(cred_ssp_mode: CredSspMode, client_mode: &ClientMode) -> cr
 #[derive(Debug, Clone)]
 pub enum ServerMode {
     Negotiate(NegotiateConfig),
+    /// Kerberos, in SPNEGO or as a plain `AP-REQ` token, and nothing else: the authorizer decides on the full client principal.
+    ///
+    /// NTLM and PKU2U are disabled whatever the package list of the configuration says.
+    KerberosAuthorized(NegotiateConfig, KerberosAuthorizer),
     Pku2u(Box<Pku2uConfig>),
     Ntlm(NtlmConfig),
+}
+
+/// Decides whether a client principal that Kerberos has authenticated may log on.
+#[derive(Clone)]
+pub struct KerberosAuthorizer(Arc<dyn Fn(&ClientPrincipal) -> bool + Send + Sync>);
+
+impl KerberosAuthorizer {
+    pub fn new(authorize: impl Fn(&ClientPrincipal) -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(authorize))
+    }
+
+    pub fn is_authorized(&self, principal: &ClientPrincipal) -> bool {
+        (self.0)(principal)
+    }
+}
+
+impl fmt::Debug for KerberosAuthorizer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("KerberosAuthorizer")
+    }
 }
 
 /// Implements the CredSSP *server*. The client's credentials
@@ -595,6 +620,7 @@ pub struct CredSspServer<C: CredentialsProxy<AuthenticationData = AuthIdentity>>
     credentials_handle: Option<CredentialsBuffers>,
     ts_request_version: u32,
     context_config: Option<ServerMode>,
+    kerberos_authorizer: Option<KerberosAuthorizer>,
 }
 
 impl<C: CredentialsProxy<AuthenticationData = AuthIdentity> + Send> CredSspServer<C> {
@@ -607,6 +633,7 @@ impl<C: CredentialsProxy<AuthenticationData = AuthIdentity> + Send> CredSspServe
             credentials_handle: None,
             ts_request_version: TS_REQUEST_VERSION,
             context_config: Some(client_mode),
+            kerberos_authorizer: None,
         })
     }
 
@@ -624,7 +651,26 @@ impl<C: CredentialsProxy<AuthenticationData = AuthIdentity> + Send> CredSspServe
             credentials_handle: None,
             ts_request_version,
             context_config: Some(client_mode),
+            kerberos_authorizer: None,
         })
+    }
+
+    /// Fails unless Kerberos authenticated the client and the authorizer accepts its principal.
+    fn authorize_kerberos_client(&self, authorizer: &KerberosAuthorizer) -> crate::Result<()> {
+        let principal = match self.context.as_ref().map(|context| &context.sspi_context) {
+            Some(SspiContext::Negotiate(negotiate)) => negotiate.client_principal(),
+            _ => None,
+        }
+        .ok_or_else(|| Error::new(ErrorKind::LogonDenied, "no authenticated Kerberos client principal"))?;
+
+        if authorizer.is_authorized(principal) {
+            Ok(())
+        } else {
+            Err(Error::new(
+                ErrorKind::LogonDenied,
+                "the Kerberos client principal is not allowed to log on",
+            ))
+        }
     }
 
     fn exchange_pub_key_auth(
@@ -682,6 +728,14 @@ impl<C: CredentialsProxy<AuthenticationData = AuthIdentity> + Send> CredSspServe
                         ts_request
                     ))))
                 }
+                ServerMode::KerberosAuthorized(mut neg_config, authorizer) => {
+                    neg_config.package_list = Some("kerberos,!ntlm,!pku2u".to_owned());
+                    self.kerberos_authorizer = Some(authorizer);
+                    Some(CredSspContext::new(SspiContext::Negotiate(try_cred_ssp_server!(
+                        Negotiate::new_server_authorizing_externally(neg_config),
+                        ts_request
+                    ))))
+                }
                 ServerMode::Ntlm(ntlm) => Some(CredSspContext::new(SspiContext::Ntlm(Ntlm::with_config(ntlm)))),
                 ServerMode::Pku2u(pku2u) => Some(CredSspContext::new(SspiContext::Pku2u(try_cred_ssp_server!(
                     Pku2u::new_server_from_config(*pku2u),
@@ -726,16 +780,37 @@ impl<C: CredentialsProxy<AuthenticationData = AuthIdentity> + Send> CredSspServe
                     ts_request
                 );
 
-                let read_credentials = try_cred_ssp_server!(
-                    self.context.as_mut().unwrap().decrypt_ts_credentials(&auth_info),
-                    ts_request
-                );
+                let ts_credentials =
+                    try_cred_ssp_server!(self.context.as_mut().unwrap().decrypt_message(&auth_info), ts_request);
+
+                // A Remote Credential Guard client delegates no password. Kerberos has authenticated it and the
+                // authorizer has accepted it, so the logon is complete. The delegated tickets are dropped.
+                if self.kerberos_authorizer.is_some()
+                    && try_cred_ssp_server!(is_remote_guard_credentials(&ts_credentials), ts_request)
+                {
+                    let ContextNames { username } = try_cred_ssp_server!(
+                        self.context.as_mut().unwrap().sspi_context.query_context_names(),
+                        ts_request
+                    );
+                    self.state = CredSspState::Final;
+
+                    return Ok(ServerState::Finished(AuthIdentity {
+                        username,
+                        password: String::new().into(),
+                    }));
+                }
+
+                let read_credentials = try_cred_ssp_server!(read_ts_credentials(ts_credentials.as_slice()), ts_request);
 
                 self.state = CredSspState::Final;
 
                 let auth_identity = try_cred_ssp_server!(
-                    AuthIdentity::try_from(read_credentials.into_auth_identity().unwrap())
-                        .map_err(|e| Error::new(ErrorKind::InvalidParameter, e)),
+                    read_credentials
+                        .into_auth_identity()
+                        .ok_or_else(|| Error::new(ErrorKind::InvalidToken, "expected password credentials"))
+                        .and_then(|identity| {
+                            AuthIdentity::try_from(identity).map_err(|e| Error::new(ErrorKind::InvalidParameter, e))
+                        }),
                     ts_request
                 );
 
@@ -770,25 +845,29 @@ impl<C: CredentialsProxy<AuthenticationData = AuthIdentity> + Send> CredSspServe
                         status: SecurityStatus::CompleteNeeded | SecurityStatus::Ok,
                         ..
                     } => {
-                        let ContextNames { username } = try_cred_ssp_server!(
-                            self.context.as_mut().unwrap().sspi_context.query_context_names(),
-                            ts_request
-                        );
-                        let candidates = try_cred_ssp_server!(
-                            self.credentials
-                                .auth_data_candidates_by_user(&username)
-                                .map_err(|e| Error::new(ErrorKind::LogonDenied, e.to_string())),
-                            ts_request
-                        );
-                        let cred_candidates = candidates.into_iter().map(Credentials::AuthIdentity).collect();
-                        try_cred_ssp_server!(
-                            self.context
-                                .as_mut()
-                                .unwrap()
-                                .sspi_context
-                                .custom_set_auth_identities(cred_candidates),
-                            ts_request
-                        );
+                        if let Some(authorizer) = self.kerberos_authorizer.clone() {
+                            try_cred_ssp_server!(self.authorize_kerberos_client(&authorizer), ts_request);
+                        } else {
+                            let ContextNames { username } = try_cred_ssp_server!(
+                                self.context.as_mut().unwrap().sspi_context.query_context_names(),
+                                ts_request
+                            );
+                            let candidates = try_cred_ssp_server!(
+                                self.credentials
+                                    .auth_data_candidates_by_user(&username)
+                                    .map_err(|e| Error::new(ErrorKind::LogonDenied, e.to_string())),
+                                ts_request
+                            );
+                            let cred_candidates = candidates.into_iter().map(Credentials::AuthIdentity).collect();
+                            try_cred_ssp_server!(
+                                self.context
+                                    .as_mut()
+                                    .unwrap()
+                                    .sspi_context
+                                    .custom_set_auth_identities(cred_candidates),
+                                ts_request
+                            );
+                        }
 
                         try_cred_ssp_server!(
                             self.context.as_mut().unwrap().sspi_context.complete_auth_token(&mut []),
@@ -1558,12 +1637,6 @@ impl CredSspContext {
 
             self.encrypt_ts_credentials(credentials, mode)
         }
-    }
-
-    fn decrypt_ts_credentials(&mut self, auth_info: &[u8]) -> crate::Result<CredentialsBuffers> {
-        let ts_credentials_buffer = self.decrypt_message(auth_info)?;
-
-        read_ts_credentials(ts_credentials_buffer.as_slice())
     }
 
     fn encrypt_message(&mut self, input: &[u8]) -> crate::Result<Vec<u8>> {

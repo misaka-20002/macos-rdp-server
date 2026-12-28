@@ -184,6 +184,7 @@ async fn open_streams(
             .with_scales_to_fit(true)
             .with_preserves_aspect_ratio(false)
             .with_queue_depth(SCK_QUEUE_DEPTH);
+        crate::capture::macos::set_color_space_srgb(&config);
         // `start` blocks until macOS confirms; on a blocking thread, so a
         // caller's time limit can still end the wait.
         let start_config = config.clone();

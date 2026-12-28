@@ -41,7 +41,7 @@
     <key>LSUIElement</key>
     <true/>
     <key>NSAppleEventsUsageDescription</key>
-    <string>macrdp uses AppleScript to forward macOS hotkeys (Spotlight, clipboard paste) on behalf of connected RDP clients.</string>
+    <string>macOS RDP Server uses AppleScript to forward macOS hotkeys (Spotlight, clipboard paste) on behalf of connected RDP clients.</string>
     <key>NSHumanReadableCopyright</key>
     <string>macrdp — native RDP server for macOS.</string>
 </dict>

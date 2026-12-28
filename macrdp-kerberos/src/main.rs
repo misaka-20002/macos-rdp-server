@@ -38,6 +38,8 @@ mod h264;
 mod h264_sps;
 mod health;
 mod input;
+mod input_source;
+mod kerberos;
 mod keyboard_layout;
 mod last_size;
 mod local_socket;
@@ -67,6 +69,7 @@ mod usb_redirect;
 mod version;
 mod videotoolbox;
 mod virtual_display;
+mod webauthn;
 
 /// Manual A/V resync hotkey (Ctrl+Alt+Shift+R — handled in `input.rs`). Set true
 /// by the input handler on the chord; consumed independently by the video path
@@ -287,6 +290,25 @@ struct Args {
     /// group or others (mode 0600 or 0400); otherwise startup fails.
     #[arg(long, conflicts_with_all = ["password", "keychain"])]
     password_file: Option<PathBuf>,
+
+    /// Accept only Active Directory Kerberos logons, validated with this
+    /// keytab for TERMSRV/<this Mac's DNS name>. No Mac password is asked for
+    /// or kept, and NTLM password logons are refused. The file must belong to
+    /// the user running macrdp with mode 0600 or 0400. Clients must connect by
+    /// that DNS name, not by IP address.
+    #[arg(long, conflicts_with_all = ["password", "keychain", "password_file", "skip_auth", "auto_unlock"])]
+    kerberos_keytab: Option<PathBuf>,
+
+    /// The one AD user (user@REALM) allowed to log on with --kerberos-keytab.
+    /// Defaults to the Platform SSO account linked to the Mac user running
+    /// macrdp.
+    #[arg(long, requires = "kerberos_keytab")]
+    kerberos_user: Option<String>,
+
+    /// Domain controller for --kerberos-keytab (host name, IP address or
+    /// tcp://host:port). Defaults to the ones found in DNS.
+    #[arg(long, requires = "kerberos_keytab")]
+    kerberos_kdc: Option<String>,
 
     /// Directory holding cert.pem / key.pem. Generated on first run and
     /// reused thereafter so clients see a stable fingerprint across restarts.
@@ -937,6 +959,20 @@ struct Args {
     #[arg(long = "map-ctrl-to-cmd")]
     map_ctrl_to_cmd: bool,
 
+    /// Run Windows system shortcuts as on Windows: Win+E opens Finder,
+    /// Win+Shift+S copies a selected area to the clipboard, Win+Space switches
+    /// the input source, Win alone opens Spotlight, and Win+L locks the Mac.
+    /// Windows normally keeps Win+L for itself, so Ctrl+Alt+L locks too.
+    /// Off by default. macOS-only.
+    #[arg(long = "windows-shortcuts")]
+    windows_shortcuts: bool,
+
+    /// Let a browser on the Mac use the client's authenticator, such as Windows
+    /// Hello or a security key, through the extension in
+    /// packaging-kerberos/edge-extension. Off by default. macOS-only.
+    #[arg(long = "webauthn")]
+    webauthn: bool,
+
     /// Bundle ids (comma-separated) where --map-ctrl-to-cmd is suppressed, in
     /// addition to the built-in terminal list. Use this for apps with an embedded
     /// terminal that can't be auto-detected (the frontmost app is the IDE, not a
@@ -1193,60 +1229,7 @@ const MAX_PASSWORD_FILE_BYTES: usize = 4096;
 /// The bytes are read into one buffer of a fixed size that is never
 /// reallocated, so no unzeroized copy of the password is left on the heap.
 fn read_password_file(path: &Path) -> Result<Zeroizing<String>> {
-    use std::io::Read;
-    use std::os::unix::fs::MetadataExt;
-
-    // O_NONBLOCK: opening a FIFO without a writer would otherwise block
-    // startup with no log line; it is refused below as not a regular file.
-    let mut file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .with_context(|| format!("opening password file {}", path.display()))?;
-    // Check the opened file, not the path, so a swap between check and read
-    // cannot pass a different file.
-    let meta = file
-        .metadata()
-        .with_context(|| format!("reading metadata of password file {}", path.display()))?;
-    if !meta.file_type().is_file() {
-        return Err(anyhow!(
-            "password file {} is not a regular file",
-            path.display()
-        ));
-    }
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    let euid = unsafe { libc::geteuid() };
-    check_password_file_access(meta.mode(), meta.uid(), euid)
-        .with_context(|| format!("password file {}", path.display()))?;
-    // A macOS ACL can grant access that the mode bits do not show, for
-    // example one inherited from the parent folder.
-    #[cfg(target_os = "macos")]
-    if has_extended_acl(&file).with_context(|| format!("password file {}", path.display()))? {
-        return Err(anyhow!(
-            "password file {} has an access control list; remove it with `chmod -N {}`",
-            path.display(),
-            path.display()
-        ));
-    }
-
-    let mut buf = Zeroizing::new(vec![0u8; MAX_PASSWORD_FILE_BYTES + 1]);
-    let mut len = 0;
-    loop {
-        let n = file
-            .read(&mut buf[len..])
-            .with_context(|| format!("reading password file {}", path.display()))?;
-        if n == 0 {
-            break;
-        }
-        len += n;
-        if len == buf.len() {
-            return Err(anyhow!(
-                "password file {} is larger than {MAX_PASSWORD_FILE_BYTES} bytes",
-                path.display()
-            ));
-        }
-    }
-    buf.truncate(len); // keeps the allocation
+    let mut buf = read_private_file(path, "password file")?;
     let bytes = std::mem::take(&mut *buf);
     let mut s = match String::from_utf8(bytes) {
         Ok(s) => Zeroizing::new(s),
@@ -1269,6 +1252,65 @@ fn read_password_file(path: &Path) -> Result<Zeroizing<String>> {
         return Err(anyhow!("password file {} is empty", path.display()));
     }
     Ok(s)
+}
+
+/// Reads a small secret file under the access rules of `--password-file`; `what` names it in errors.
+fn read_private_file(path: &Path, what: &str) -> Result<Zeroizing<Vec<u8>>> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+
+    // O_NONBLOCK: opening a FIFO without a writer would otherwise block
+    // startup with no log line; it is refused below as not a regular file.
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("opening {what} {}", path.display()))?;
+    // Check the opened file, not the path, so a swap between check and read
+    // cannot pass a different file.
+    let meta = file
+        .metadata()
+        .with_context(|| format!("reading metadata of {what} {}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(anyhow!(
+            "{what} {} is not a regular file",
+            path.display()
+        ));
+    }
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    check_password_file_access(meta.mode(), meta.uid(), euid)
+        .with_context(|| format!("{what} {}", path.display()))?;
+    // A macOS ACL can grant access that the mode bits do not show, for
+    // example one inherited from the parent folder.
+    #[cfg(target_os = "macos")]
+    if has_extended_acl(&file).with_context(|| format!("{what} {}", path.display()))? {
+        return Err(anyhow!(
+            "{what} {} has an access control list; remove it with `chmod -N {}`",
+            path.display(),
+            path.display()
+        ));
+    }
+
+    let mut buf = Zeroizing::new(vec![0u8; MAX_PASSWORD_FILE_BYTES + 1]);
+    let mut len = 0;
+    loop {
+        let n = file
+            .read(&mut buf[len..])
+            .with_context(|| format!("reading {what} {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        len += n;
+        if len == buf.len() {
+            return Err(anyhow!(
+                "{what} {} is larger than {MAX_PASSWORD_FILE_BYTES} bytes",
+                path.display()
+            ));
+        }
+    }
+    buf.truncate(len); // keeps the allocation
+    Ok(buf)
 }
 
 /// Whether the open file has an extended access control list (any entry).
@@ -2773,6 +2815,11 @@ fn main() -> Result<()> {
                 let spec = argv.next().unwrap_or_default();
                 std::process::exit(virtual_display::run_select_mode_helper(&spec));
             }
+            // Started by the browser as its native messaging host (--webauthn).
+            Some(input_source::NEXT_ARG) => std::process::exit(input_source::run_next()),
+            Some(arg) if webauthn::is_native_host_arg(arg) => {
+                std::process::exit(webauthn::run_native_host())
+            }
             Some(permissions::PROBE_ARG) => std::process::exit(permissions::run_probe()),
             // --multi-monitor's display arrangement (see
             // `virtual_display::arrange_displays`).
@@ -3904,6 +3951,11 @@ async fn async_main() -> Result<()> {
         .clone()
         .or_else(|| std::env::var("USER").ok())
         .ok_or_else(|| anyhow!("no username: pass --username or set $USER"))?;
+    let kerberos = args
+        .kerberos_keytab
+        .as_deref()
+        .map(|keytab| kerberos::auth_from_keytab(keytab, args.kerberos_user.as_deref(), args.kerberos_kdc.as_deref()))
+        .transpose()?;
     // Only the Keychain and a password file can change while we wait; the
     // terminal prompt and --password are one-shot, so they never wait.
     let pollable = args.keychain || args.password_file.is_some();
@@ -3919,6 +3971,10 @@ async fn async_main() -> Result<()> {
     let mut rejected: Option<Zeroizing<String>> = None;
     let mut reported: Option<auth_status::Failure> = None;
     let password: Zeroizing<String> = loop {
+        if kerberos.is_some() {
+            // Never used: CredSSP checks tickets only, and auto-unlock is refused with Kerberos.
+            break Zeroizing::new(String::new());
+        }
         let read: Result<Zeroizing<String>> = if args.keychain {
             read_password_from_keychain(&username)
         } else if let Some(path) = args.password_file.as_deref() {
@@ -4481,6 +4537,7 @@ async fn async_main() -> Result<()> {
     crate::input::set_alt_q_quit(args.alt_q_quit);
     crate::input::set_app_switcher_hud(args.app_switcher_hud);
     crate::input::set_map_ctrl_to_cmd(args.map_ctrl_to_cmd);
+    crate::input::set_windows_shortcuts(args.windows_shortcuts);
     crate::input::set_no_remap_apps(args.no_remap_apps.clone());
     crate::input::set_reverse_scroll(args.reverse_scroll);
     if args.reverse_scroll {
@@ -4794,6 +4851,11 @@ async fn async_main() -> Result<()> {
         ))));
     }
     hooks.push(Box::new(display_awake::AwakeHook));
+    // --webauthn: browsers learn when a client with WebAuthn comes or goes.
+    let webauthn_bridge = args.webauthn.then(webauthn::Bridge::new);
+    if let Some(bridge) = &webauthn_bridge {
+        hooks.push(Box::new(webauthn::WebAuthnHook(bridge.clone())));
+    }
     if let Some(activity) = &lock_activity {
         hooks.push(Box::new(lock_activity::ActivityHook(Arc::clone(activity))));
     }
@@ -5045,6 +5107,10 @@ async fn async_main() -> Result<()> {
         None
     };
 
+    if let (Some(bridge), Some(path)) = (webauthn_bridge, webauthn::socket_path()) {
+        tokio::spawn(bridge.serve(server.event_sender().clone(), path));
+    }
+
     // Network auto-detect (default on; --no-network-autodetect). IronRDP's AutoDetectManager
     // sends the RTT probes, brackets ordinary traffic for the bandwidth
     // measurement and reports the results; it only needs a periodic tick.
@@ -5061,11 +5127,17 @@ async fn async_main() -> Result<()> {
     // ironrdp_server::Credentials holds a plain String, so this copy is
     // outside our control and won't be zeroed when the server shuts down.
     // Our Zeroizing<String> still wipes its own allocation at scope exit.
-    server.set_credentials(Some(Credentials {
-        username: username.clone(),
-        password: (**password).clone(),
-        domain: None,
-    }));
+    if let Some(kerberos) = kerberos {
+        // No password credentials at all, so nothing can fall back to an empty one.
+        server.set_credentials(None);
+        server.set_kerberos_auth(Some(kerberos));
+    } else {
+        server.set_credentials(Some(Credentials {
+            username: username.clone(),
+            password: (**password).clone(),
+            domain: None,
+        }));
+    }
 
     info!(
         addr = %args.bind,

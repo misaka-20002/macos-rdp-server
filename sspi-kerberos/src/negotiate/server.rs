@@ -5,7 +5,7 @@ use picky_krb::gss_api::{NegTokenTarg, NegTokenTarg1};
 
 use crate::builders::FilledAcceptSecurityContext;
 use crate::generator::YieldPointLocal;
-use crate::negotiate::extractors::{decode_initial_neg_init, negotiate_mech_type};
+use crate::negotiate::extractors::{decode_initial_neg_init, is_raw_krb5_token, negotiate_mech_type};
 use crate::negotiate::generators::{generate_final_neg_token_targ, generate_neg_token_targ, generate_neg_token_targ_1};
 use crate::negotiate::{GUEST_USERNAME, NegotiateState};
 use crate::{
@@ -37,6 +37,32 @@ pub(crate) async fn accept_security_context(
     let input_token = SecurityBuffer::find_buffer_mut(input, BufferType::Token)?;
 
     let status = match negotiate.state {
+        // The answer is a Kerberos token without SPNEGO too. There is no `mechTypeList`, so there is no `mechListMIC`,
+        // and one round must complete the logon: an `AP-REQ` does, anything else is refused.
+        NegotiateState::Initial if is_raw_krb5_token(&input_token.buffer) => {
+            if !negotiate.package_list.kerberos || !negotiate.protocol.is_kerberos() {
+                return Err(Error::new(
+                    ErrorKind::InvalidToken,
+                    "the client sent a Kerberos token, but Kerberos is not enabled",
+                ));
+            }
+            debug!("The client sent a Kerberos token without SPNEGO");
+            negotiate.mic_needed = false;
+
+            let result = negotiate
+                .protocol
+                .accept_security_context(yield_point, &mut builder)
+                .await?;
+            if result.status != SecurityStatus::Ok {
+                return Err(Error::new(
+                    ErrorKind::InvalidToken,
+                    "a Kerberos token without SPNEGO must be an AP-REQ that completes the logon",
+                ));
+            }
+            negotiate.state = NegotiateState::Ok;
+
+            SecurityStatus::Ok
+        }
         NegotiateState::Initial => {
             let (mech_token, mech_types) = decode_initial_neg_init(&input_token.buffer)?;
             let (mech_type, mech_index) = negotiate_mech_type(&mech_types, negotiate)?;

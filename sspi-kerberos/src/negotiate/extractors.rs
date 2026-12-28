@@ -5,9 +5,42 @@ use picky_krb::gss_api::{ApplicationTag0, GssApiNegInit, MechTypeList, NegTokenI
 use crate::ntlm::NtlmConfig;
 use crate::{CredentialsBuffers, Error, ErrorKind, Negotiate, NegotiatedProtocol, Ntlm};
 
+/// Whether the first token is a Kerberos GSS token without SPNEGO around it.
+///
+/// Windows App for iOS sends the `AP-REQ` this way, and [MS-SPNG] lets the acceptor take a mechanism token directly.
+/// Only the Kerberos OID counts (RFC 4121 §4.1); user-to-user has its own.
+pub(super) fn is_raw_krb5_token(data: &[u8]) -> bool {
+    const KRB5_OID: &[u8] = &[0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x12, 0x01, 0x02, 0x02];
+    // The application tag, then a DER length: short, or up to four length octets.
+    let [0x60, length, rest @ ..] = data else {
+        return false;
+    };
+    let skip = match length {
+        0..=0x7F => 0,
+        0x81..=0x84 => usize::from(length & 0x7F),
+        _ => return false,
+    };
+    rest.get(skip..).is_some_and(|body| body.starts_with(KRB5_OID))
+}
+
 /// Extract TGT request and mech types from the first token returned by the Kerberos client.
 #[instrument(ret, level = "trace")]
 pub(super) fn decode_initial_neg_init(data: &[u8]) -> crate::Result<(Option<Vec<u8>>, MechTypeList)> {
+    // `ApplicationTag0` panics on input that is not SPNEGO, so refuse it here, and say what the client sent.
+    const SPNEGO_OID: &[u8] = &[0x06, 0x06, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x02];
+    let head = &data[..data.len().min(16)];
+    if data.first() != Some(&0x60) || !head.windows(SPNEGO_OID.len()).any(|w| w == SPNEGO_OID) {
+        let kind = if data.starts_with(b"NTLMSSP\0") {
+            "a bare NTLM token"
+        } else {
+            "a token that is not SPNEGO"
+        };
+        return Err(Error::new(
+            ErrorKind::InvalidToken,
+            format!("the client sent {kind} ({} bytes, starting {head:02x?})", data.len()),
+        ));
+    }
+
     let token: ApplicationTag0<GssApiNegInit> = picky_asn1_der::from_bytes(data)?;
     let NegTokenInit {
         mech_types,
@@ -96,9 +129,13 @@ pub(super) fn negotiate_mech_type(
         return Ok((ntlm_oid, mech_index));
     }
 
+    let offered: Vec<String> = mech_list.0.iter().map(|mech_type| (&mech_type.0).into()).collect();
     Err(Error::new(
         ErrorKind::InvalidToken,
-        "no supported authentication protocols found in mech list",
+        format!(
+            "no supported authentication protocols found in mech list: the client offered [{}]",
+            offered.join(", ")
+        ),
     ))
 }
 
@@ -266,5 +303,39 @@ mod tests {
         // The acceptor drops the `mechToken` and answers with its own choice of mechanism instead of failing.
         let result = outcome.expect("the acceptor must not reach the KDC").unwrap();
         assert_eq!(result.status, SecurityStatus::ContinueNeeded);
+    }
+
+    #[test]
+    fn a_raw_kerberos_token_is_recognized() {
+        let krb5 = [0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x12, 0x01, 0x02, 0x02];
+        // The first bytes of a captured iOS token: 60 82 07 05 06 09 2a 86 48 86 f7 12 01 02 02 01 00.
+        for header in [&[0x60, 0x82, 0x07, 0x05][..], &[0x60, 0x0D], &[0x60, 0x81, 0x90]] {
+            assert!(is_raw_krb5_token(&[header, &krb5, &[1, 0]].concat()));
+        }
+        let user_to_user = [0x06, 0x0A, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x12, 0x01, 0x02, 0x02, 0x03];
+        assert!(!is_raw_krb5_token(
+            &[&[0x60, 0x0E][..], &user_to_user, &[1, 0]].concat()
+        ));
+        for token in [
+            &[][..],
+            &[0x60],
+            &[0x60, 0x82],
+            &[0x60, 0x80],
+            &[0x60, 0xFF, 0x06],
+            b"NTLMSSP\0",
+        ] {
+            assert!(!is_raw_krb5_token(token));
+        }
+    }
+
+    #[test]
+    fn a_token_that_is_not_spnego_is_refused_without_a_panic() {
+        let mut ntlm = b"NTLMSSP\0\x01\0\0\0".to_vec();
+        ntlm.resize(120, 0);
+        let error = decode_initial_neg_init(&ntlm).unwrap_err();
+        assert!(error.description.contains("a bare NTLM token"), "{error}");
+        for token in [&[][..], &[0xA0, 0x02, 0x30, 0x00], &[0x60, 0x03, 0x02, 0x01, 0x05]] {
+            assert!(decode_initial_neg_init(token).is_err());
+        }
     }
 }

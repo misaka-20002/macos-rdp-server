@@ -205,6 +205,9 @@ struct RemoteFetch {
     /// reply, which is discarded. Holds when the superseded request went
     /// out, so a reply that never comes can't stall the clipboard for long.
     awaiting_stale: Option<std::time::Instant>,
+    /// The copy also offers CF_DIB, to ask for when its CF_DIBV5 fails: mstsc refused CF_DIBV5 of a 4K
+    /// screenshot (seen live 2026-12-27), and the copy was then lost.
+    dib_offered: bool,
 }
 
 /// How long after a request went out its reply is waited for before it's
@@ -311,7 +314,7 @@ async fn wait_for_answer(
 
 /// Convert PNG/TIFF bytes from NSPasteboard into a CF_DIB payload: a
 /// `BITMAPINFOHEADER` (40 bytes) followed by 32bpp BGRA pixels in
-/// top-down order (negative `biHeight`). 32bpp is the most widely
+/// bottom-up order (positive `biHeight`). 32bpp is the most widely
 /// supported variant; we deliberately do not output BITMAPV5HEADER
 /// since it complicates color-space negotiation with older clients.
 fn png_or_tiff_to_dib(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
@@ -327,7 +330,7 @@ fn png_or_tiff_to_dib(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
     // BITMAPINFOHEADER
     out.extend_from_slice(&40u32.to_le_bytes()); // biSize
     out.extend_from_slice(&(w as i32).to_le_bytes()); // biWidth
-    out.extend_from_slice(&(-(h as i32)).to_le_bytes()); // biHeight (negative = top-down)
+    out.extend_from_slice(&(h as i32).to_le_bytes()); // biHeight (positive = bottom-up)
     out.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
     out.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
     out.extend_from_slice(&0u32.to_le_bytes()); // biCompression = BI_RGB
@@ -337,10 +340,12 @@ fn png_or_tiff_to_dib(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
     out.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
     out.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
 
-    // RGBA → BGRA, row order already top-down.
-    for px in img.pixels() {
-        let [r, g, b, a] = px.0;
-        out.extend_from_slice(&[b, g, r, a]);
+    // RGBA → BGRA, last row first: not every Windows program accepts a top-down DIB from the clipboard.
+    for row in img.rows().rev() {
+        for px in row {
+            let [r, g, b, a] = px.0;
+            out.extend_from_slice(&[b, g, r, a]);
+        }
     }
     Ok(out)
 }
@@ -1506,6 +1511,7 @@ impl CliprdrBackend for MacCliprdrBackend {
         }
         self.fetch = RemoteFetch {
             awaiting_stale,
+            dib_offered: available_formats.iter().any(|f| f.id == ClipboardFormatId::CF_DIB),
             ..RemoteFetch::default()
         };
         match plan_remote_fetch(available_formats, self.rich_clipboard) {
@@ -1682,6 +1688,9 @@ impl CliprdrBackend for MacCliprdrBackend {
             // One representation failing (e.g. an app that advertises HTML
             // but can't render it) mustn't cost the others: carry on.
             warn!(?want, "remote returned error for format data");
+            if want == Some(Want::Image(ClipboardFormatId::CF_DIBV5)) && self.fetch.dib_offered {
+                self.fetch.queue.push_front(Want::Image(ClipboardFormatId::CF_DIB));
+            }
             self.request_next();
             return;
         }
@@ -3269,6 +3278,35 @@ mod tests {
         backend.on_format_data_response(FormatDataResponse::new_error());
         assert_eq!(next_request(&mut rx), ClipboardFormatId::CF_DIB);
         assert!(backend.fetch.got.html.is_none());
+    }
+
+    /// CF_DIB is asked for once CF_DIBV5 has failed twice, but only if the copy offers it.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_failed_dibv5_falls_back_to_dib() {
+        let next = |rx: &mut mpsc::UnboundedReceiver<ServerEvent>| match rx.try_recv() {
+            Ok(ServerEvent::Clipboard(ClipboardMessage::SendInitiatePaste(id))) => Some(id),
+            _ => None,
+        };
+        for dib in [true, false] {
+            let (mut backend, mut rx) = test_backend();
+            let mut formats = vec![ClipboardFormat::new(ClipboardFormatId::CF_DIBV5)];
+            if dib {
+                formats.push(ClipboardFormat::new(ClipboardFormatId::CF_DIB));
+            }
+            backend.on_remote_copy(&formats);
+            for _ in 0..2 {
+                assert_eq!(next(&mut rx), Some(ClipboardFormatId::CF_DIBV5));
+                backend.on_format_data_response(FormatDataResponse::new_error());
+            }
+            assert_eq!(next(&mut rx), dib.then_some(ClipboardFormatId::CF_DIB));
+            backend.on_format_data_response(FormatDataResponse::new_error());
+            if dib {
+                assert_eq!(next(&mut rx), Some(ClipboardFormatId::CF_DIB), "retried once");
+                backend.on_format_data_response(FormatDataResponse::new_error());
+            }
+            assert_eq!(next(&mut rx), None);
+        }
     }
 
     /// CF_UNICODETEXT ends at its first NUL, however many trail it (seen live

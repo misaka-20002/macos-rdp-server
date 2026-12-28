@@ -207,3 +207,6 @@ opt-level = 3
 
 [profile.test.package.rand_chacha]
 opt-level = 3
+
+[patch.crates-io]
+sspi = { path = "../sspi-kerberos" }

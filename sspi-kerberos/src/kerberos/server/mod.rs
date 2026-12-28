@@ -159,16 +159,28 @@ impl ServerProperties {
     /// RFC 4120 §6.2). Returns the matching key, or `None` if no configured
     /// service principal matches.
     pub fn ticket_decryption_key_for(&self, ticket_sname: &PrincipalName) -> Option<&SecretSlice<u8>> {
-        if self.service_name.name_string.0 == ticket_sname.name_string.0
+        if same_service(&self.service_name, ticket_sname)
             && let Some(key) = self.ticket_decryption_key.as_ref()
         {
             return Some(key);
         }
         self.additional_service_keys
             .iter()
-            .find(|(spn, _)| spn.name_string.0 == ticket_sname.name_string.0)
+            .find(|(spn, _)| same_service(spn, ticket_sname))
             .map(|(_, key)| key)
     }
+}
+
+/// Compares service principals by name components, ignoring ASCII case as Active Directory does: the ticket carries
+/// the host name in the case that the user typed.
+fn same_service(expected: &PrincipalName, actual: &PrincipalName) -> bool {
+    let expected = &expected.name_string.0.0;
+    let actual = &actual.name_string.0.0;
+    expected.len() == actual.len()
+        && expected
+            .iter()
+            .zip(actual.iter())
+            .all(|(expected, actual)| expected.to_string().eq_ignore_ascii_case(&actual.to_string()))
 }
 
 /// Message version of the tickets, authenticators and AP-REQ messages (`pvno`, `tkt-vno`, `authenticator-vno`).

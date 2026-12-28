@@ -38,6 +38,7 @@ visibility = { version = "0.1", optional = true }
 
 [dev-dependencies]
 anyhow = "1"
+secrecy = "0.10"
 async-trait = "0.1"
 expect-test.workspace = true
 hex = "0.4"

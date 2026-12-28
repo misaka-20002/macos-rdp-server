@@ -2862,6 +2862,7 @@ pub(crate) mod macos {
                 } else {
                     SCK_QUEUE_DEPTH
                 });
+            set_color_space_srgb(&config);
             // The encoder's NV12 is BT.709 (the session is tagged 709), and the
             // BGRA path converts with that matrix too, so ask SCK for the same.
             if nv12 {
@@ -3074,6 +3075,61 @@ pub(crate) mod macos {
         }
     }
 
+    /// Opaque `struct __CFString`, so the argument carries the
+    /// `^{__CFString=}` type encoding objc2 checks against the method.
+    #[repr(C)]
+    struct CFStringOpaque {
+        _private: [u8; 0],
+    }
+    // SAFETY: matches CoreFoundation's declaration of `CFStringRef`.
+    unsafe impl objc2::encode::RefEncode for CFStringOpaque {
+        const ENCODING_REF: objc2::encode::Encoding = objc2::encode::Encoding::Pointer(
+            &objc2::encode::Encoding::Struct("__CFString", &[]),
+        );
+    }
+
+    /// Ask ScreenCaptureKit for sRGB frames.
+    ///
+    /// Without it the pixels are in the display's own colour space, while RDP clients take them as sRGB: on a
+    /// wide-gamut or HDR display the colours are then wrong. macOS converts them, and maps HDR to SDR.
+    ///
+    /// Not `with_color_space_name`, for the reason given at [`set_color_matrix_709`].
+    pub(crate) fn set_color_space_srgb(config: &SCStreamConfiguration) {
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            static kCGColorSpaceSRGB: *const CFStringOpaque;
+        }
+        // SAFETY: as in `set_color_matrix_709`; `setColorSpaceName:` takes a CFStringRef and the constant lives
+        // for the process.
+        unsafe {
+            let obj =
+                *(config as *const SCStreamConfiguration as *const *mut objc2::runtime::AnyObject);
+            let name = kCGColorSpaceSRGB;
+            let () = objc2::msg_send![obj, setColorSpaceName: name];
+        }
+    }
+
+    /// As [`color_matrix_survives_the_configuration_copy`], for the colour space.
+    #[cfg(test)]
+    #[test]
+    fn color_space_survives_the_configuration_copy() {
+        let config = SCStreamConfiguration::new().with_pixel_format(SckPixelFormat::BGRA);
+        set_color_space_srgb(&config);
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let obj =
+                *(&config as *const SCStreamConfiguration as *const *mut objc2::runtime::AnyObject);
+            let copy: *mut objc2::runtime::AnyObject = objc2::msg_send![obj, copy];
+            assert!(!copy.is_null());
+            let name: *const CFStringOpaque = objc2::msg_send![copy, colorSpaceName];
+            let is_srgb: bool = objc2::msg_send![
+                name.cast::<objc2::runtime::AnyObject>(),
+                isEqualToString: objc2_foundation::ns_string!("kCGColorSpaceSRGB")
+            ];
+            assert!(is_srgb);
+            let () = objc2::msg_send![copy, release];
+        });
+    }
+
     /// Set `SCStreamConfiguration.colorMatrix` to BT.709.
     ///
     /// Not `with_color_matrix`: the crate stores a temporary CFString built
@@ -3082,18 +3138,6 @@ pub(crate) mod macos {
     /// a freed string and the process traps in `CFStringCreateCopy`. Hand it
     /// the real, never-freed constant instead.
     fn set_color_matrix_709(config: &SCStreamConfiguration) {
-        /// Opaque `struct __CFString`, so the argument carries the
-        /// `^{__CFString=}` type encoding objc2 checks against the method.
-        #[repr(C)]
-        struct CFStringOpaque {
-            _private: [u8; 0],
-        }
-        // SAFETY: matches CoreFoundation's declaration of `CFStringRef`.
-        unsafe impl objc2::encode::RefEncode for CFStringOpaque {
-            const ENCODING_REF: objc2::encode::Encoding = objc2::encode::Encoding::Pointer(
-                &objc2::encode::Encoding::Struct("__CFString", &[]),
-            );
-        }
         #[link(name = "CoreGraphics", kind = "framework")]
         extern "C" {
             static kCGDisplayStreamYCbCrMatrix_ITU_R_709_2: *const CFStringOpaque;

@@ -1,6 +1,6 @@
 use ironrdp_async::NetworkClient;
 use ironrdp_connector::sspi::credssp::{
-    CredSspServer, CredentialsProxy, NStatusCode, ServerError, ServerMode, ServerState, TsRequest,
+    CredSspServer, CredentialsProxy, KerberosAuthorizer, NStatusCode, ServerError, ServerMode, ServerState, TsRequest,
 };
 use ironrdp_connector::sspi::generator::{Generator, GeneratorState};
 use ironrdp_connector::sspi::{
@@ -31,6 +31,13 @@ pub(crate) enum CredsspState {
     Ongoing,
     Finished(AuthIdentity),
     ServerError(sspi::Error),
+}
+
+/// Kerberos logon: how to validate the client's ticket, and which client principal may log on.
+#[derive(Clone, Debug)]
+pub struct KerberosAuth {
+    pub config: KerberosServerConfig,
+    pub authorizer: KerberosAuthorizer,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -225,7 +232,7 @@ impl<'a> CredsspSequence<'a> {
         creds: &'a AuthIdentity,
         client_computer_name: ServerName,
         public_key: Vec<u8>,
-        krb_config: Option<KerberosServerConfig>,
+        krb_config: Option<KerberosAuth>,
     ) -> ConnectorResult<Self> {
         Self::init_with_identities(
             core::slice::from_ref(creds),
@@ -241,7 +248,7 @@ impl<'a> CredsspSequence<'a> {
         creds: &'a [AuthIdentity],
         client_computer_name: ServerName,
         public_key: Vec<u8>,
-        krb_config: Option<KerberosServerConfig>,
+        krb_config: Option<KerberosAuth>,
     ) -> ConnectorResult<Self> {
         let client_computer_name = client_computer_name.into_inner();
         let new_server = |server_mode| {
@@ -250,20 +257,21 @@ impl<'a> CredsspSequence<'a> {
         };
 
         let (server, bare_ntlm_server) = if let Some(krb_config) = krb_config {
-            let server = new_server(ServerMode::Negotiate(NegotiateConfig {
-                protocol_config: Box::new(krb_config),
-                package_list: None,
-                client_computer_name,
-            }))?;
+            // Kerberos only: neither a wrapped nor a bare NTLM logon is accepted in this mode.
+            let KerberosAuth { config, authorizer } = krb_config;
+            let server = new_server(ServerMode::KerberosAuthorized(
+                NegotiateConfig::new(Box::new(config), None, client_computer_name),
+                authorizer,
+            ))?;
             (server, None)
         } else {
-            let server = new_server(ServerMode::Negotiate(NegotiateConfig {
-                protocol_config: Box::new(sspi::ntlm::NtlmConfig::default()),
+            let server = new_server(ServerMode::Negotiate(NegotiateConfig::new(
+                Box::new(sspi::ntlm::NtlmConfig::default()),
                 // Restrict to NTLM when no Kerberos server config is provided.
                 // This avoids environment-dependent Kerberos negotiation.
-                package_list: Some("!kerberos,!pku2u".to_owned()),
-                client_computer_name: client_computer_name.clone(),
-            }))?;
+                Some("!kerberos,!pku2u".to_owned()),
+                client_computer_name.clone(),
+            )))?;
             let bare_ntlm_server = new_server(ServerMode::Ntlm(sspi::ntlm::NtlmConfig::new(client_computer_name)))?;
             (server, Some(Box::new(bare_ntlm_server)))
         };

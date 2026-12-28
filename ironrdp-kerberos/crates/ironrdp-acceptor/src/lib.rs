@@ -3,7 +3,7 @@
 
 use ironrdp_async::{Framed, FramedRead, FramedWrite, NetworkClient, StreamWrapper, single_sequence_step_read};
 use ironrdp_connector::sspi::credssp::EarlyUserAuthResult;
-use ironrdp_connector::sspi::{AuthIdentity, KerberosServerConfig, Username};
+use ironrdp_connector::sspi::{AuthIdentity, Username};
 use ironrdp_connector::{ServerName, custom_err, general_err, reason_err};
 use ironrdp_core::WriteBuf;
 use tracing::{debug, instrument, trace};
@@ -16,6 +16,7 @@ mod finalization;
 mod native_credssp;
 mod util;
 
+pub use ironrdp_connector::sspi;
 pub use ironrdp_connector::sspi::{AuthIdentity as CredsspAuthIdentity, UsernameParts};
 pub use ironrdp_connector::{ConnectorError, ConnectorErrorExt, ConnectorResult, DesktopSize};
 use ironrdp_pdu::nego;
@@ -26,7 +27,7 @@ pub use self::connection::{
     Acceptor, AcceptorResult, AcceptorState, ConnectTimeAutoDetectWindow, CredentialOrigin, MultitransportSecurityRng,
     ReceivedCredentials, RemoteAppCapabilities,
 };
-pub use self::credssp::CredsspBackend;
+pub use self::credssp::{CredsspBackend, KerberosAuth};
 pub use self::finalization::{FinalizationSequence, FinalizationState};
 use crate::credssp::resolve_generator;
 
@@ -124,7 +125,7 @@ pub async fn accept_credssp<S, N>(
     network_client: &mut N,
     client_computer_name: ServerName,
     public_key: Vec<u8>,
-    kerberos_config: Option<KerberosServerConfig>,
+    kerberos_config: Option<KerberosAuth>,
 ) -> ConnectorResult<()>
 where
     S: FramedRead + FramedWrite,
@@ -151,7 +152,7 @@ pub async fn accept_credssp_with<S, N, H>(
     network_client: &mut N,
     client_computer_name: ServerName,
     public_key: Vec<u8>,
-    kerberos_config: Option<KerberosServerConfig>,
+    kerberos_config: Option<KerberosAuth>,
     credentials_handler: &mut H,
 ) -> ConnectorResult<()>
 where
@@ -442,7 +443,7 @@ async fn perform_credssp_step<S, N, H>(
     network_client: &mut N,
     client_computer_name: ServerName,
     public_key: Vec<u8>,
-    kerberos_config: Option<KerberosServerConfig>,
+    kerberos_config: Option<KerberosAuth>,
     credentials_handler: &mut H,
 ) -> ConnectorResult<()>
 where
@@ -514,7 +515,7 @@ where
         buf: &mut WriteBuf,
         client_computer_name: ServerName,
         public_key: Vec<u8>,
-        kerberos_config: Option<KerberosServerConfig>,
+        kerberos_config: Option<KerberosAuth>,
     ) -> ConnectorResult<()>
     where
         S: FramedRead + FramedWrite,
@@ -530,8 +531,13 @@ where
             }
         }
 
-        let accepted = acceptor.creds.as_deref().unwrap_or_default();
-        if accepted.is_empty() {
+        // The Kerberos authorizer decides on the client principal, so no account list applies.
+        let accepted = if kerberos_config.is_some() {
+            &[]
+        } else {
+            acceptor.creds.as_deref().unwrap_or_default()
+        };
+        if accepted.is_empty() && kerberos_config.is_none() {
             return Err(general_err!("no credentials while doing credssp"));
         }
         let identities = accepted
