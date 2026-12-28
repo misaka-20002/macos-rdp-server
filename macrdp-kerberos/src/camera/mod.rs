@@ -32,6 +32,8 @@
 
 use tokio::sync::mpsc;
 
+use std::time::{Duration, Instant};
+
 use crate::side_thread::{Side, SideThread};
 
 use ironrdp_server::{
@@ -264,25 +266,115 @@ impl RdCameraServerFactory for MacCamera {
     fn build_sample_sink(&self) -> Option<Box<dyn CameraSampleSink>> {
         // Two seconds or so of pictures.
         let thread = SideThread::new("camera", 60);
-        Some(Box::new(Side::new(thread, CameraSink::new())))
+        Some(Box::new(SideSink {
+            sink: Side::new(thread, CameraSink::new()),
+            gaps: Gaps::default(),
+        }))
     }
 }
 
-impl CameraSampleSink for Side<CameraSink> {
+type MediaType = (u8, u32, u32);
+
+/// What the camera's thread missed because it had no room.
+#[derive(Default)]
+struct Gaps {
+    h264: bool,
+    /// Goes with the next picture.
+    media_type: Option<MediaType>,
+    /// Since when pictures are missing. H.264 describes changes to the
+    /// pictures before, so the ones up to the next keyframe are left out too.
+    since: Option<Instant>,
+}
+
+impl Gaps {
+    /// Then go on without a keyframe, in case the client sends none.
+    const WAIT: Duration = Duration::from_secs(10);
+
+    fn media_type(&mut self, media_type: MediaType, taken: bool) {
+        self.h264 = media_type.0 == FORMAT_H264;
+        self.media_type = (!taken).then_some(media_type);
+    }
+
+    fn skip(&self, data: &[u8], now: Instant) -> bool {
+        self.h264
+            && self
+                .since
+                .is_some_and(|since| now.duration_since(since) < Self::WAIT)
+            && !starts_afresh(data)
+    }
+
+    fn sample(&mut self, taken: bool, now: Instant) {
+        if taken {
+            self.media_type = None;
+            self.since = None;
+        } else {
+            self.since.get_or_insert(now);
+        }
+    }
+}
+
+/// Whether an H.264 picture (Annex B) needs none before it: it has a
+/// keyframe (5) or the parameters that come with one (7).
+fn starts_afresh(data: &[u8]) -> bool {
+    data.windows(4)
+        .any(|w| w[..3] == [0, 0, 1] && matches!(w[3] & 0x1f, 5 | 7))
+}
+
+struct SideSink {
+    sink: Side<CameraSink>,
+    gaps: Gaps,
+}
+
+impl CameraSampleSink for SideSink {
     fn on_media_type(&mut self, format: u8, width: u32, height: u32) {
-        self.call(move |sink| sink.on_media_type(format, width, height));
+        let taken = self
+            .sink
+            .call(move |sink| sink.on_media_type(format, width, height));
+        self.gaps.media_type((format, width, height), taken);
     }
 
     fn on_sample(&mut self, data: &[u8]) {
-        let data = data.to_vec();
-        self.call(move |sink| sink.on_sample(&data));
+        let now = Instant::now();
+        if self.gaps.skip(data, now) {
+            return;
+        }
+        let (data, media_type) = (data.to_vec(), self.gaps.media_type);
+        let taken = self.sink.call(move |sink| {
+            if let Some((format, width, height)) = media_type {
+                sink.on_media_type(format, width, height);
+            }
+            sink.on_sample(&data);
+        });
+        self.gaps.sample(taken, now);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{LogCadence, LogLevel};
+    use super::{Gaps, LogCadence, LogLevel, FORMAT_H264};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn after_a_missed_picture_the_next_is_a_keyframe() {
+        let key = [0, 0, 0, 1, 0x67, 9, 0, 0, 1, 0x65, 9];
+        let change = [0, 0, 0, 1, 0x41, 9];
+        let t0 = Instant::now();
+        let mut gaps = Gaps::default();
+        gaps.media_type((FORMAT_H264, 640, 480), false);
+        assert!(!gaps.skip(&change, t0));
+        gaps.sample(false, t0);
+        assert_eq!(gaps.media_type, Some((FORMAT_H264, 640, 480)), "kept");
+        assert!(gaps.skip(&change, t0));
+        assert!(!gaps.skip(&key, t0));
+        assert!(!gaps.skip(&change, t0 + Gaps::WAIT), "none came");
+        gaps.sample(true, t0);
+        assert_eq!(gaps.media_type, None);
+        assert!(!gaps.skip(&change, t0));
+        // Other formats have no such pictures.
+        gaps.media_type((FORMAT_H264 + 1, 640, 480), true);
+        gaps.sample(false, t0);
+        assert!(!gaps.skip(&change, t0));
+    }
 
     #[test]
     fn camera_progress_logs_info_once_a_minute_and_debug_once_a_second() {

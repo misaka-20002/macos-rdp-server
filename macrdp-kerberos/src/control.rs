@@ -15,7 +15,8 @@
 //! the desktop to whoever pressed the key.
 //!
 //! macOS hides the keyboard from other programs while a password field has the
-//! focus, so Esc isn't seen then.
+//! focus, so Esc isn't seen then. The key-up can be missed the same way, so the
+//! key has to be down still when the two seconds are over.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,6 +35,9 @@ const REFUSE: Duration = Duration::from_secs(30);
 
 static DISCONNECT: OnceLock<ErrorInfoDisconnectHandle> = OnceLock::new();
 static LOCK_AT_END: AtomicBool = AtomicBool::new(false);
+/// While there is a [`Guard`].
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+static ACTIVE: AtomicBool = AtomicBool::new(false);
 static REFUSE_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// What ends the session when the Mac is taken back. Set once the server exists.
@@ -52,6 +56,24 @@ pub fn set_lock_at_end() {
 pub fn lock_at_end() -> bool {
     LOCK_AT_END.load(Ordering::Relaxed) && lock()
 }
+
+/// The server is about to exit, and the black windows with it: lock the Mac
+/// first, as at the end of a session. Waits for macOS a few seconds at most.
+pub fn lock_before_exit() {
+    if !ACTIVE.load(Ordering::Relaxed) || !LOCK_AT_END.load(Ordering::Relaxed) {
+        return;
+    }
+    let (done, result) = std::sync::mpsc::channel();
+    // On a thread of its own, in case macOS doesn't come back from a call.
+    let _ = std::thread::Builder::new().spawn(move || done.send(lock()));
+    match result.recv_timeout(LOCK_TIMEOUT + Duration::from_secs(1)) {
+        Ok(true) => tracing::info!("the Mac is locked before the server exits"),
+        _ => tracing::error!("the server exits, but the Mac didn't lock"),
+    }
+}
+
+/// How long macOS gets to lock the screen.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(target_os = "macos")]
 use macos::lock;
@@ -96,24 +118,38 @@ impl ConnectionHandler for TakenBackHook {
 
 /// How long a key has been down.
 #[derive(Default)]
-struct Hold(Option<Instant>);
+struct Hold {
+    since: Option<Instant>,
+    /// The last press or repeat.
+    seen: Option<Instant>,
+}
 
 impl Hold {
     /// A held key repeats; only the first press counts.
     fn key(&mut self, down: bool, now: Instant) {
-        self.0 = down.then(|| self.0.unwrap_or(now));
+        self.since = down.then(|| self.since.unwrap_or(now));
+        self.seen = down.then_some(now);
     }
 
-    /// True once per press.
-    fn complete(&mut self, now: Instant) -> bool {
-        let complete = self
-            .0
-            .is_some_and(|since| now.duration_since(since) >= HOLD);
-        if complete {
-            // Repeats would start it again; a day from now counts as "not yet".
-            self.0 = Some(now + Duration::from_secs(24 * 60 * 60));
+    /// True once per press. `is_down` asks macOS about the key itself.
+    fn complete(&mut self, now: Instant, is_down: impl FnOnce() -> bool) -> bool {
+        if !self
+            .since
+            .is_some_and(|since| now.duration_since(since) >= HOLD)
+        {
+            return false;
         }
-        complete
+        let repeats = self
+            .seen
+            .is_some_and(|seen| now.duration_since(seen) < Duration::from_millis(500));
+        if !repeats && !is_down() {
+            // Its key-up was missed.
+            *self = Self::default();
+            return false;
+        }
+        // Repeats would start it again; a day from now counts as "not yet".
+        self.since = Some(now + Duration::from_secs(24 * 60 * 60));
+        true
     }
 }
 
@@ -138,13 +174,23 @@ mod macos {
     };
     use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
 
-    use super::{Hold, DISCONNECT, REFUSE, REFUSE_UNTIL};
+    use super::{Hold, ACTIVE, DISCONNECT, LOCK_TIMEOUT, REFUSE, REFUSE_UNTIL};
     use crate::shield::{self, Note};
     use crate::virtual_display;
 
     const VK_ESCAPE: i64 = 53;
     const CHECK: Duration = Duration::from_secs(1);
-    const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
+    }
+
+    fn escape_is_down() -> bool {
+        const HID_SYSTEM_STATE: i32 = 1;
+        // SAFETY: plain numbers in, no preconditions.
+        unsafe { CGEventSourceKeyState(HID_SYSTEM_STATE, VK_ESCAPE as u16) }
+    }
 
     /// The session watcher's guard: the screens are black from soon after it is
     /// installed until it is dropped. It never fails to install, because the
@@ -159,6 +205,7 @@ mod macos {
     impl Guard {
         pub fn install(vd_id: u32) -> Result<Self> {
             let main_display = crate::main_display::Guard::install(vd_id)?;
+            ACTIVE.store(true, Ordering::Relaxed);
             let stop = Arc::new(AtomicBool::new(false));
             let stopped = Arc::clone(&stop);
             let thread = std::thread::Builder::new()
@@ -180,6 +227,7 @@ mod macos {
             if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
             }
+            ACTIVE.store(false, Ordering::Relaxed);
         }
     }
 
@@ -216,7 +264,8 @@ mod macos {
                 // Returns at once when there is nothing to watch.
                 std::thread::sleep(Duration::from_millis(100));
             }
-            if hold.borrow_mut().complete(Instant::now()) && !take_back() {
+            let held = hold.borrow_mut().complete(Instant::now(), escape_is_down);
+            if held && !take_back() {
                 note = Note::NotLocked;
                 next_check = Instant::now();
             }
@@ -406,17 +455,31 @@ mod tests {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let mut hold = Hold::default();
-        assert!(!hold.complete(at(0)));
+        assert!(!hold.complete(at(0), || true));
         hold.key(true, at(0));
         hold.key(true, at(1500)); // a repeat
-        assert!(!hold.complete(at(1900)));
-        assert!(hold.complete(at(2000)));
+        assert!(!hold.complete(at(1900), || true));
+        assert!(hold.complete(at(2000), || true));
         hold.key(true, at(2100));
-        assert!(!hold.complete(at(9000)), "still the same press");
+        assert!(!hold.complete(at(9000), || true), "still the same press");
         hold.key(false, at(9100));
         hold.key(true, at(9200));
-        assert!(!hold.complete(at(11100)));
-        assert!(hold.complete(at(11200)), "a new press counts again");
+        assert!(!hold.complete(at(11100), || true));
+        assert!(hold.complete(at(11200), || true), "a new press counts again");
+    }
+
+    #[test]
+    fn a_missed_key_up_is_not_a_held_key() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut hold = Hold::default();
+        hold.key(true, at(0));
+        assert!(!hold.complete(at(2000), || false));
+        assert!(!hold.complete(at(2100), || true), "forgotten");
+        // Repeats show that it is down, whatever macOS says.
+        hold.key(true, at(3000));
+        hold.key(true, at(4900));
+        assert!(hold.complete(at(5000), || false));
     }
 
     #[test]
@@ -427,7 +490,7 @@ mod tests {
         hold.key(true, at(0));
         hold.key(false, at(1900));
         hold.key(true, at(1950));
-        assert!(!hold.complete(at(2500)));
+        assert!(!hold.complete(at(2500), || true));
     }
 
     #[test]

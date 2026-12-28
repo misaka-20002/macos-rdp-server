@@ -4019,6 +4019,8 @@ async fn async_main() -> Result<()> {
     // Signal and idle permission restarts can race. Run the same cleanup
     // exactly once, before process::exit bypasses the display guards' Drop.
     let cleanup = move || {
+        // While the screens are still black.
+        control::lock_before_exit();
         if let Some(ovr) = cleanup_detach.lock().expect("detach mutex poisoned").take() {
             drop(ovr); // re-enables the built-in display
         }

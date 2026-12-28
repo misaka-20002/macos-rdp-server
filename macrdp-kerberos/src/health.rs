@@ -231,6 +231,7 @@ fn run(handle: tokio::runtime::Handle, cfg: HealthConfig) {
                 "health-check watchdog: wedged across consecutive checks — \
                  exiting so a fresh process can start"
             );
+            crate::control::lock_before_exit();
             start_app_again();
             // `_exit`, not `exit`: exit runs atexit handlers and framework
             // destructors, and one that needs a lock the stuck thread holds

@@ -72,21 +72,36 @@ impl AudinServerFactory for MacAudin {
         let sink = sink.map(|sink| {
             // Two seconds or so of sound.
             let sink = Side::new(SideThread::new("microphone", 200), sink);
-            Box::new(sink) as Box<dyn AudinSampleSink>
+            Box::new(SideSink { sink, format: None }) as Box<dyn AudinSampleSink>
         });
         AudinServer::new(sink)
     }
 }
 
-impl AudinSampleSink for Side<Box<dyn AudinSampleSink>> {
+struct SideSink {
+    sink: Side<Box<dyn AudinSampleSink>>,
+    /// One that there was no room for yet. It goes with the next sound.
+    format: Option<AudioFormat>,
+}
+
+impl AudinSampleSink for SideSink {
     fn on_format(&mut self, format: &AudioFormat) {
-        let format = format.clone();
-        self.call(move |sink| sink.on_format(&format));
+        let new = format.clone();
+        let taken = self.sink.call(move |sink| sink.on_format(&new));
+        self.format = (!taken).then(|| format.clone());
     }
 
     fn on_data(&mut self, data: &[u8]) {
-        let data = data.to_vec();
-        self.call(move |sink| sink.on_data(&data));
+        let (data, format) = (data.to_vec(), self.format.clone());
+        let taken = self.sink.call(move |sink| {
+            if let Some(format) = format {
+                sink.on_format(&format);
+            }
+            sink.on_data(&data);
+        });
+        if taken {
+            self.format = None;
+        }
     }
 }
 
@@ -113,6 +128,43 @@ mod tests {
     const OPEN: u8 = 0x03;
     const DATA: u8 = 0x06;
     const FORMAT_CHANGE: u8 = 0x07;
+
+    #[test]
+    fn a_format_that_found_no_room_comes_with_the_next_sound() {
+        use super::{Side, SideSink, SideThread};
+        use std::sync::mpsc::channel;
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let sink: Box<dyn AudinSampleSink> = Box::new(RecordingSink(seen.clone()));
+        let sink = Side::new(SideThread::new("test", 1), sink);
+        let mut side = SideSink { sink, format: None };
+        let (started, is_started) = channel();
+        let (release, released) = channel::<()>();
+        side.sink.call(move |_| {
+            started.send(()).unwrap();
+            released.recv().unwrap();
+        });
+        is_started.recv().unwrap();
+        side.on_data(&[0]); // takes the only room
+        side.on_format(&pcm(1, 44_100, 16));
+        side.on_data(&[1]);
+        assert!(side.format.is_some());
+        release.send(()).unwrap();
+        while side.format.is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            side.on_data(&[2]);
+        }
+        let (done, is_done) = channel();
+        while !side.sink.call({
+            let done = done.clone();
+            move |_| done.send(()).unwrap()
+        }) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        is_done.recv().unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.formats, [pcm(1, 44_100, 16)]);
+        assert_eq!(seen.data_packets, 2);
+    }
 
     #[derive(Default)]
     struct Seen {

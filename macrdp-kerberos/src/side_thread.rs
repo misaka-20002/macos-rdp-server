@@ -50,16 +50,21 @@ impl SideThread {
         })
     }
 
-    fn run(&self, job: Job) {
+    /// False if the job was dropped.
+    fn run(&self, job: Job) -> bool {
         let name = self.0.name;
         match self.jobs().try_send(job) {
-            Ok(()) => self.0.full.store(false, Ordering::Relaxed),
+            Ok(()) => {
+                self.0.full.store(false, Ordering::Relaxed);
+                true
+            }
             Err(TrySendError::Full(_)) => {
                 if !self.0.full.swap(true, Ordering::Relaxed) {
                     tracing::warn!("{name}: stuck or too slow, so some of it is dropped");
                 }
+                false
             }
-            Err(TrySendError::Disconnected(_)) => {}
+            Err(TrySendError::Disconnected(_)) => false,
         }
     }
 
@@ -103,8 +108,8 @@ impl<T: Send + 'static> Side<T> {
         }
     }
 
-    /// Calls come in order.
-    pub fn call(&self, f: impl FnOnce(&mut T) + Send + 'static) {
+    /// Calls come in order. False if there was no room for this one.
+    pub fn call(&self, f: impl FnOnce(&mut T) + Send + 'static) -> bool {
         let value = self.value.clone();
         self.thread.run(Box::new(move || {
             if let Some(value) = value
@@ -114,7 +119,7 @@ impl<T: Send + 'static> Side<T> {
             {
                 f(value);
             }
-        }));
+        }))
     }
 }
 

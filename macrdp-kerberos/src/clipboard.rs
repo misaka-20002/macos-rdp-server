@@ -802,12 +802,14 @@ impl CliprdrBackendFactory for MacCliprdr {
         // clipboard channel. Balanced by the decrement in the backend's Drop.
         self.active_backends
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Its own, so that the end of the connection can close it.
+        let sender: Sender = Arc::new(Mutex::new(self.sender.lock().unwrap().clone()));
         let backend = MacCliprdrBackend {
-            sender: self.sender.clone(),
+            sender: sender.clone(),
             fetch: RemoteFetch::default(),
             rich_clipboard: self.rich_clipboard,
             active_backends: self.active_backends.clone(),
-            files: MacFiles::new(self.sender.clone(), self.file_paths.clone()),
+            files: MacFiles::new(sender, self.file_paths.clone()),
             #[cfg(target_os = "macos")]
             download_router: self.download_router.clone(),
             #[cfg(target_os = "macos")]
@@ -847,6 +849,15 @@ struct SideClipboard {
     files: MacFiles,
     #[cfg(target_os = "macos")]
     download_router: crate::file_promise::DownloadRouter,
+}
+
+/// The connection is over. What is still under way for it, such as a file that
+/// macOS asks the user about, must not answer the next one, which may use the
+/// same numbers for its requests.
+impl Drop for SideClipboard {
+    fn drop(&mut self) {
+        *self.files.sender.lock().unwrap() = None;
+    }
 }
 
 impl ironrdp_core::AsAny for SideClipboard {
@@ -2684,6 +2695,27 @@ mod tests {
         drop(writer);
         std::fs::remove_file(&path).unwrap();
         assert_eq!(answer.stream_id(), 1);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_late_answer_does_not_reach_the_next_connection() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let factory = MacCliprdr::new();
+        *factory.sender.lock().unwrap() = Some(tx);
+        let mut old = factory.build_cliprdr_backend();
+        let old_files = old
+            .as_any_mut()
+            .downcast_mut::<SideClipboard>()
+            .unwrap()
+            .files
+            .clone();
+        let mut new = factory.build_cliprdr_backend();
+        drop(old);
+        old_files.serve(range_request(0, None));
+        assert!(rx.try_recv().is_err());
+        new.on_file_contents_request(range_request(0, None));
+        assert!(rx.try_recv().is_ok(), "the next one is still served");
     }
 
     fn range_request(index: i32, data_id: Option<u32>) -> FileContentsRequest {

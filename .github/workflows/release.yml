@@ -53,6 +53,7 @@ jobs:
           printf '%s\n' "$NOTARY_KEY" > "$RUNNER_TEMP/notary.p8"
           xcrun notarytool store-credentials release --key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_KEY_ID" \
               --issuer "$NOTARY_ISSUER" --keychain "$keychain"
+          umask 022 # the app has to open for every account of the Mac it is installed on
           DEVELOPER_DIR="$(xcode-select -p)" SKIP_BUILD=1 NOTARY_PROFILE=release NOTARY_KEYCHAIN="$keychain" \
               packaging-kerberos/release.sh
       - name: Remove the certificate and keys

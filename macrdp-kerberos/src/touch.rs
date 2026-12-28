@@ -385,6 +385,7 @@ impl Gestures {
                 _ => Gesture::Done,
             },
             Gesture::Press { .. } if self.fingers.len() == 2 => self.scroll(&mut events),
+            Gesture::Press { .. } if self.fingers.len() > 2 => Gesture::Done,
             Gesture::Press { id, start, since } => match self.fingers.get(&id) {
                 Some(&at) if (at.0 - start.0).abs().max((at.1 - start.1).abs()) > SLOP => {
                     events.push(button(start, MouseButton::Left, true));
@@ -576,6 +577,21 @@ mod tests {
                 &[up(1)],
             ]),
             ["move 100,100", "move 150,100", "wheel 60", "sideways -30"]
+        );
+    }
+
+    #[test]
+    fn three_fingers_do_nothing_even_when_two_land_at_once() {
+        assert_eq!(
+            play(&[
+                &[at(0, 100, 100)],
+                &[at(0, 100, 100), at(1, 200, 100), at(2, 300, 100)],
+                &[at(0, 150, 100), at(1, 250, 100), at(2, 350, 100)],
+                &[up(1), up(2)],
+                &[at(0, 200, 100)],
+                &[up(0)],
+            ]),
+            ["move 100,100"]
         );
     }
 
