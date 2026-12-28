@@ -51,7 +51,9 @@ cp "$ROOT/target/release/macrdp" "$STAGE/Contents/MacOS/macrdp"
 "$ROOT/packaging/make-bundle-icon.sh" "$STAGE" "$ROOT/packaging/icon.png"
 codesign "${SIGN[@]}" -s "$IDENTITY" "$STAGE"
 TEAM="$(codesign -dv "$STAGE" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
-[ "$IDENTITY" = - ] || [ -n "$TEAM" ] && [ "$TEAM" != "not set" ] || { echo "the certificate has no Apple team" >&2; exit 1; }
+if [ "$IDENTITY" != - ]; then
+    [ -n "$TEAM" ] && [ "$TEAM" != "not set" ] || { echo "the certificate has no Apple team" >&2; exit 1; }
+fi
 ENTITLEMENTS=()
 if [ "${PASSKEYS:-1}" = 1 ]; then
     STUB="$("$ROOT/packaging-kerberos/passkey-provider/build.sh" "$TEAM" "$ID" "$VERSION")"
