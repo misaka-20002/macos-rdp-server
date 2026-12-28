@@ -239,6 +239,8 @@ MACRDP_TCP_DROP_SECS=10   # config TCP_DROP_SECS: drop an RDP connection after
                           #   connections for 30 seconds. Needs the macrdpshield
                           #   helper; startup fails without it. macOS-only.
                           #   Config: BLANK_MAC_WHILE_CONNECTED=1.
+--no-clipboard            # Don't share the clipboard with the client, neither text
+                          #   nor files.
 --separate-password       # The password in --password-file is for remote logons only
                           #   and isn't checked against the Mac account. At least 12
                           #   characters; --username names the user.

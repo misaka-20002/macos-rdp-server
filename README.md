@@ -110,6 +110,22 @@ extensions inside the app, which macOS asks to allow once each. Only the server 
 security key, its driver has Apple's development entitlements, so it runs only on Macs registered in the developer
 account that signed it.
 
+### Managed Macs (MDM)
+
+`packaging-kerberos/make-profile.sh <team ID> [<key>=<value> …]` writes a configuration profile for Intune, Jamf and the
+like. It allows the app to use the keyboard and mouse and to start at login, and fixes the settings that are named:
+
+| Key | Value |
+| --- | --- |
+| `Mode` | `control`, `extend` or `mirror` |
+| `SignIn` | `kerberos` or `password` |
+| `AllowedUser`, `OtherNames`, `DomainController`, `UserName` | Text, as in the settings; empty text means the default |
+| `MultipleMonitors`, `Clipboard`, `Drives`, `Camera`, `Microphone`, `SecurityKeys` | `true` or `false` |
+
+The settings app shows these greyed out, and the server doesn't start with other values, or with a value that it doesn't
+understand. They take effect when the server starts. The person at the Mac still has to allow screen recording, because
+Apple doesn't let MDM do that. The profile doesn't bring the keytab or password. It hasn't been tried with an MDM service.
+
 **The keytab is as good as a password. Never commit it or the password file.**
 
 ## Test

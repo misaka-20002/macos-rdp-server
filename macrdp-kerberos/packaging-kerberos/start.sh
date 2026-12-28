@@ -22,7 +22,9 @@ APP="${MACRDP_APP:-/Applications/macOS RDP Server.app}"
 SERVER="^$(printf %s "$APP" | sed 's/[][\.*^$+?(){}|]/\\&/g')/Contents/MacOS/macrdp --bind "
 # The settings app writes "arguments", one per line; until then the app's defaults count.
 ARGS=(); FILE="$D/arguments"; [ -e "$FILE" ] || FILE="$APP/Contents/Resources/default-arguments"
-while IFS= read -r LINE || [ "$LINE" ]; do [ "$LINE" ] && ARGS+=("$LINE"); done < "$FILE"
+# The server puts in what a configuration profile fixes, and refuses to start otherwise.
+EFFECTIVE="$("$APP/Contents/MacOS/macrdp" --managed-arguments "$FILE")" || exit 1
+while IFS= read -r LINE; do [ "$LINE" ] && ARGS+=("$LINE"); done <<< "$EFFECTIVE"
 # Either a password that is only for remote logons, or the keytab. The server refuses Kerberos settings without a
 # keytab, so with a password they stay in the file but aren't passed.
 SIGN_IN=(--kerberos-keytab "$D/macrdp.keytab"); PASSED=()

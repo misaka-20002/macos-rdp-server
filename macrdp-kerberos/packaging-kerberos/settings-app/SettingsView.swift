@@ -41,6 +41,9 @@ struct SettingsView: View {
     var body: some View {
         VStack(spacing: 0) {
             Form {
+                if !server.managed.isEmpty {
+                    Label(L("灰色的设置由你的组织管理。", "Your organization manages the settings that are greyed out."), systemImage: "building.2")
+                }
                 status
                 signIn
                 display
@@ -153,8 +156,10 @@ struct SettingsView: View {
                 Text(L("Active Directory（Kerberos），不收密码", "Active Directory (Kerberos), no passwords")).tag(false)
                 Text(L("单独的密码", "A separate password")).tag(true)
             }
+            .disabled(server.managed.contains("SignIn"))
             if server.draft.usesPassword {
                 TextField(L("用户名", "User name"), text: $server.draft.userName, prompt: Text(NSUserName()))
+                    .disabled(server.managed.contains("UserName"))
                 SecureField(L("密码", "Password"), text: $server.newPassword,
                             prompt: Text(server.hasPassword ? L("已设置，输入新的来更换", "Set; type a new one to replace it")
                                 : L("至少 \(Settings.shortestPassword) 个字符", "At least \(Settings.shortestPassword) characters")))
@@ -168,10 +173,13 @@ struct SettingsView: View {
                 LabeledContent(L("连接时用的名字", "Connect to")) { Text(now?.host ?? "–").textSelection(.enabled) }
                 TextField(L("其他名字", "Other names"), text: $server.draft.otherNames,
                           prompt: Text(L("可选，用逗号隔开，要先加到 AD", "Optional, separated by commas; add them to AD first")))
+                    .disabled(server.managed.contains("OtherNames"))
                 TextField(L("允许登录的账号", "Allowed account"), text: $server.draft.allowedUser,
                           prompt: Text(server.saved.allowedUser.isEmpty ? now?.allowed ?? "" : L("这台 Mac 关联的账号", "The account linked to this Mac")))
+                    .disabled(server.managed.contains("AllowedUser"))
                 TextField(L("域控制器", "Domain controller"), text: $server.draft.domainController,
                           prompt: Text(L("自动查找", "Found automatically")))
+                    .disabled(server.managed.contains("DomainController"))
                 LabeledContent(L("密钥文件（keytab）", "Key file (keytab)")) {
                     Text(server.hasNewKeytab ? L("新文件，待应用", "New file, not applied yet") : now?.kvno.map { L("版本 \($0)", "Version \($0)") } ?? "–")
                     Button(L("更换…", "Replace…"), action: chooseKeytab)
@@ -216,6 +224,7 @@ struct SettingsView: View {
                 Text(L("镜像", "Mirror")).tag(Settings.Mode.mirror)
             }
             .pickerStyle(.segmented)
+            .disabled(server.managed.contains("Mode"))
             Text(modeDetail).font(.callout).foregroundStyle(.secondary)
             if server.draft.ownDisplay {
                 Picker(L("缩放", "Scaling"), selection: $server.draft.scaling) {
@@ -225,6 +234,7 @@ struct SettingsView: View {
                 }
                 flag("--multi-monitor", L("多显示器", "Several monitors"),
                      L("连接的电脑要勾选“使用所有监视器”。", "The client has to use all its monitors."))
+                    .disabled(server.managed.contains("MultipleMonitors"))
                 flag("--restore-windows-on-disconnect", L("断开后窗口移回 Mac 的屏幕", "Move windows back to the Mac's screen afterwards"))
             }
             flag("--client-display", L("帧率和指针大小跟随连接的电脑", "Frame rate and pointer size follow the client"))
@@ -260,17 +270,21 @@ struct SettingsView: View {
 
     private var devices: some View {
         Section {
-            flag("--enable-drive-redirection", L("磁盘", "Drives"))
+            Toggle(L("剪贴板", "Clipboard"),
+                   isOn: Binding(get: { !server.draft["--no-clipboard"] }, set: { server.draft["--no-clipboard"] = !$0 }))
+                .disabled(server.managed.contains("Clipboard"))
+            flag("--enable-drive-redirection", L("磁盘", "Drives")).disabled(server.managed.contains("Drives"))
             if PlugIn.included {
-                flag("--enable-camera-redirection", L("摄像头", "Camera"))
-                flag("--enable-microphone-redirection", L("麦克风", "Microphone"))
+                flag("--enable-camera-redirection", L("摄像头", "Camera")).disabled(server.managed.contains("Camera"))
+                flag("--enable-microphone-redirection", L("麦克风", "Microphone")).disabled(server.managed.contains("Microphone"))
                 Toggle(isOn: $server.draft.authenticator) {
                     Text(L("Windows Hello 和安全密钥", "Windows Hello and security keys"))
                     Text(L("在 Mac 的浏览器里用连接的电脑登录网站。", "Sign in to sites in the Mac's browsers with the client's."))
                 }
+                .disabled(server.managed.contains("SecurityKeys"))
             }
         } header: {
-            Text(L("连接的电脑带来的设备", "Devices of the client"))
+            Text(L("剪贴板和连接的电脑带来的设备", "Clipboard and devices of the client"))
         } footer: {
             Text(PlugIn.included
                 ? L("磁盘、摄像头和麦克风还要在连接的电脑上勾选。", "Drives, camera and microphone also have to be ticked on the client.")

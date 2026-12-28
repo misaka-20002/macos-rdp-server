@@ -31,6 +31,7 @@ enum Main {
         server.saved.mode = .control
         server.saved.usesPassword = password
         server.hasPassword = true
+        if password { server.managed = ["SignIn", "Mode", "Drives"] }
         server.draft = server.saved
         let view = SettingsView(server: server).environment(\.controlActiveState, .key)
         let host = NSHostingView(rootView: view)

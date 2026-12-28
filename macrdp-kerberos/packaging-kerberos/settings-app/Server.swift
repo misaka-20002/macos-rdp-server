@@ -168,6 +168,8 @@ final class Server: ObservableObject {
     /// Typed, but not applied yet.
     @Published var newPassword = ""
     @Published var hasPassword = false
+    /// The keys that a configuration profile sets (src/policy.rs).
+    @Published var managed: Set<String> = []
     /// New sign-in settings go back at this time unless someone logs on with them.
     @Published var provingUntil: Date?
     /// Being installed or removed.
@@ -188,6 +190,7 @@ final class Server: ObservableObject {
     static let defaults = Paths.scripts.appendingPathComponent("default-arguments")
 
     func refresh() async {
+        await takeManaged()
         let settings = saved
         status = await Task.detached {
             var status = Self.look()
@@ -196,6 +199,20 @@ final class Server: ObservableObject {
         }.value
         let hasPassword = FileManager.default.fileExists(atPath: Secret.password.current.path)
         if hasPassword != self.hasPassword { self.hasPassword = hasPassword }
+    }
+
+    /// Show what a configuration profile fixes, as start.sh passes it.
+    private func takeManaged() async {
+        let file = FileManager.default.fileExists(atPath: Paths.arguments.path) ? Paths.arguments : Self.defaults
+        let (keys, lines) = await Task.detached { () -> (Set<String>, String?) in
+            let program = Paths.app.appendingPathComponent("Contents/MacOS/macrdp").path
+            let keys = Set((run(program, ["--managed-keys"]) ?? "").split(separator: "\n").map(String.init))
+            return (keys, keys.isEmpty ? nil : run(program, ["--managed-arguments", file.path]))
+        }.value
+        if keys != managed { managed = keys }
+        guard let lines, !busy, Settings(lines) != saved else { return }
+        if draft == saved { draft = Settings(lines) }
+        saved = Settings(lines)
     }
 
     /// Ask the server's own program, which reads the key file as the server does.

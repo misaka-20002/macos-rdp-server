@@ -54,6 +54,7 @@ mod multitransport;
 mod password_logon;
 #[cfg(any(target_os = "macos", test))]
 mod permissions;
+mod policy;
 mod proxy_v2;
 mod rdpdr;
 mod reaper;
@@ -732,6 +733,10 @@ struct Args {
     /// key: RICH_CLIPBOARD=0.
     #[arg(long = "no-rich-clipboard", action = clap::ArgAction::SetTrue)]
     no_rich_clipboard: bool,
+
+    /// Don't share the clipboard with the client, neither text nor files.
+    #[arg(long, action = clap::ArgAction::SetTrue)]
+    no_clipboard: bool,
 
     /// Deprecated/no-op: lazy paste is now the default. Accepted so
     /// existing command lines that pass --lazy-paste keep working; use
@@ -2882,6 +2887,8 @@ fn main() -> Result<()> {
             Some(input_source::NEXT_ARG) => std::process::exit(input_source::run_next()),
             // Opened from Finder: the app's settings, if it has them (packaging-kerberos/settings-app).
             None if open_settings_app() => return Ok(()),
+            Some(policy::ARGUMENTS_ARG) => std::process::exit(policy::run_arguments(argv.next())),
+            Some(policy::KEYS_ARG) => std::process::exit(policy::run_keys()),
             Some(kerberos::CHECK_ARG) => std::process::exit(kerberos::run_check(argv)),
             Some(system_extension::MANAGE_ARG) => {
                 let action = argv.next().unwrap_or_default();
@@ -3771,6 +3778,19 @@ async fn async_main() -> Result<()> {
         warn!("{note}");
     }
     info!(version = version::version(), "macrdp starting");
+    let managed = policy::managed();
+    if !managed.is_empty() {
+        info!(settings = ?managed.keys().collect::<Vec<_>>(), "managed by a configuration profile");
+    }
+    policy::check(
+        &managed,
+        &policy::Started {
+            arguments: &std::env::args().skip(1).collect::<Vec<_>>(),
+            kerberos: args.kerberos_keytab.is_some(),
+            separate_password: args.separate_password,
+            config_file: args.config.is_some() || std::env::args().any(|a| a.starts_with("--config")),
+        },
+    )?;
     for w in &log_notices {
         warn!("{w}");
     }
@@ -5076,7 +5096,7 @@ async fn async_main() -> Result<()> {
         .with_hybrid(tls, spki_der)
         .with_input_handler(input_handler)
         .with_display_handler(display)
-        .with_cliprdr_factory(Some(cliprdr))
+        .with_cliprdr_factory((!args.no_clipboard).then_some(cliprdr))
         .with_sound_factory(Some(sound))
         .with_rdpdr_drive_factory(rdpdr_factory)
         .with_urbdrc_factory(usb_factory)

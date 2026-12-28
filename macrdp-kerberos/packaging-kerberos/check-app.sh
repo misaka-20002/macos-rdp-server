@@ -31,3 +31,25 @@ ours.close()
 assert helper.wait(10) == 0
 print("shield helper: ok,", screens, "screen(s) covered")
 P
+# The arguments with the policy, which is none here.
+D="$APP/Contents/Resources/default-arguments"
+[ "$("$APP/Contents/MacOS/macrdp" --managed-arguments "$D")" = "$(cat "$D")" ] && echo "arguments: ok"
+[ -z "$("$APP/Contents/MacOS/macrdp" --managed-keys)" ]
+# A setting that a profile forces reaches the server. Only on a machine for tests: it writes to /Library.
+if [ "${CI:-}" = true ]; then
+    ID="$(plutil -extract CFBundleIdentifier raw "$APP/Contents/Info.plist")"
+    M="/Library/Managed Preferences/$ID.plist"
+    sudo mkdir -p "/Library/Managed Preferences"
+    sudo defaults write "$M" Clipboard -bool false
+    sudo defaults write "$M" Mode -string control
+    sudo chmod 644 "$M"
+    sudo killall cfprefsd || true
+    sleep 2
+    "$APP/Contents/MacOS/macrdp" --managed-keys
+    MANAGED="$("$APP/Contents/MacOS/macrdp" --managed-arguments "$D")"
+    sudo rm "$M"
+    sudo killall cfprefsd || true
+    grep -qx -e --no-clipboard <<< "$MANAGED"
+    grep -qx -e --blank-mac-while-connected <<< "$MANAGED"
+    echo "managed settings: ok"
+fi
