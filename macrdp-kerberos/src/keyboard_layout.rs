@@ -46,6 +46,8 @@ pub fn client_layout_spec(klid: u32, mac_client: bool) -> String {
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) use macos::tis_lock;
+#[cfg(target_os = "macos")]
 pub use macos::KeyboardLayout;
 
 #[cfg(target_os = "macos")]
@@ -100,7 +102,7 @@ mod macos {
     /// doesn't take this.
     static TIS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    fn tis_lock() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn tis_lock() -> std::sync::MutexGuard<'static, ()> {
         // The guarded state is `()`, so a poisoned lock carries nothing stale.
         TIS_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }

@@ -20,6 +20,7 @@ pub struct RdpewaWebAuthnRequest {
     pub rp_id: Option<String>,
     pub timeout_ms: u32,
     pub transaction_id: [u8; 16],
+    /// Empty when the caller only knows its hash, which the CTAP body carries: `clientDataJSON` is then left out.
     pub client_data_json: Vec<u8>,
     pub para: WebAuthnPara,
     pub body: WebAuthnRequestBody,
@@ -107,7 +108,7 @@ impl RdpewaServerRpc {
                 rp_id: request.rp_id,
                 timeout_ms: request.timeout_ms,
                 transaction_id: request.transaction_id.to_vec(),
-                client_data_json: Some(request.client_data_json),
+                client_data_json: (!request.client_data_json.is_empty()).then_some(request.client_data_json),
                 webauthn_para: Some(request.para),
                 request_body: request.body.encode(),
                 raw: BTreeMap::new(),

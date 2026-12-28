@@ -12,6 +12,8 @@
 //! socket carries one JSON object per line. The server sends
 //! `{"type":"state","active":bool}` when a client that can do WebAuthn comes or
 //! goes, so that without one the browser keeps using the Mac's own passkeys.
+//! The macOS passkey provider (`packaging-kerberos/passkey-provider`) uses the
+//! same socket, for any browser or app, but knows only the client data's hash.
 //! Every signature still needs the user's gesture on the client.
 
 use std::collections::BTreeMap;
@@ -134,13 +136,17 @@ struct Ceremony {
     single_credential: Option<Vec<u8>>,
 }
 
-/// The browser's `requestDetailsJson` as an MS-RDPEWA request.
-fn build_request(
-    create: bool,
-    options: &Value,
-    cancellation_id: [u8; 16],
-    transaction_id: [u8; 16],
-) -> Result<(RdpewaWebAuthnRequest, Ceremony)> {
+/// What the authenticator signs for the page.
+struct ClientData {
+    /// Empty when only the hash is known.
+    json: Vec<u8>,
+    hash: Vec<u8>,
+    /// Shown in the client's prompt.
+    origin: String,
+}
+
+/// From the browser extension's request, which names the calling site.
+fn client_data(create: bool, options: &Value) -> Result<ClientData> {
     // The browser adds the calling site itself; a page can't set this one.
     let caller = &options["extensions"]["remoteDesktopClientOverride"];
     let origin = caller["origin"]
@@ -154,13 +160,58 @@ fn build_request(
         "webauthn.get"
     };
     // Field order as in the WebAuthn spec's serialization.
-    let client_data_json = format!(
+    let json = format!(
         r#"{{"type":"{kind}","challenge":"{challenge}","origin":{},"crossOrigin":{}}}"#,
         serde_json::to_string(origin)?,
         !same_origin
     )
     .into_bytes();
-    let hash = CborValue::Bytes(Sha256::digest(&client_data_json).to_vec());
+    Ok(ClientData {
+        hash: Sha256::digest(&json).to_vec(),
+        json,
+        origin: origin.to_owned(),
+    })
+}
+
+/// From the macOS passkey provider (`packaging-kerberos/passkey-provider`):
+/// macOS has checked the site against the RP ID, and passes only the hash.
+fn client_data_from_hash(create: bool, options: &Value) -> Result<ClientData> {
+    let hash = unb64(&options["clientDataHash"], "clientDataHash")?;
+    if hash.len() != 32 {
+        bail!("clientDataHash is not a SHA-256 hash");
+    }
+    let rp_id = if create {
+        &options["rp"]["id"]
+    } else {
+        &options["rpId"]
+    };
+    Ok(ClientData {
+        json: Vec::new(),
+        hash,
+        origin: format!(
+            "https://{}",
+            rp_id.as_str().context("the RP ID is missing")?
+        ),
+    })
+}
+
+/// The browser's `requestDetailsJson` as an MS-RDPEWA request.
+fn build_request(
+    create: bool,
+    options: &Value,
+    cancellation_id: [u8; 16],
+    transaction_id: [u8; 16],
+) -> Result<(RdpewaWebAuthnRequest, Ceremony)> {
+    let ClientData {
+        json: client_data_json,
+        hash,
+        origin,
+    } = if options["clientDataHash"].is_null() {
+        client_data(create, options)?
+    } else {
+        client_data_from_hash(create, options)?
+    };
+    let hash = CborValue::Bytes(hash);
 
     let selection = &options["authenticatorSelection"];
     let user_verification = if create {
@@ -175,7 +226,7 @@ fn build_request(
             _ => UserVerification::Preferred,
         },
         cancellation_id: Some(cancellation_id.to_vec()),
-        ui_origin: Some(origin.to_owned()),
+        ui_origin: Some(origin),
         ..WebAuthnPara::default()
     };
 
@@ -687,7 +738,7 @@ impl Bridge {
                 return;
             }
         };
-        tracing::info!(path = %path.display(), "WebAuthn: waiting for the browser extension (this user only)");
+        tracing::info!(path = %path.display(), "WebAuthn: waiting for the passkey provider or browser extension (this user only)");
         loop {
             match listener.accept().await {
                 Ok((sock, _)) if crate::local_socket::peer_allowed(&sock, false) => {

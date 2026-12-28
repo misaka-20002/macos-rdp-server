@@ -35,6 +35,8 @@ mod macos {
     use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation, CGEventType};
     use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 
+    use crate::keyboard_layout::tis_lock;
+
     type TISInputSourceRef = *mut c_void;
 
     #[link(name = "Carbon", kind = "framework")]
@@ -62,6 +64,7 @@ mod macos {
     }
 
     fn current_id() -> Option<String> {
+        let _tis = tis_lock();
         unsafe {
             let source = TISCopyCurrentKeyboardInputSource();
             if source.is_null() {
@@ -75,6 +78,7 @@ mod macos {
 
     /// Call `f` with the enabled keyboard input sources that can be selected.
     fn with_sources<T>(f: impl FnOnce(&[(String, TISInputSourceRef)]) -> T) -> Option<T> {
+        let _tis = tis_lock();
         unsafe {
             let key = CFString::wrap_under_get_rule(kTISPropertyInputSourceCategory);
             let value = CFString::wrap_under_get_rule(kTISCategoryKeyboardInputSource);

@@ -421,3 +421,27 @@ async fn fake_server_for_a_browser() {
     let serve = bridge.serve(events, socket_path().unwrap());
     let _ = tokio::time::timeout(Duration::from_secs(45), serve).await;
 }
+
+#[test]
+fn a_hash_only_request_leaves_out_the_client_data() {
+    for create in [true, false] {
+        let mut options = options(create);
+        options["extensions"] = json!({});
+        options["clientDataHash"] = json!(b64(&[7; 32]));
+        let (request, _) = build_request(create, &options, [1; 16], [2; 16]).unwrap();
+        assert!(request.client_data_json.is_empty());
+        assert_eq!(
+            request.para.ui_origin.as_deref(),
+            Some("https://example.com")
+        );
+        let ctap = decode_all(&request.body.ctap_cbor)
+            .unwrap()
+            .into_map()
+            .unwrap();
+        let key = if create { 1 } else { 2 };
+        assert_eq!(ctap[&CborKey::Int(key)], CborValue::Bytes(vec![7; 32]));
+
+        options["clientDataHash"] = json!(b64(&[7; 31]));
+        assert!(build_request(create, &options, [1; 16], [2; 16]).is_err());
+    }
+}
