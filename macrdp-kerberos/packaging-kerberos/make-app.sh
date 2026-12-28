@@ -46,6 +46,9 @@ if [ "${PASSKEYS:-1}" = 1 ]; then
     cp "$STUB/Contents/embedded.provisionprofile" "$STAGE/Contents/"
     codesign -d --entitlements "$ROOT/target/passkeys/app.entitlements" --xml "$STUB" 2>/dev/null
     ENTITLEMENTS=(--entitlements "$ROOT/target/passkeys/app.entitlements")
+    # Or macOS registers the stub's copy of the provider as well.
+    pluginkit -r "$STUB/Contents/PlugIns/PasskeyProvider.appex" 2>/dev/null || true
+    rm -rf "$STUB" "$(dirname "$STUB")/PasskeyProvider.appex"
 fi
 codesign --force --timestamp=none -s "$IDENTITY" ${ENTITLEMENTS[@]+"${ENTITLEMENTS[@]}"} \
     -r="designated => anchor apple generic and identifier \"$ID\" and certificate leaf[subject.OU] = \"$TEAM\"" "$STAGE"
