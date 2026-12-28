@@ -42,6 +42,10 @@ With `--client-display`, which `start.sh` uses, the client decides the frame rat
 does not carry a refresh rate, so to state one add `alternate shell:s:fps=144` to the `.rdp` file; without it
 the rate is what the Mac's display and encoder allow at the client's resolution.
 
+`start.sh` also gives the session a virtual display of its own, at the client's resolution and 2x scaling. While a
+client is connected it is the main display, with the menu bar and the Dock; the Mac's own screen stays on. With
+`--client-display` it runs at the refresh rate of the Mac's display.
+
 **The keytab is as good as a password. Never commit it.**
 
 ## Test

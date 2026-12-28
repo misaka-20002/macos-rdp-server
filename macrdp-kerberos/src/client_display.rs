@@ -63,6 +63,20 @@ pub fn frame_rate(configured: u32, width: u16, height: u16) -> u32 {
     )
 }
 
+/// The refresh rate to give the virtual display: with `--client-display`, the
+/// Mac's own display's, so sessions on it aren't held to 60 frames a second.
+/// Call it before the virtual display exists.
+pub fn virtual_display_rate(client_display: bool) -> u32 {
+    virtual_rate(client_display, main_display_rate())
+}
+
+fn virtual_rate(client_display: bool, mac_display: Option<u32>) -> u32 {
+    match mac_display {
+        Some(rate) if client_display => rate.clamp(DEFAULT_VIRTUAL_RATE, *RATES.end()),
+        _ => DEFAULT_VIRTUAL_RATE,
+    }
+}
+
 /// The pointer's enlargement for the client's display scale: 2.0 at 200 %.
 /// 1.0 without `--client-display` or a reported scale.
 pub fn pointer_scale() -> f64 {
@@ -108,6 +122,9 @@ fn main_display_rate() -> Option<u32> {
     None
 }
 
+/// The virtual display's refresh rate otherwise, and if macOS refuses a higher one.
+pub const DEFAULT_VIRTUAL_RATE: u32 = 60;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,6 +148,14 @@ mod tests {
         ] {
             assert_eq!(parse_rate(other), None, "{other:?}");
         }
+    }
+
+    #[test]
+    fn the_virtual_display_takes_the_macs_refresh_rate() {
+        assert_eq!(virtual_rate(true, Some(160)), 160);
+        assert_eq!(virtual_rate(true, Some(30)), 60);
+        assert_eq!(virtual_rate(true, None), 60);
+        assert_eq!(virtual_rate(false, Some(160)), 60);
     }
 
     #[test]

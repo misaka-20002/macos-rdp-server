@@ -4161,20 +4161,29 @@ async fn async_main() -> Result<()> {
                 }
                 _ => (w, h),
             };
-            // 60 Hz: real displays bottom out around 24 Hz. Refresh rate is
-            // metadata here (capture cadence is governed by --fps); pass a
-            // safe value so CGVirtualDisplay doesn't reject the mode.
+            // 60 Hz, a value CGVirtualDisplay accepts, unless --client-display
+            // takes the frame rate from the display: then the Mac's own rate.
             // Before any client: --width/--height are Retina pixels (the UI at
             // half that), for `auto` too. Each connection then picks its own
             // UI scale in `CaptureDisplay::sync_virtual_display`.
+            let vd_rate = client_display::virtual_display_rate(args.client_display);
             let create = |(w, h): (u16, u16)| {
-                virtual_display::VirtualDisplay::new(
-                    u32::from(w),
-                    u32::from(h),
-                    60,
-                    vd_hidpi.capable(),
-                    if vd_hidpi.capable() { 2 } else { 1 },
-                )
+                let at = |rate| {
+                    virtual_display::VirtualDisplay::new(
+                        u32::from(w),
+                        u32::from(h),
+                        rate,
+                        vd_hidpi.capable(),
+                        if vd_hidpi.capable() { 2 } else { 1 },
+                    )
+                };
+                at(vd_rate).or_else(|e| {
+                    if vd_rate == client_display::DEFAULT_VIRTUAL_RATE {
+                        return Err(e);
+                    }
+                    warn!(error = format!("{e:#}"), vd_rate, "virtual display: refused; using 60 Hz");
+                    at(client_display::DEFAULT_VIRTUAL_RATE)
+                })
             };
             // The remembered size came from a client: if the display can't be
             // created at it, forget it and use the configured size, rather
