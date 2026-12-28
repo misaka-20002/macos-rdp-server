@@ -5,6 +5,13 @@ An RDP server for macOS that signs people in with Kerberos. The Mac is a service
 with its keytab. No password is typed or stored for the RDP logon, and `mstsc /remoteGuard` works, so
 Windows Hello for Business sign-ins do too.
 
+**Work in progress.** There are no releases yet, and settings may change.
+
+| Feature | Status |
+| --- | --- |
+| The client's Windows Hello or security key, for sites open on the Mac | Works in Safari and Edge |
+| The client's USB devices on the Mac (`--enable-usb-redirection`) | WIP: the code comes from macrdp, but it needs Apple's `com.apple.developer.usb.host-controller-interface` entitlement, which this project doesn't have. Not tested here. |
+
 ## Layout
 
 | Folder | What it is | Based on |
