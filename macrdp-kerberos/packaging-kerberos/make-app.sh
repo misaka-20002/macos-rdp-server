@@ -3,7 +3,7 @@
 # and from the program that starts it. Signed with the Apple developer certificate in the login keychain
 # (Developer ID if there is one, else Apple Development). The signature names the bundle ID and the team, not
 # the certificate, so macOS keeps the permissions across rebuilds and across certificates of the same team.
-# STAGE_ONLY=1 builds and signs without installing.
+# STAGE_ONLY=1 builds and signs without installing. PASSKEYS=0 leaves out the passkey provider, which needs Xcode.
 #   [SKIP_BUILD=1] [STAGE_ONLY=1] [APP_DIR=/Applications] [BUNDLE_ID=…] [CODESIGN_IDENTITY=…] packaging-kerberos/make-app.sh
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -38,6 +38,11 @@ cp "$ROOT/target/release/macrdp" "$STAGE/Contents/MacOS/macrdp"
 codesign --force --timestamp=none -s "$IDENTITY" "$STAGE"
 TEAM="$(codesign -dv "$STAGE" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
 [ -n "$TEAM" ] && [ "$TEAM" != "not set" ] || { echo "the certificate has no Apple team" >&2; exit 1; }
+if [ "${PASSKEYS:-1}" = 1 ]; then
+    APPEX="$("$ROOT/packaging-kerberos/passkey-provider/build.sh" "$TEAM" "$ID" "$VERSION")"
+    mkdir -p "$STAGE/Contents/PlugIns"
+    cp -R "$APPEX" "$STAGE/Contents/PlugIns/"
+fi
 codesign --force --timestamp=none -s "$IDENTITY" \
     -r="designated => anchor apple generic and identifier \"$ID\" and certificate leaf[subject.OU] = \"$TEAM\"" "$STAGE"
 codesign --verify --deep --strict "$STAGE"
