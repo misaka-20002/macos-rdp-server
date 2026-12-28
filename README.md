@@ -50,6 +50,11 @@ way yet**, and macOS may ask for more than this.
 
 `csrutil enable` in recovery undoes it; the app then no longer starts until you build it without `VIRTUAL_HID=1`.
 
+### Checks
+
+GitHub runs the tests on Linux. `packaging-kerberos/check.sh` runs them on your Mac and also builds and tries the app,
+without installing it.
+
 ### Release
 
 `packaging-kerberos/release.sh` makes the disk image for other people's Macs, signed with a Developer ID certificate and
