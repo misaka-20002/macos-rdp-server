@@ -423,6 +423,23 @@ async fn the_native_host_relays_both_ways() {
     assert_eq!(host.await.unwrap(), 0);
 }
 
+#[test]
+fn edge_is_told_which_program_to_run() {
+    let dir = std::env::temp_dir().join(format!("macrdp-host-{}", std::process::id()));
+    let exe = std::path::Path::new("/Applications/Some.app/Contents/MacOS/macrdp");
+    write_native_host(&dir, exe).unwrap();
+    let file = dir.join(format!("{NATIVE_HOST}.json"));
+    let manifest: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(manifest["path"], exe.to_str().unwrap());
+    let script = include_str!("../packaging-kerberos/edge-extension/background.js");
+    assert!(script.contains(&format!("HOST = {}", manifest["name"])));
+    // An unchanged file is left alone.
+    let written = std::fs::metadata(&file).unwrap().modified().unwrap();
+    write_native_host(&dir, exe).unwrap();
+    assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), written);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Not a test: serves the real socket path with the fake client, so that a real
 /// browser can be tried without a Windows computer. Set HOME to a scratch folder.
 #[tokio::test]

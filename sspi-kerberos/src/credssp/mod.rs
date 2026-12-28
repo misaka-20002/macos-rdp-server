@@ -10,7 +10,7 @@ use num_derive::{FromPrimitive, ToPrimitive};
 use num_traits::{FromPrimitive, ToPrimitive};
 use rand::rngs::{StdRng, SysRng};
 use rand_core::{Rng as _, SeedableRng as _};
-use ts_request::{NONCE_SIZE, TS_REQUEST_VERSION, is_remote_guard_credentials};
+use ts_request::{NONCE_SIZE, TS_REQUEST_VERSION, are_without_password};
 pub use ts_request::{NStatusCode, TsRequest, read_ts_credentials, write_ts_credentials};
 
 #[cfg(feature = "tsssp")]
@@ -783,10 +783,10 @@ impl<C: CredentialsProxy<AuthenticationData = AuthIdentity> + Send> CredSspServe
                 let ts_credentials =
                     try_cred_ssp_server!(self.context.as_mut().unwrap().decrypt_message(&auth_info), ts_request);
 
-                // A Remote Credential Guard client delegates no password. Kerberos has authenticated it and the
-                // authorizer has accepted it, so the logon is complete. The delegated tickets are dropped.
+                // A Remote Credential Guard or smart card client delegates no password. Kerberos has authenticated it
+                // and the authorizer has accepted it, so the logon is complete. The tickets or the PIN are dropped.
                 if self.kerberos_authorizer.is_some()
-                    && try_cred_ssp_server!(is_remote_guard_credentials(&ts_credentials), ts_request)
+                    && try_cred_ssp_server!(are_without_password(&ts_credentials), ts_request)
                 {
                     let ContextNames { username } = try_cred_ssp_server!(
                         self.context.as_mut().unwrap().sspi_context.query_context_names(),

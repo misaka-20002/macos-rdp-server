@@ -49,9 +49,18 @@ described here, starting and stopping, and what macOS has yet to allow. They are
 `~/Library/Application Support/macOS RDP Server/arguments`, which `start.sh` reads.
 
 The keytab, the allowed account, the domain controller and more names to connect to can be changed there too. Another
-name needs a DNS record and `setspn -S TERMSRV/<name> <account>` for the account of the keytab; the keytab stays. New ones are checked first, and
-the previous ones come back unless someone signs in with the new ones within 10 minutes. This only works while the
-settings app keeps running. The keytab before stays next to the new one as `macrdp.keytab.previous`.
+name needs a DNS record and `setspn -S TERMSRV/<name> <account>` for the account of the keytab; the keytab stays.
+New sign-in settings are checked first, and the previous ones come back unless someone signs in with the new ones
+within 10 minutes. This only works while the settings app keeps running. The keytab before stays next to the new one
+as `macrdp.keytab.previous`.
+
+Without `--kerberos-user`, the account that Platform SSO linked to the Mac user is allowed. That is the Entra user
+name; where the account in Active Directory has another name or realm, state it as `--kerberos-user user@REALM`.
+
+For passkeys in Edge without the security key driver, open `edge://extensions`, turn on developer mode and load
+`/Applications/macOS RDP Server.app/Contents/Resources/edge-extension`; the server tells Edge which program it runs.
+Requests for passkeys are only taken from Edge and from the app's own passkey provider. That does not stop a program
+of the same user that controls Edge itself.
 
 `start.sh` also gives the session a virtual display of its own, at the client's resolution, with the largest
 scaling (up to 2x) that leaves room for 1440x900 points, on each of the client's monitors. While a

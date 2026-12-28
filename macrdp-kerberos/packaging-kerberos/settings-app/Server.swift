@@ -24,10 +24,13 @@ struct Logon: Equatable {
 
     /// Times in the log are ISO 8601 in UTC.
     static func last(in log: String) -> Logon? {
-        let line = log.split(separator: "\n").last { $0.contains(" macrdp::kerberos: Kerberos logon ") }
+        // "accepted" is not the end of it: the rest of the logon can still fail.
+        let line = log.split(separator: "\n").last {
+            $0.contains(" macrdp::kerberos: Kerberos logon complete") || $0.contains(" macrdp::kerberos: Kerberos logon refused")
+        }
         guard let line, let account = line.components(separatedBy: "client=\"").dropFirst().first?.prefix(while: { $0 != "\"" }),
               let time = ISO8601DateFormatter().date(from: line.prefix(19) + "Z") else { return nil }
-        return Logon(time: time, account: String(account), accepted: line.contains("logon accepted"))
+        return Logon(time: time, account: String(account), accepted: line.contains("logon complete"))
     }
 }
 
@@ -218,32 +221,48 @@ final class Server: ObservableObject {
         defer { busy = false }
         draft.tidy()
         let before = saved, signIn = signInChanged, newKeytab = hasNewKeytab
+        // Until someone has logged on with a change, the settings to go back to are the ones before it.
+        let proven = unproven ?? Proven(signIn: saved, keytabReplaced: false)
         if signIn {
             let settings = draft, keytab = newKeytab ? Paths.newKeytab : Paths.keytab
             if let error = await Task.detached(operation: { Self.check(settings, keytab).error }).value {
                 return .refused(error)
             }
         }
-        guard write(draft), !newKeytab || Self.swapKeytab() else {
+        guard write(draft), !newKeytab || Self.swapKeytab(keepPrevious: proven.keytabReplaced) else {
             _ = write(before)
             return .failed
         }
         saved = draft
         hasNewKeytab = false
+        if signIn {
+            proving?.cancel()
+            provingUntil = nil
+            unproven = Proven(signIn: proven.signIn, keytabReplaced: proven.keytabReplaced || newKeytab)
+        }
         let started = Date()
         if await restart() {
             // That it runs doesn't show that anyone can log on, and whoever changed this may only have this way in.
-            proving?.cancel()
-            proving = signIn ? prove(since: started, before, newKeytab) : nil
+            // Another change meanwhile leaves the wait as it is.
+            if signIn { proving = prove(since: started) }
             return .started
         }
-        return await goBack(before, newKeytab) ? .wentBack : .failed
+        return await goBack(before, signIn: signIn) ? .wentBack : .failed
     }
+
+    /// The sign-in settings that last worked, while newer ones are in use that nobody has logged on with.
+    private struct Proven {
+        var signIn: Settings
+        /// Its key file is macrdp.keytab.previous.
+        var keytabReplaced: Bool
+    }
+
+    private var unproven: Proven?
 
     private var proving: Task<Void, Never>?
     static var timeToProve: TimeInterval = 600
 
-    private func prove(since start: Date, _ before: Settings, _ keytab: Bool) -> Task<Void, Never> {
+    private func prove(since start: Date) -> Task<Void, Never> {
         provingUntil = start.addingTimeInterval(Self.timeToProve)
         return Task {
             while let end = provingUntil, !Task.isCancelled {
@@ -252,27 +271,39 @@ final class Server: ObservableObject {
                 if Task.isCancelled { return }
                 if let logon, logon.accepted, logon.time >= start {
                     provingUntil = nil
+                    unproven = nil
                 } else if Date() > end, !busy {
                     busy = true
                     provingUntil = nil
-                    _ = await goBack(before, keytab)
+                    _ = await goBack(saved, signIn: true)
                     busy = false
                 }
             }
         }
     }
 
-    private func goBack(_ before: Settings, _ keytab: Bool) async -> Bool {
-        guard write(before), !keytab || Self.unswapKeytab() else { return false }
-        saved = before
-        draft = before
+    /// Start again with `settings`, and with `signIn` with the sign-in settings and key file that last worked.
+    private func goBack(_ settings: Settings, signIn: Bool) async -> Bool {
+        var settings = settings
+        if signIn, let proven = unproven {
+            settings.allowedUser = proven.signIn.allowedUser
+            settings.domainController = proven.signIn.domainController
+            settings.otherNames = proven.signIn.otherNames
+            guard !proven.keytabReplaced || Self.unswapKeytab() else { return false }
+            unproven = nil
+        }
+        guard write(settings) else { return false }
+        saved = settings
+        draft = settings
         return await restart()
     }
 
     /// The key file before stays, as macrdp.keytab.previous.
-    private static func swapKeytab() -> Bool {
-        try? FileManager.default.removeItem(at: Paths.oldKeytab)
-        try? FileManager.default.copyItem(at: Paths.keytab, to: Paths.oldKeytab)
+    private static func swapKeytab(keepPrevious: Bool) -> Bool {
+        if !keepPrevious {
+            try? FileManager.default.removeItem(at: Paths.oldKeytab)
+            try? FileManager.default.copyItem(at: Paths.keytab, to: Paths.oldKeytab)
+        }
         return rename(Paths.newKeytab.path, Paths.keytab.path) == 0
     }
 

@@ -577,7 +577,9 @@ pub async fn accept_security_context(
             // Forget it, or the cache grows with every request.
             let cache_record = AuthenticatorCacheRecord {
                 cname: cname.0.clone(),
-                sname: ticket_service_name.clone(),
+                // Not the name in the ticket, which is not encrypted: with other letter case, or another of the
+                // service's names, a replayed authenticator would look new.
+                sname: server_data.service_name.clone(),
                 ctime: ctime.0.clone(),
                 microseconds: cusec.0.clone(),
             };
@@ -1453,6 +1455,31 @@ mod tests {
 
             assert_eq!(error.error_type, ErrorKind::InvalidToken, "{error}");
             assert!(error.description.contains("replay"), "{error}");
+        }
+
+        // The name in the ticket is not encrypted, so whoever replays the request can change it to any that is served.
+        #[test]
+        fn a_replay_under_another_spelling_or_name_of_the_service_is_rejected() {
+            use secrecy::ExposeSecret as _;
+
+            let mut kerberos = acceptor();
+            let server = kerberos.server.as_mut().unwrap();
+            let key = server.ticket_decryption_key.as_ref().unwrap().expose_secret().to_vec();
+            server.add_service_key(&["TERMSRV", "other-name"], key.into()).unwrap();
+            let mut upper_case = server.service_name.clone();
+            for part in &mut upper_case.name_string.0.0 {
+                *part = KerberosStringAsn1::from(IA5String::from_string(part.0.to_string().to_uppercase()).unwrap());
+            }
+            let other_name = server.additional_service_keys[0].0.clone();
+            assert_ne!(upper_case, server.service_name);
+            let mut request = ap_req(&Spec::default());
+
+            accept_token(&mut kerberos, &picky_asn1_der::to_vec(&request).unwrap()).unwrap();
+            for name in [upper_case, other_name] {
+                request.0.ticket.0.0.sname.0 = name;
+                let error = accept_token(&mut kerberos, &picky_asn1_der::to_vec(&request).unwrap()).unwrap_err();
+                assert!(error.description.contains("replay"), "{error}");
+            }
         }
 
         // The cache is managed by the caller, who shares it between the contexts that serve the same service.

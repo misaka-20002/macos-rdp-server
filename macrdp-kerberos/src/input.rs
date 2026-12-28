@@ -349,7 +349,12 @@ fn windows_shortcut(
     ctrl: bool,
     alt: bool,
     shift: bool,
+    right_alt: bool,
 ) -> Option<WindowsShortcut> {
+    // Windows sends AltGr as Ctrl and the right Alt; it types characters, such as the Polish "ł" with L.
+    if ctrl && right_alt {
+        return None;
+    }
     match (cmd, ctrl, alt, shift, vk) {
         (true, false, false, false, 0x0E) => Some(WindowsShortcut::OpenFinder), // E
         (true, false, false, true, 0x01) => Some(WindowsShortcut::SnipToClipboard), // S
@@ -995,7 +1000,9 @@ mod coord_tests {
 
     #[test]
     fn windows_shortcuts_need_exactly_their_modifiers() {
-        use super::{windows_shortcut, WindowsShortcut::*};
+        use super::WindowsShortcut::*;
+        let windows_shortcut =
+            |vk, cmd, ctrl, alt, shift| super::windows_shortcut(vk, cmd, ctrl, alt, shift, false);
         let (e, s, l, space) = (0x0E, 0x01, 0x25, 0x31);
         assert_eq!(
             windows_shortcut(space, true, false, false, false),
@@ -1007,6 +1014,7 @@ mod coord_tests {
         assert_eq!(windows_shortcut(s, true, false, false, true), Some(SnipToClipboard));
         assert_eq!(windows_shortcut(l, true, false, false, false), Some(LockScreen));
         assert_eq!(windows_shortcut(l, false, true, true, false), Some(LockScreen));
+        assert_eq!(super::windows_shortcut(l, false, true, true, false, true), None); // AltGr+L
         // Plain typing, Cmd+S, Ctrl+L and Cmd+Shift+E stay what they are.
         assert_eq!(windows_shortcut(l, false, false, false, false), None);
         assert_eq!(windows_shortcut(s, true, false, false, false), None);
@@ -2512,7 +2520,7 @@ mod macos {
             }
 
             if super::WINDOWS_SHORTCUTS.load(std::sync::atomic::Ordering::Relaxed) {
-                if let Some(shortcut) = super::windows_shortcut(vk, cmd, ctrl, opt, shift) {
+                if let Some(shortcut) = super::windows_shortcut(vk, cmd, ctrl, opt, shift, self.mods.r_alt) {
                     // Once per press: a held key repeats.
                     if !self.consumed_keys.contains(&vk) {
                         run_windows_shortcut(shortcut);

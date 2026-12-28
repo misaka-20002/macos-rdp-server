@@ -766,10 +766,21 @@ impl Bridge {
                 return;
             }
         };
-        tracing::info!(path = %path.display(), "WebAuthn: waiting for the passkey provider or browser extension (this user only)");
+        #[cfg(target_os = "macos")]
+        let callers = crate::peer_signature::Callers::of_this_app();
+        #[cfg(target_os = "macos")]
+        if callers.is_none() {
+            tracing::warn!("WebAuthn: this build has no developer signature, so any program of this user can ask");
+        }
+        tracing::info!(path = %path.display(), "WebAuthn: waiting for the passkey provider or browser extension");
         loop {
             match listener.accept().await {
                 Ok((sock, _)) if crate::local_socket::peer_allowed(&sock, false) => {
+                    #[cfg(target_os = "macos")]
+                    if callers.as_ref().is_some_and(|callers| !callers.allow(&sock)) {
+                        tracing::warn!("WebAuthn: refusing a program that is not this app's");
+                        continue;
+                    }
                     tokio::spawn(self.clone().serve_browser(sock));
                 }
                 Ok(_) => tracing::debug!("WebAuthn: refusing a connection from another user"),
@@ -893,6 +904,50 @@ impl ConnectionHandler for WebAuthnHook {
 // Native messaging host: the browser runs this binary
 // ---------------------------------------------------------------------------
 
+/// The browser's name for this program, in `edge-extension/background.js`.
+const NATIVE_HOST: &str = "local.macos_rdp_server.webauthn";
+/// The ID that the key in `edge-extension/manifest.json` gives the extension.
+const EXTENSION_ID: &str = include_str!("../packaging-kerberos/edge-extension/extension-id.txt");
+
+/// Tells Edge which program its extension may run, if Edge has been used and this is the app.
+#[cfg(target_os = "macos")]
+pub fn install_native_host() {
+    let (Ok(exe), Some(home)) = (std::env::current_exe(), std::env::var_os("HOME")) else {
+        return;
+    };
+    let edge = PathBuf::from(home).join("Library/Application Support/Microsoft Edge");
+    if !exe.to_string_lossy().contains(".app/Contents/MacOS/") || !edge.is_dir() {
+        return;
+    }
+    if let Err(e) = write_native_host(&edge.join("NativeMessagingHosts"), &exe) {
+        tracing::warn!(error = %e, "WebAuthn: Edge's extension will not find this app");
+    }
+}
+
+fn write_native_host(dir: &std::path::Path, exe: &std::path::Path) -> std::io::Result<()> {
+    let manifest = json!({
+        "name": NATIVE_HOST,
+        "description": "macOS RDP Server: websites use the remote client's Windows Hello or security key",
+        "path": exe,
+        "type": "stdio",
+        "allowed_origins": [format!("chrome-extension://{}/", EXTENSION_ID.trim())],
+    });
+    let path = dir.join(format!("{NATIVE_HOST}.json"));
+    let current = std::fs::read(&path).ok();
+    if current.and_then(|text| serde_json::from_slice::<Value>(&text).ok()).as_ref() == Some(&manifest) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(path, format!("{manifest:#}\n"))
+}
+
+/// Which file this program is, to notice that the app was replaced.
+fn program_file() -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let file = std::fs::metadata(std::env::current_exe().ok()?).ok()?;
+    Some((file.dev(), file.ino()))
+}
+
 /// Whether the browser started this process: it passes the extension's origin.
 pub fn is_native_host_arg(arg: &str) -> bool {
     arg.starts_with("chrome-extension://")
@@ -923,6 +978,7 @@ async fn relay(
     mut stdout: impl tokio::io::AsyncWrite + Unpin,
     path: PathBuf,
 ) -> i32 {
+    let started_as = program_file();
     let (tx, mut from_browser) = mpsc::unbounded_channel::<Vec<u8>>();
     tokio::spawn(async move {
         loop {
@@ -965,6 +1021,10 @@ async fn relay(
                     }
                 }
             }
+        }
+        // The server only accepts its own version; the extension starts the new one.
+        if program_file() != started_as {
+            return 0;
         }
         // No server, or it went away: requests under way won't be answered.
         let gone = json!({"type": "state", "active": false}).to_string();

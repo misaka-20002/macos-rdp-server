@@ -812,3 +812,15 @@ fn smart_card_key_spec_depends_on_the_key_type() {
     let rsa = load_certificate(include_str!("../../../test_assets/pw11.cer"));
     assert_eq!(1, smart_card_key_spec(&rsa));
 }
+
+#[test]
+fn only_remote_guard_and_smart_card_credentials_are_without_password() {
+    for (cred_type, expected) in [(1, false), (2, true), (6, true), (3, false)] {
+        let credentials = TsCredentials {
+            cred_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![cred_type])),
+            credentials: ExplicitContextTag1::from(OctetStringAsn1::from(Vec::new())),
+        };
+        let encoded = picky_asn1_der::to_vec(&credentials).unwrap();
+        assert_eq!(are_without_password(&encoded).unwrap(), expected, "{cred_type}");
+    }
+}

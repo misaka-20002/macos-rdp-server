@@ -5,11 +5,12 @@
 //! tickets the key is used to get the Mac's own TGT from a domain controller.
 
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use ironrdp_acceptor::KerberosAuth;
+use ironrdp_server::{ConnectionHandler, ConnectionInfo};
 use picky_krb::crypto::CipherSuite;
 use sspi::credssp::KerberosAuthorizer;
 use sspi::kerberos::{ClientPrincipal, ServerProperties};
@@ -203,7 +204,7 @@ fn platform_sso_account(dscl_output: &str) -> Result<AllowedUser> {
         .filter_map(|word| word.strip_prefix("PlatformSSO:"));
     match (accounts.next(), accounts.next()) {
         (Some(account), None) => AllowedUser::parse(account),
-        (None, _) => bail!("no Platform SSO account is linked to this Mac user"),
+        (None, _) => bail!("no Platform SSO account is linked to this Mac user; pass --kerberos-user user@REALM"),
         (Some(_), Some(_)) => bail!("several Platform SSO accounts are linked to this Mac user"),
     }
 }
@@ -235,7 +236,8 @@ fn load(keytab: &Path, user: Option<&str>) -> Result<(ServiceKey, AllowedUser)> 
     };
     if !allowed.realm.eq_ignore_ascii_case(&service.realm) {
         bail!(
-            "the allowed user {allowed} is not in the realm of the keytab, {}; pass --kerberos-user user@{}",
+            "the allowed user {allowed} is not in the realm of the keytab, {}; pass their Active Directory account as \
+             --kerberos-user user@{}",
             service.realm,
             service.realm
         );
@@ -258,6 +260,21 @@ pub fn auth_from_keytab(
         "Kerberos logon enabled; password logons are refused"
     );
     build_auth(&service, allowed, names, kdc)
+}
+
+/// The client that Kerberos accepted last, until its session starts.
+static ACCEPTED: Mutex<Option<String>> = Mutex::new(None);
+
+/// Logs when the client that Kerberos accepted is through the rest of the logon, which can still fail. The settings
+/// app keeps new sign-in settings only after this.
+pub struct LogonHook;
+
+impl ConnectionHandler for LogonHook {
+    fn on_connection_info(&mut self, _info: &ConnectionInfo) {
+        if let Some(client) = ACCEPTED.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            info!(client, "Kerberos logon complete");
+        }
+    }
 }
 
 /// The settings app runs this program with `<this> <keytab> <allowed user or ""> <domain controller or "">
@@ -324,8 +341,14 @@ fn build_auth(service: &ServiceKey, allowed: AllowedUser, names: &[String], kdc:
             let client = format!("{}@{}", client.components().join("/"), client.realm());
             if ok {
                 info!(client, "Kerberos logon accepted");
+                *ACCEPTED.lock().unwrap_or_else(PoisonError::into_inner) = Some(client);
             } else {
-                warn!(client, %allowed, "Kerberos logon refused: not the allowed user");
+                warn!(
+                    client,
+                    %allowed,
+                    "Kerberos logon refused: not the allowed user. If this is their account in Active Directory, \
+                     allow it with --kerberos-user or in the settings"
+                );
             }
             ok
         }),

@@ -72,6 +72,8 @@ mod usb_redirect;
 mod version;
 mod videotoolbox;
 mod virtual_display;
+#[cfg(target_os = "macos")]
+mod peer_signature;
 mod webauthn;
 
 /// Manual A/V resync hotkey (Ctrl+Alt+Shift+R — handled in `input.rs`). Set true
@@ -4925,6 +4927,9 @@ async fn async_main() -> Result<()> {
             &relay_limit,
         ))));
     }
+    if args.kerberos_keytab.is_some() {
+        hooks.push(Box::new(kerberos::LogonHook));
+    }
     hooks.push(Box::new(display_awake::AwakeHook));
     // --webauthn: browsers learn when a client with WebAuthn comes or goes.
     let webauthn_bridge = args.webauthn.then(webauthn::Bridge::new);
@@ -5186,6 +5191,8 @@ async fn async_main() -> Result<()> {
         if args.security_key {
             tokio::spawn(security_key::run(bridge.clone()));
         }
+        #[cfg(target_os = "macos")]
+        webauthn::install_native_host();
         tokio::spawn(bridge.serve(server.event_sender().clone(), path));
     }
 
