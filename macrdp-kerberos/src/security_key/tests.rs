@@ -318,5 +318,5 @@ async fn canceling_closes_the_clients_prompt_and_frees_the_key() {
 #[test]
 fn without_the_entitlement_there_is_no_device() {
     let (reports, _) = mpsc::unbounded_channel();
-    assert!(device::Device::new(reports).is_none());
+    assert!(plug_in(reports).is_none());
 }
