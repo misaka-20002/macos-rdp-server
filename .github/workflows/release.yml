@@ -1,0 +1,66 @@
+name: release
+
+# Builds a pushed tag v<version in macrdp-kerberos/Cargo.toml> and makes a draft release of it, to publish by
+# hand after trying it. Needs these secrets: DEVELOPER_ID_P12 (the Developer ID Application certificate with its
+# key, base64), DEVELOPER_ID_P12_PASSWORD, and an App Store Connect API key: NOTARY_KEY (the .p8 file's text),
+# NOTARY_KEY_ID and NOTARY_ISSUER.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: macos-15
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: macrdp-kerberos
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Check the version
+        run: |
+          version="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "the tag is $GITHUB_REF_NAME, the version $version" >&2; exit 1; }
+      - name: Build
+        run: |
+          cargo build --release --locked
+          (cd gui && swift build -c release --product macrdpshield)
+      - name: Sign, notarize and pack
+        env:
+          DEVELOPER_ID_P12: ${{ secrets.DEVELOPER_ID_P12 }}
+          DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+          NOTARY_KEY: ${{ secrets.NOTARY_KEY }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER }}
+        run: |
+          [ -n "$DEVELOPER_ID_P12" ] && [ -n "$NOTARY_KEY" ] || { echo "the signing secrets are missing; see this file" >&2; exit 1; }
+          umask 077
+          keychain="$RUNNER_TEMP/release.keychain-db" password="$(openssl rand -hex 24)"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 5400 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          printf %s "$DEVELOPER_ID_P12" | base64 --decode > "$RUNNER_TEMP/id.p12"
+          security import "$RUNNER_TEMP/id.p12" -k "$keychain" -P "$DEVELOPER_ID_P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          printf '%s\n' "$NOTARY_KEY" > "$RUNNER_TEMP/notary.p8"
+          xcrun notarytool store-credentials release --key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_KEY_ID" \
+              --issuer "$NOTARY_ISSUER" --keychain "$keychain"
+          DEVELOPER_DIR="$(xcode-select -p)" SKIP_BUILD=1 NOTARY_PROFILE=release NOTARY_KEYCHAIN="$keychain" \
+              packaging-kerberos/release.sh
+      - name: Remove the certificate and keys
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/release.keychain-db" || true
+          rm -f "$RUNNER_TEMP/id.p12" "$RUNNER_TEMP/notary.p8"
+      - name: Make a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes target/release-files/*

@@ -9,6 +9,7 @@
 #   * A notarytool keychain profile created once with:
 #       xcrun notarytool store-credentials "<profile>" \
 #         --apple-id you@example.com --team-id TEAMID --password <app-specific-pw>
+#     NOTARY_KEYCHAIN names the keychain it is in, if not the default one.
 #
 # Usage:
 #   NOTARY_PROFILE="<profile>" packaging/notarize.sh /path/to/Foo.{app,dmg,pkg}
@@ -37,7 +38,7 @@ case "$TARGET" in
 esac
 
 echo "==> submitting to Apple notary service (waits for the verdict)"
-xcrun notarytool submit "$SUBMIT" --keychain-profile "$NOTARY_PROFILE" --wait
+xcrun notarytool submit "$SUBMIT" --keychain-profile "$NOTARY_PROFILE" ${NOTARY_KEYCHAIN:+--keychain "$NOTARY_KEYCHAIN"} --wait
 
 echo "==> stapling the ticket onto $(basename "$TARGET")"
 xcrun stapler staple "$TARGET"

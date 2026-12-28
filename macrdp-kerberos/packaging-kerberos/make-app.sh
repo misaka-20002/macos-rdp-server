@@ -5,6 +5,9 @@
 # the certificate, so macOS keeps the permissions across rebuilds and across certificates of the same team.
 # STAGE_ONLY=1 builds and signs without installing. PASSKEYS=0 leaves out the passkey provider and the
 # virtual security key, microphone and camera, which need Xcode and a paid developer account.
+# RELEASE=1 makes one for other Macs, which Apple can notarize: hardened runtime and secure timestamps, with
+# PASSKEYS=0, because Apple hasn't approved the drivers for distribution. release.sh does the rest.
+# CODESIGN_IDENTITY=- needs no certificate, for trying a build: permissions are then lost at every rebuild.
 #   [SKIP_BUILD=1] [STAGE_ONLY=1] [APP_DIR=/Applications] [BUNDLE_ID=…] [CODESIGN_IDENTITY=…] packaging-kerberos/make-app.sh
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -17,7 +20,17 @@ IDENTITY="${CODESIGN_IDENTITY:-$(security find-identity -v -p codesigning |
 [ -n "$IDENTITY" ] || { echo "no Apple developer certificate; create one in Xcode > Settings > Accounts" >&2; exit 1; }
 VERSION="$(grep -m1 '^version' "$ROOT/Cargo.toml" | cut -d'"' -f2)"
 
-[ "${SKIP_BUILD:-0}" = 1 ] || ( cd "$ROOT" && cargo build --release )
+SIGN=(--force --timestamp=none)
+if [ "${RELEASE:-0}" = 1 ]; then
+    [ "${PASSKEYS:-1}" = 0 ] || { echo "RELEASE=1 needs PASSKEYS=0" >&2; exit 1; }
+    [ "$IDENTITY" = - ] || SIGN=(--force --timestamp)
+fi
+[ "$IDENTITY" != - ] || [ "${PASSKEYS:-1}" = 0 ] || { echo "CODESIGN_IDENTITY=- needs PASSKEYS=0" >&2; exit 1; }
+
+if [ "${SKIP_BUILD:-0}" != 1 ]; then
+    ( cd "$ROOT" && cargo build --release )
+    ( cd "$ROOT/gui" && swift build -c release --product macrdpshield >&2 )
+fi
 
 # Only replace an app that this script made; the second ID is from before the Apple certificate.
 if [ -e "$APP" ]; then
@@ -36,9 +49,9 @@ plutil -replace NSLocalNetworkUsageDescription \
     -string "macOS RDP Server exchanges remote desktop data with computers on your network." "$STAGE/Contents/Info.plist"
 cp "$ROOT/target/release/macrdp" "$STAGE/Contents/MacOS/macrdp"
 "$ROOT/packaging/make-bundle-icon.sh" "$STAGE" "$ROOT/packaging/icon.png"
-codesign --force --timestamp=none -s "$IDENTITY" "$STAGE"
+codesign "${SIGN[@]}" -s "$IDENTITY" "$STAGE"
 TEAM="$(codesign -dv "$STAGE" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
-[ -n "$TEAM" ] && [ "$TEAM" != "not set" ] || { echo "the certificate has no Apple team" >&2; exit 1; }
+[ "$IDENTITY" = - ] || [ -n "$TEAM" ] && [ "$TEAM" != "not set" ] || { echo "the certificate has no Apple team" >&2; exit 1; }
 ENTITLEMENTS=()
 if [ "${PASSKEYS:-1}" = 1 ]; then
     STUB="$("$ROOT/packaging-kerberos/passkey-provider/build.sh" "$TEAM" "$ID" "$VERSION")"
@@ -62,12 +75,26 @@ fi
 SETTINGS="$("$ROOT/packaging-kerberos/settings-app/build.sh" "$ID" "$VERSION" "$STAGE/Contents/Resources/AppIcon.icns")"
 mkdir -p "$STAGE/Contents/Helpers"
 cp -R "$SETTINGS" "$STAGE/Contents/Helpers/"
-codesign --force --timestamp=none -s "$IDENTITY" "$STAGE/Contents/Helpers/Settings.app"
+# The hardened runtime also keeps other code out of these two, as library validation does below.
+codesign "${SIGN[@]}" --options runtime -s "$IDENTITY" "$STAGE/Contents/Helpers/Settings.app"
+# Draws the black windows of --blank-mac-while-connected.
+cp "$ROOT/gui/.build/release/macrdpshield" "$STAGE/Contents/Resources/"
+codesign "${SIGN[@]}" --options runtime -s "$IDENTITY" "$STAGE/Contents/Resources/macrdpshield"
 cp "$ROOT/packaging-kerberos/start.sh" "$ROOT/packaging-kerberos/start-at-login.sh" \
     "$ROOT/packaging-kerberos/settings-app/default-arguments" "$STAGE/Contents/Resources/"
+if [ "${PASSKEYS:-1}" = 0 ]; then
+    grep -vxE -e '--(webauthn|security-key|enable-(camera|microphone)-redirection)' \
+        "$ROOT/packaging-kerberos/settings-app/default-arguments" > "$STAGE/Contents/Resources/default-arguments"
+fi
 # Library validation keeps other code out of the program, which has permission to see and control the screen.
-codesign --force --timestamp=none --options library -s "$IDENTITY" ${ENTITLEMENTS[@]+"${ENTITLEMENTS[@]}"} \
-    -r="designated => anchor apple generic and identifier \"$ID\" and certificate leaf[subject.OU] = \"$TEAM\"" "$STAGE"
+OPTIONS=library REQUIREMENT=()
+[ "$IDENTITY" = - ] || REQUIREMENT=(-r="designated => anchor apple generic and identifier \"$ID\" and certificate leaf[subject.OU] = \"$TEAM\"")
+if [ "${RELEASE:-0}" = 1 ]; then
+    OPTIONS=runtime # which includes library validation
+    ENTITLEMENTS=(--entitlements "$ROOT/packaging-kerberos/release.entitlements")
+fi
+codesign "${SIGN[@]}" --options "$OPTIONS" -s "$IDENTITY" ${ENTITLEMENTS[@]+"${ENTITLEMENTS[@]}"} \
+    ${REQUIREMENT[@]+"${REQUIREMENT[@]}"} "$STAGE"
 codesign --verify --deep --strict "$STAGE"
 [ "${STAGE_ONLY:-0}" = 1 ] && { echo "$STAGE"; exit 0; }
 rm -rf "$APP"
