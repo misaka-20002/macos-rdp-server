@@ -275,6 +275,11 @@ pub struct RdpeudpState {
     reorder: BTreeMap<u32, Vec<u8>>,
     need_ack: bool,
     have_peer_seq: bool,
+
+    // For `stall_report` only.
+    last_ack: Option<(FecHeader, AckVectorHeader)>,
+    undecodable: u32,
+    last_undecodable: Vec<u8>,
 }
 
 /// `a <= b` in 32-bit wrapping sequence space (RFC 793 style).
@@ -321,7 +326,46 @@ impl RdpeudpState {
             reorder: BTreeMap::new(),
             need_ack: false,
             have_peer_seq: false,
+            last_ack: None,
+            undecodable: 0,
+            last_undecodable: Vec::new(),
         }
+    }
+
+    /// What the sender is waiting for, if the oldest packet has been without an
+    /// acknowledgement for `after_ms` or longer. Headers only, no payload of ours.
+    pub fn stall_report(&self, now_ms: u64, after_ms: u64, first_sent_ms: &mut Option<(u32, u64)>) -> Option<String> {
+        let oldest = self.unacked.front()?;
+        match *first_sent_ms {
+            Some((seq, since)) if seq == oldest.seq => {
+                if now_ms.saturating_sub(since) < after_ms {
+                    return None;
+                }
+            }
+            _ => {
+                *first_sent_ms = Some((oldest.seq, now_ms));
+                return None;
+            }
+        }
+        Some(format!(
+            "oldest={} retries={} lost={} unacked={} acked_after_it={} in_flight={} cwnd={} peer_window={} queued={} \
+             next={} coded_next={} srtt_ms={:?} last_ack={:?} undecodable={} last_undecodable={:02x?}",
+            oldest.seq,
+            oldest.retries,
+            oldest.lost,
+            self.unacked.len(),
+            self.unacked.iter().filter(|e| e.acked).count(),
+            self.in_flight(),
+            self.congestion.cwnd,
+            self.peer_recv_window,
+            self.out_queue.len(),
+            self.send_next,
+            self.coded_next,
+            self.srtt_ms,
+            self.last_ack,
+            self.undecodable,
+            self.last_undecodable,
+        ))
     }
 
     pub fn is_established(&self) -> bool {
@@ -367,6 +411,9 @@ impl RdpeudpState {
         if let Some(bytes) = inbound {
             if let Ok(dg) = Datagram::decode(bytes) {
                 self.handle(now_ms, &dg, &mut out);
+            } else {
+                self.undecodable = self.undecodable.saturating_add(1);
+                self.last_undecodable = bytes[..bytes.len().min(32)].to_vec();
             }
             // Malformed datagrams are dropped (UDP — anything can arrive).
         }
@@ -426,6 +473,7 @@ impl RdpeudpState {
         }
 
         if let Some(vector) = &dg.ack_vector {
+            self.last_ack = Some((dg.fec, vector.clone()));
             self.process_ack(now_ms, &dg.fec, vector);
         }
 
@@ -806,6 +854,26 @@ const HEADERS_OVERHEAD: usize = 8 + 4 + 4 + 8;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stall_is_reported_with_what_is_waited_for() {
+        let cfg = Config { initial_seq: 100, ..Config::default() };
+        let mut server = RdpeudpState::new(Role::Server, cfg);
+        let mut client = RdpeudpState::new(Role::Client, Config::default());
+        let syn = client.start(0).to_send.remove(0);
+        let syn_ack = server.step(0, Some(&syn)).to_send.remove(0);
+        let ack = client.step(0, Some(&syn_ack)).to_send.remove(0);
+        server.step(0, Some(&ack));
+        let mut since = None;
+        assert_eq!(server.stall_report(0, 1000, &mut since), None);
+        server.enqueue(0, b"never arrives");
+        assert_eq!(server.stall_report(0, 1000, &mut since), None);
+        server.step(500, Some(&[1, 2, 3]));
+        assert_eq!(server.stall_report(500, 1000, &mut since), None);
+        let report = server.stall_report(1000, 1000, &mut since).unwrap();
+        assert!(report.starts_with("oldest=101 ") && report.contains("undecodable=1 "), "{report}");
+        assert!(!report.contains("never"));
+    }
 
     fn cfg(initial_seq: u32) -> Config {
         Config {

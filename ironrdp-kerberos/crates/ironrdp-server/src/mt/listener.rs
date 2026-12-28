@@ -49,7 +49,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
 use tokio_rustls::rustls::{ServerConfig, ServerConnection};
-use tracing::{debug, trace, warn};
+use tracing::{debug, info, trace, warn};
 
 /// Configuration for the UDP multitransport listener.
 #[derive(Debug, Clone, Copy)]
@@ -148,6 +148,10 @@ struct Peer {
     /// would otherwise RTO-retransmit unacked data to it forever and the
     /// `peers`/`bound_addrs` entries would leak for the process lifetime.
     last_seen_ms: u64,
+    /// The oldest packet that the client hasn't acknowledged, and when it became that.
+    oldest_unacked: Option<(u32, u64)>,
+    /// The packet whose delay is in the log already.
+    reported_stall: Option<u32>,
 }
 
 /// (P2.0 spike) Scan a raw RDPEUDP datagram for a **DTLS handshake** record — the
@@ -274,6 +278,14 @@ async fn pump_peers_on_timer(
         let out = peer.sm.step(now_ms, None);
         let (retransmits, syn_retransmit) = (out.retransmits, out.syn_retransmit);
         total_retransmits += retransmits;
+        // Once per packet that nothing gets through for: what a frozen tunnel is waiting for.
+        if let Some(report) = peer.sm.stall_report(now_ms, STALL_MS, &mut peer.oldest_unacked)
+            && let Some((seq, _)) = peer.oldest_unacked
+            && peer.reported_stall != Some(seq)
+        {
+            peer.reported_stall = Some(seq);
+            info!(peer_addr = %addr, idle_ms = now_ms.saturating_sub(peer.last_seen_ms), %report, "RDPEUDP: the client doesn't acknowledge");
+        }
         if !out.to_send.is_empty() {
             send_datagrams(socket, *addr, out.to_send, mtu.min(peer.syn_pad_limit)).await;
         }
@@ -283,6 +295,9 @@ async fn pump_peers_on_timer(
     }
     total_retransmits
 }
+
+/// How long a packet goes unacknowledged before that is logged.
+const STALL_MS: u64 = 1_500;
 
 /// (M3c) Evict a peer after this many ms with no *inbound* datagram.
 ///
@@ -954,6 +969,8 @@ async fn run_recv_loop(
                 dtls: None,
                 dtls_done_logged: false,
                 last_seen_ms: now_ms,
+                oldest_unacked: None,
+                reported_stall: None,
             }
         });
         // (M3c) Any inbound datagram is liveness for the idle-GC clock. A dead client
