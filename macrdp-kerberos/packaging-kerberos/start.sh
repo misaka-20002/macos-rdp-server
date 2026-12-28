@@ -3,8 +3,17 @@
 # The session gets a display of its own, at the client's size and 2x scaling; the Mac's own screen stays on.
 # BIND=address:port picks the address; by default the one of the network interface in use.
 D="$HOME/Library/Application Support/macOS RDP Server"
-BIND="${BIND:-$(ipconfig getifaddr "$(route -n get default | awk '/interface:/{print $2}')"):3389}"
+# WAIT=seconds waits that long for the network; DRY_RUN=1 only prints the address.
+address() { ipconfig getifaddr "$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')" 2>/dev/null; }
+if [ -z "${BIND:-}" ]; then
+    IP="$(address)"
+    for ((i = 0; i < ${WAIT:-0} && ${#IP} == 0; i += 2)); do sleep 2; IP="$(address)"; done
+    BIND="$IP:3389"
+fi
 [ "${BIND%%:*}" ] || { echo "no network address found; set BIND=address:port" >&2; exit 1; }
+[ "${DRY_RUN:-0}" = 1 ] && { echo "would start on $BIND"; exit 0; }
+# Login runs a copy of this script (see start-at-login.sh); keep it current.
+[ -e "$D/start.sh" ] && ! [ "$0" -ef "$D/start.sh" ] && cp "$0" "$D/start.sh"
 pkill -f '^/Applications/macOS RDP Server.app/Contents/MacOS/macrdp'; sleep 2
 open --env MACRDP_BLANK_RECOVERY=0 --env RUST_LOG="${MACRDP_LOG:-info,sspi=info,ironrdp_acceptor::connection=debug}" \
     -a '/Applications/macOS RDP Server.app' --args --bind "$BIND" \

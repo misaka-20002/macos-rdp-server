@@ -37,6 +37,8 @@ both out.
 
 `macrdp-kerberos/packaging-kerberos/start.sh` restarts the installed app. It reads the keytab and the TLS
 certificate from `~/Library/Application Support/macOS RDP Server/` (`macrdp.keytab` and `cert/`).
+`start-at-login.sh` next to it makes the app start at every login (`start-at-login.sh off` undoes it). With FileVault
+on, the disk must be unlocked after a restart before anyone can log in.
 
 With `--client-display`, which `start.sh` uses, the client decides the frame rate and pointer size too. RDP
 does not carry a refresh rate, so to state one add `alternate shell:s:fps=144` to the `.rdp` file; without it
