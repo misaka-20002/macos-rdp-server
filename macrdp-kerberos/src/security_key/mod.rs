@@ -10,6 +10,7 @@
 //! The key holds nothing. Each request opens the client's own prompt, and what
 //! it can't pass on (PIN, reset, extensions) it doesn't offer.
 
+use crate::system_extension::{install, Extension};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -482,7 +483,7 @@ fn refusal_status(refusal: Refusal) -> u8 {
 
 /// Plugs the key in while a client with WebAuthn is connected.
 pub async fn run(bridge: Bridge) {
-    let has_driver = driver::install();
+    let has_driver = install(Extension::SecurityKey);
     let mut active = bridge.active();
     let mut warned = false;
     loop {

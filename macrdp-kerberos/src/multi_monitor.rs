@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 
 use crate::monitor_layout::Layout;
-use crate::virtual_display::VirtualDisplay;
+use crate::virtual_display::{HidpiPolicy, VirtualDisplay};
 
 /// The current connection's adopted monitor layout, `None` for a
 /// single-monitor client. Written when a client connects, read when its
@@ -40,15 +40,40 @@ pub fn extra_product(index: usize) -> u32 {
     0x6D61_6331 + u32::try_from(index).unwrap_or(0).min(0x4E)
 }
 
-/// The non-primary monitors' rectangles, in the layout's order.
-fn others(layout: &Layout) -> Vec<crate::monitor_layout::SessionMonitor> {
+/// Pixels per point on each monitor, and where its display goes (points,
+/// relative to the primary's). With [`HidpiPolicy::Fit`] each monitor gets its
+/// own scale, or all of them the smallest one if the displays can't be arranged
+/// like the monitors otherwise. The other policies serve every monitor 1:1.
+pub fn arrangement(layout: &Layout, policy: &HidpiPolicy) -> (Vec<f64>, Vec<(i32, i32)>) {
+    let scales: Vec<f64> = layout
+        .monitors()
+        .iter()
+        .map(|m| match policy {
+            HidpiPolicy::Fit => policy.scale_for(u32::from(m.width), u32::from(m.height), false),
+            _ => 1.0,
+        })
+        .collect();
+    if let Some(origins) = layout.origins_in_points(&scales) {
+        return (scales, origins);
+    }
+    let scale = scales.iter().copied().fold(2.0, f64::min);
+    (vec![scale; scales.len()], layout.uniform_origins(scale))
+}
+
+/// The scale of the primary monitor in [`arrangement`].
+pub fn primary_scale(layout: &Layout, policy: &HidpiPolicy) -> f64 {
+    arrangement(layout, policy).0[layout.primary()]
+}
+
+/// The non-primary monitors' rectangles and scales, in the layout's order.
+fn others(layout: &Layout, scales: &[f64]) -> Vec<(crate::monitor_layout::SessionMonitor, f64)> {
     let primary = layout.primary();
     layout
         .monitors()
         .iter()
         .enumerate()
         .filter(|&(i, _)| i != primary)
-        .map(|(_, m)| *m)
+        .map(|(i, m)| (*m, scales[i]))
         .collect()
 }
 
@@ -56,18 +81,27 @@ fn others(layout: &Layout) -> Vec<crate::monitor_layout::SessionMonitor> {
 /// non-primary monitor. They live as long as macrdp, like the main display,
 /// and are resized, added or released when a client brings a different
 /// layout.
-#[derive(Default)]
 pub struct ExtraDisplays {
     displays: Vec<VirtualDisplay>,
     /// --main-display-while-connected: arrange with the session's primary at
     /// (0,0), the Mac's own displays aside (src/main_display.rs).
     main_while_connected: bool,
+    policy: HidpiPolicy,
+    refresh_hz: u32,
 }
 
 impl ExtraDisplays {
-    pub fn with_main_while_connected(mut self, on: bool) -> Self {
-        self.main_while_connected = on;
-        self
+    pub fn new(main_while_connected: bool, policy: HidpiPolicy, refresh_hz: u32) -> Self {
+        Self {
+            displays: Vec::new(),
+            main_while_connected,
+            policy,
+            refresh_hz,
+        }
+    }
+
+    pub fn policy(&self) -> &HidpiPolicy {
+        &self.policy
     }
 
     /// The extra displays' ids, in the order of the layout's non-primary
@@ -93,7 +127,8 @@ impl ExtraDisplays {
     /// Makes the extra displays match `layout`'s non-primary monitors, then
     /// arranges all the session's displays as the client's monitors are.
     pub fn sync(&mut self, layout: &Layout, primary: &mut VirtualDisplay) -> Result<()> {
-        let wanted = others(layout);
+        let (scales, origins) = arrangement(layout, &self.policy);
+        let wanted = others(layout, &scales);
         if self.displays.len() > wanted.len() {
             tracing::info!(
                 from = self.displays.len(),
@@ -102,52 +137,63 @@ impl ExtraDisplays {
             );
             self.displays.truncate(wanted.len());
         }
-        for (i, m) in wanted.iter().enumerate() {
+        for (i, (m, scale)) in wanted.iter().enumerate() {
             let size = (u32::from(m.width), u32::from(m.height));
             if let Some(vd) = self.displays.get_mut(i) {
-                if vd.mode_px() != size {
-                    vd.resize(size.0, size.1, 1)
+                if vd.mode_px() != size || vd.ui_scale() != *scale {
+                    vd.resize(size.0, size.1, *scale)
                         .with_context(|| format!("re-moding extra display {i}"))?;
                 }
             } else {
-                let vd = VirtualDisplay::new_with_identity(
-                    size.0,
-                    size.1,
-                    60,
-                    false,
-                    1,
-                    extra_serial(i),
-                    Some(extra_product(i)),
-                )
-                .with_context(|| format!("creating extra display {i}"))?;
+                let create = |rate| {
+                    VirtualDisplay::new_with_identity(
+                        size.0,
+                        size.1,
+                        rate,
+                        matches!(self.policy, HidpiPolicy::Fit),
+                        *scale,
+                        extra_serial(i),
+                        Some(extra_product(i)),
+                    )
+                };
+                let vd = create(self.refresh_hz)
+                    .or_else(|_| create(crate::client_display::DEFAULT_VIRTUAL_RATE))
+                    .with_context(|| format!("creating extra display {i}"))?;
                 tracing::info!(
                     index = i,
                     display_id = vd.display_id(),
                     width = size.0,
                     height = size.1,
+                    scale,
                     "multi-monitor: extra display attached"
                 );
                 self.displays.push(vd);
             }
         }
-        self.arrange(layout, primary)
+        self.arrange(layout, &origins, primary)
     }
 
     /// Arranges every display of the session (the main one included) like
     /// the client's monitors, with the layout's top-left just right of every
     /// display that isn't ours, so none of them overlaps the Mac's own panels.
-    fn arrange(&mut self, layout: &Layout, primary: &mut VirtualDisplay) -> Result<()> {
+    fn arrange(
+        &mut self,
+        layout: &Layout,
+        origins: &[(i32, i32)],
+        primary: &mut VirtualDisplay,
+    ) -> Result<()> {
         if self.displays.is_empty() {
             return Ok(());
         }
         if self.main_while_connected {
-            return self.arrange_as_main(layout, primary);
+            return self.arrange_as_main(layout, origins, primary);
         }
         let primary_index = layout.primary();
         let mut ours = self.ids();
         ours.push(primary.display_id());
-        let anchor = (crate::virtual_display::right_edge_excluding(&ours), 0.0);
-        let origins = layout.display_origins(anchor, 1.0);
+        let left = crate::virtual_display::right_edge_excluding(&ours).round() as i32
+            - origins.iter().map(|o| o.0).min().unwrap_or(0);
+        let top = -origins.iter().map(|o| o.1).min().unwrap_or(0);
         let mut extras = self.displays.iter();
         let placements: Vec<(u32, i32, i32)> = origins
             .iter()
@@ -158,7 +204,7 @@ impl ExtraDisplays {
                 } else {
                     extras.next()?
                 };
-                let target = (x.round() as i32, y.round() as i32);
+                let target = (left + x, top + y);
                 let (cx, cy) = vd.origin_pts();
                 // Only displays not already in place, so the main display
                 // isn't reconfigured when it doesn't move.
@@ -188,25 +234,23 @@ impl ExtraDisplays {
 impl ExtraDisplays {
     /// The session's displays like the client's monitors, with the primary at
     /// (0,0) as the main display and the Mac's own displays aside.
-    fn arrange_as_main(&mut self, layout: &Layout, primary: &mut VirtualDisplay) -> Result<()> {
-        let p = layout.monitors()[layout.primary()];
+    fn arrange_as_main(
+        &mut self,
+        layout: &Layout,
+        origins: &[(i32, i32)],
+        primary: &mut VirtualDisplay,
+    ) -> Result<()> {
         let mut extras = self.displays.iter();
-        let session: Vec<(u32, i32, i32)> = layout
-            .monitors()
+        let session: Vec<(u32, i32, i32)> = origins
             .iter()
             .enumerate()
-            .filter_map(|(i, m)| {
+            .filter_map(|(i, &(x, y))| {
                 let id = if i == layout.primary() {
                     primary.display_id()
                 } else {
                     extras.next()?.display_id()
                 };
-                // Points are pixels in a multi-monitor session (UI scale 1).
-                Some((
-                    id,
-                    i32::from(m.x) - i32::from(p.x),
-                    i32::from(m.y) - i32::from(p.y),
-                ))
+                Some((id, x, y))
             })
             .collect();
         if crate::main_display::arrange_as_main(&session)? {
@@ -267,7 +311,38 @@ mod tests {
             m(1920, 1024, false),
         ])
         .unwrap();
-        let widths: Vec<_> = others(&layout).iter().map(|m| m.width).collect();
+        let (scales, _) = arrangement(&layout, &HidpiPolicy::Fit);
+        let widths: Vec<_> = others(&layout, &scales)
+            .iter()
+            .map(|(m, _)| m.width)
+            .collect();
         assert_eq!(widths, vec![1366, 1024]);
+    }
+
+    #[test]
+    fn each_monitor_gets_the_scale_that_fits_it() {
+        use ironrdp_pdu::gcc::{Monitor, MonitorFlags};
+        let layout = Layout::from_client(&[
+            Monitor {
+                left: 0,
+                top: 0,
+                right: 2879,
+                bottom: 1919,
+                flags: MonitorFlags::PRIMARY,
+            },
+            Monitor {
+                left: 2880,
+                top: 0,
+                right: 4799,
+                bottom: 1079,
+                flags: MonitorFlags::empty(),
+            },
+        ])
+        .unwrap();
+        let fit = (vec![2.0, 1.0], vec![(0, 0), (1440, 0)]);
+        assert_eq!(arrangement(&layout, &HidpiPolicy::Fit), fit);
+        assert_eq!(primary_scale(&layout, &HidpiPolicy::Fit), 2.0);
+        let one = (vec![1.0, 1.0], vec![(0, 0), (2880, 0)]);
+        assert_eq!(arrangement(&layout, &HidpiPolicy::On), one);
     }
 }

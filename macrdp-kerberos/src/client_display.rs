@@ -63,6 +63,11 @@ pub fn frame_rate(configured: u32, width: u16, height: u16) -> u32 {
     )
 }
 
+/// Whether the client now connected is a phone.
+pub fn is_phone() -> bool {
+    CLIENT_IS_PHONE.load(Ordering::Relaxed)
+}
+
 /// The refresh rate to give the virtual display: with `--client-display`, the
 /// Mac's own display's, so sessions on it aren't held to 60 frames a second.
 /// Call it before the virtual display exists.

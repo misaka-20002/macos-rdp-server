@@ -165,19 +165,80 @@ impl Layout {
             .map_or(0, |(i, _)| i)
     }
 
-    /// Where each monitor's virtual display goes in the Mac's global display
-    /// space (points), keeping the client's arrangement: the bounding box's
-    /// top-left lands at `anchor`, and `points_per_pixel` converts the
-    /// client's pixels (0.5 on a 2x HiDPI display, 1.0 otherwise).
-    pub fn display_origins(&self, anchor: (f64, f64), points_per_pixel: f64) -> Vec<(f64, f64)> {
+    /// Where each monitor's virtual display goes on the Mac, in points
+    /// relative to the primary's, with `scales` pixels per point on each
+    /// monitor. Monitors that touch still touch: each is placed against a
+    /// neighbour already placed, starting from the primary. `None` if a
+    /// monitor touches no other, or two displays would overlap.
+    pub fn origins_in_points(&self, scales: &[f64]) -> Option<Vec<(i32, i32)>> {
+        let count = self.monitors.len();
+        if scales.len() != count {
+            return None;
+        }
+        let points = |px: i32, i: usize| (f64::from(px) / scales[i].max(1.0)) as i32;
+        let rect = |i: usize| {
+            let m = &self.monitors[i];
+            [m.x, m.y, m.width, m.height].map(i32::from)
+        };
+        let size = |i: usize| (points(rect(i)[2], i), points(rect(i)[3], i));
+        let mut placed: Vec<Option<(i32, i32)>> = vec![None; count];
+        placed[self.primary()] = Some((0, 0));
+        let mut queue = vec![self.primary()];
+        while let Some(p) = queue.pop() {
+            let (px, py) = placed[p]?;
+            let [ax, ay, aw, ah] = rect(p);
+            for (i, slot) in placed.iter_mut().enumerate() {
+                if slot.is_some() {
+                    continue;
+                }
+                let [bx, by, bw, bh] = rect(i);
+                // Along the shared edge: how far one starts after the other,
+                // in the points of the one that starts first.
+                let along = |a: i32, b: i32| {
+                    if b >= a {
+                        points(b - a, p)
+                    } else {
+                        -points(a - b, i)
+                    }
+                };
+                let beside = by < ay + ah && ay < by + bh;
+                let stacked = bx < ax + aw && ax < bx + bw;
+                let at = if beside && bx == ax + aw {
+                    (px + size(p).0, py + along(ay, by))
+                } else if beside && bx + bw == ax {
+                    (px - size(i).0, py + along(ay, by))
+                } else if stacked && by == ay + ah {
+                    (px + along(ax, bx), py + size(p).1)
+                } else if stacked && by + bh == ay {
+                    (px + along(ax, bx), py - size(i).1)
+                } else {
+                    continue;
+                };
+                *slot = Some(at);
+                queue.push(i);
+            }
+        }
+        let origins = placed.into_iter().collect::<Option<Vec<_>>>()?;
+        for i in 0..count {
+            for j in i + 1..count {
+                let ((ix, iy), (jx, jy)) = (origins[i], origins[j]);
+                let ((iw, ih), (jw, jh)) = (size(i), size(j));
+                if ix < jx + jw && jx < ix + iw && iy < jy + jh && jy < iy + ih {
+                    return None;
+                }
+            }
+        }
+        Some(origins)
+    }
+
+    /// [`Self::origins_in_points`] with one scale for all, for any layout.
+    pub fn uniform_origins(&self, scale: f64) -> Vec<(i32, i32)> {
+        let p = self.monitors[self.primary()];
+        let points =
+            |a: u16, b: u16| ((f64::from(a) - f64::from(b)) / scale.max(1.0)).round() as i32;
         self.monitors
             .iter()
-            .map(|m| {
-                (
-                    anchor.0 + f64::from(m.x) * points_per_pixel,
-                    anchor.1 + f64::from(m.y) * points_per_pixel,
-                )
-            })
+            .map(|m| (points(m.x, p.x), points(m.y, p.y)))
             .collect()
     }
 }
@@ -257,21 +318,45 @@ mod tests {
     }
 
     #[test]
-    fn display_origins_keep_the_arrangement_at_the_anchor() {
+    fn displays_touch_like_the_monitors_whatever_their_scales() {
         let layout = Layout::from_client(&[
-            mon(0, 0, 1920, 1080, true),
-            mon(-2560, -360, 2560, 1440, false),
+            mon(0, 0, 2880, 1920, true),
+            mon(-1920, 200, 1920, 1080, false),
+            mon(2880, -360, 2560, 1440, false),
         ])
         .unwrap();
         assert_eq!(
-            layout.display_origins((1512.0, 0.0), 1.0),
-            vec![(1512.0 + 2560.0, 360.0), (1512.0, 0.0)]
+            layout.origins_in_points(&[2.0, 1.0, 1.0]),
+            Some(vec![(0, 0), (-1920, 100), (1440, -360)])
         );
-        // A 2x HiDPI display: half the pixels in points.
         assert_eq!(
-            layout.display_origins((0.0, 0.0), 0.5),
-            vec![(1280.0, 180.0), (0.0, 0.0)]
+            layout.uniform_origins(1.0),
+            vec![(0, 0), (-1920, 200), (2880, -360)]
         );
+        assert_eq!(
+            layout.origins_in_points(&[1.0; 3]),
+            Some(layout.uniform_origins(1.0))
+        );
+    }
+
+    #[test]
+    fn displays_that_would_overlap_or_float_have_no_origins() {
+        // Beside each other under a wide 2x monitor, but wider than it in points.
+        let layout = Layout::from_client(&[
+            mon(0, 0, 3840, 1080, true),
+            mon(0, 1080, 1920, 1080, false),
+            mon(1920, 1080, 1920, 1080, false),
+        ])
+        .unwrap();
+        assert_eq!(layout.origins_in_points(&[2.0, 1.0, 1.0]), None);
+        assert!(layout.origins_in_points(&[1.0; 3]).is_some());
+        let apart = Layout::from_client(&[
+            mon(0, 0, 1920, 1080, true),
+            mon(1920, 1080, 1920, 1080, false),
+        ])
+        .unwrap();
+        assert_eq!(apart.origins_in_points(&[1.0; 2]), None);
+        assert_eq!(apart.uniform_origins(1.0), vec![(0, 0), (1920, 1080)]);
     }
 
     #[test]

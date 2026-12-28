@@ -1,5 +1,5 @@
 //! The virtual security key made by the app's own DriverKit driver
-//! (`packaging-kerberos/security-key-driver`): installing it and talking to it.
+//! (`packaging-kerberos/security-key-driver`, installed by `system_extension`).
 //! Unlike `device`, it needs no entitlement that only Apple can grant, but the
 //! user has to allow the driver once in System Settings.
 
@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 use super::Report;
 
 #[cfg(target_os = "macos")]
-pub use macos::{install, Device};
+pub use macos::Device;
 
 #[cfg(not(target_os = "macos"))]
 pub struct Device;
@@ -22,14 +22,9 @@ impl Device {
     pub fn send(&self, _report: &Report) {}
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn install() -> bool {
-    false
-}
-
 #[cfg(target_os = "macos")]
 mod macos {
-    use std::ffi::{c_char, c_int, c_void, CStr};
+    use std::ffi::{c_char, c_void};
     use std::ptr;
 
     use super::{mpsc, Report};
@@ -87,30 +82,6 @@ mod macos {
             work: unsafe extern "C" fn(*mut c_void),
         );
         fn dispatch_release(queue: Queue);
-        fn macrdp_install_security_key_driver(report: extern "C" fn(c_int, *const c_char)) -> bool;
-    }
-
-    /// Ask macOS to install the driver, or to update it. `false` when this
-    /// program has none. The outcome goes to the log.
-    pub fn install() -> bool {
-        // SAFETY: `installed` is a plain function, callable from any thread.
-        unsafe { macrdp_install_security_key_driver(installed) }
-    }
-
-    extern "C" fn installed(status: c_int, detail: *const c_char) {
-        match status {
-            0 => tracing::info!("security key: the driver is installed"),
-            1 => tracing::warn!(
-                "security key: allow the driver in System Settings > General > Login Items & \
-                 Extensions > Driver Extensions"
-            ),
-            2 => tracing::warn!("security key: the driver will work after this Mac restarts"),
-            _ => {
-                // SAFETY: a C string that lives for this call.
-                let detail = unsafe { CStr::from_ptr(detail) }.to_string_lossy();
-                tracing::warn!(%detail, "security key: macOS didn't install the driver");
-            }
-        }
     }
 
     pub struct Device {
@@ -261,7 +232,9 @@ mod macos {
 
         #[test]
         fn a_program_outside_the_app_has_no_driver() {
-            assert!(!install());
+            assert!(!crate::system_extension::install(
+                crate::system_extension::Extension::SecurityKey
+            ));
         }
     }
 }

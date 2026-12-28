@@ -38,6 +38,8 @@ pub enum HidpiPolicy {
     /// Per connection, from the client's announced desktop scale factor
     /// (percent; the cell is filled by the server when a client connects).
     Auto(std::sync::Arc<std::sync::atomic::AtomicU32>),
+    /// Per session, from its size: see [`fit_scale`].
+    Fit,
 }
 
 impl HidpiPolicy {
@@ -53,7 +55,7 @@ impl HidpiPolicy {
     pub fn ui_scale(&self) -> u32 {
         match self {
             Self::Off => 1,
-            Self::On => 2,
+            Self::On | Self::Fit => 2,
             Self::Auto(scale) => {
                 if scale_wants_hidpi(scale.load(std::sync::atomic::Ordering::Relaxed)) {
                     2
@@ -61,6 +63,14 @@ impl HidpiPolicy {
                     1
                 }
             }
+        }
+    }
+
+    /// Session pixels per UI point for a `width`x`height`-pixel session.
+    pub fn scale_for(&self, width: u32, height: u32, phone: bool) -> f64 {
+        match self {
+            Self::Fit => fit_scale(width, height, phone),
+            _ => f64::from(self.ui_scale()),
         }
     }
 
@@ -77,6 +87,32 @@ impl HidpiPolicy {
         cell.store(factor, std::sync::atomic::Ordering::Relaxed);
         self.ui_scale() != before
     }
+}
+
+/// The smallest desktop, in points, that [`fit_scale`] leaves.
+const FIT_MIN_POINTS: (u32, u32) = (1440, 900);
+/// The widest framebuffer macOS runs at 2x on our panel ([`HIDPI_PANEL_WIDTH_MM`]).
+const FIT_MAX_BACKING_PX: f64 = 4096.0;
+
+/// The largest scale that leaves a desktop of at least [`FIT_MIN_POINTS`]. The
+/// display always draws at 2x, and the capture scales that down to the
+/// session's pixels, so a scale between 1 and 2 is still sharp. A wide session
+/// gets at least the scale that keeps its 2x framebuffer within what macOS
+/// scales, and a phone always 2x: at arm's length smaller text can't be read.
+pub fn fit_scale(width: u32, height: u32, phone: bool) -> f64 {
+    const STEPS: [f64; 5] = [2.0, 1.75, 1.5, 1.25, 1.0];
+    if phone {
+        return 2.0;
+    }
+    let (w, h) = (f64::from(width), f64::from(height));
+    let fits = |s: &f64| w / s >= f64::from(FIT_MIN_POINTS.0) && h / s >= f64::from(FIT_MIN_POINTS.1);
+    let wanted = STEPS.into_iter().find(|s| fits(s)).unwrap_or(1.0);
+    let least = 2.0 * w / FIT_MAX_BACKING_PX;
+    STEPS
+        .into_iter()
+        .rev()
+        .find(|s| *s >= wanted && *s >= least)
+        .unwrap_or(2.0)
 }
 
 /// Whether a client's desktop scale factor (percent) asks for a 2× display.
@@ -481,27 +517,25 @@ mod macos {
     static DETACH_REENABLE_FAILED: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
 
-    /// Display id of the HiDPI virtual display (0 = none). The capture path
-    /// needs the display's backing pixel size, and `CGDisplayCopyDisplayMode`
-    /// returns nothing for a virtual display, so the scale is recorded here
-    /// when the display is created. Process-global because there is at most
-    /// one macrdp virtual display per process.
-    static HIDPI_DISPLAY_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    /// Ids of the virtual displays running HiDPI. The capture path needs a
+    /// display's backing pixel size, and `CGDisplayCopyDisplayMode` returns
+    /// nothing for a virtual display, so the scale is recorded here when its
+    /// mode is set.
+    static HIDPI_DISPLAYS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 
-    /// Whether `display_id` is macrdp's virtual display running HiDPI (2×
-    /// pixels per point) via `--virtual-display-hidpi`.
+    fn hidpi_displays() -> std::sync::MutexGuard<'static, Vec<u32>> {
+        HIDPI_DISPLAYS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether `display_id` is one of macrdp's virtual displays running HiDPI
+    /// (2× pixels per point) via `--virtual-display-hidpi`.
     pub fn is_hidpi_virtual_display(display_id: u32) -> bool {
-        display_id != 0 && HIDPI_DISPLAY_ID.load(std::sync::atomic::Ordering::Relaxed) == display_id
+        hidpi_displays().contains(&display_id)
     }
 
     /// Drops `display_id` from the HiDPI registry (it was replaced).
     fn forget_scale(display_id: u32) {
-        let _ = HIDPI_DISPLAY_ID.compare_exchange(
-            display_id,
-            0,
-            std::sync::atomic::Ordering::Relaxed,
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        hidpi_displays().retain(|&id| id != display_id);
     }
 
     /// First argument that turns the binary into a one-shot helper: select
@@ -805,14 +839,14 @@ mod macos {
         size_pts: (f64, f64),
         /// Created HiDPI (`--virtual-display-hidpi`): every mode is applied
         /// with `hiDPI=1` and only the point size changes. Whether macOS
-        /// actually chose the scaled mode is recorded in `HIDPI_DISPLAY_ID`,
+        /// actually chose the scaled mode is recorded in `HIDPI_DISPLAYS`,
         /// which the capture path reads.
         hidpi: bool,
         /// Session pixels per UI point: 2 for a Retina client (the UI is laid
         /// out at half the session size), 1 for a 1x client (UI at the
         /// session size, captured down from the 2x backing). Always 1
         /// without `hidpi`.
-        ui_scale: u32,
+        ui_scale: f64,
         /// Framebuffer size in pixels the display was last asked for. Kept
         /// separately from `size_pts × ui_scale` because an odd pixel count
         /// can't be halved exactly.
@@ -824,8 +858,8 @@ mod macos {
     const SETTLE: Duration = Duration::from_millis(1000);
 
     /// Point size of the mode for a `px`-pixel session at `ui_scale`.
-    fn mode_points(px: u32, ui_scale: u32) -> u32 {
-        (px / ui_scale.max(1)).max(1)
+    fn mode_points(px: u32, ui_scale: f64) -> u32 {
+        ((f64::from(px) / ui_scale.max(1.0)) as u32).max(1)
     }
 
     /// What a mode request actually produced.
@@ -938,7 +972,7 @@ mod macos {
             height: u32,
             refresh_hz: u32,
             hidpi: bool,
-            ui_scale: u32,
+            ui_scale: f64,
         ) -> Result<Self> {
             let [stable, pid] =
                 super::serial_candidates(unsafe { libc::getuid() }, std::process::id());
@@ -969,11 +1003,11 @@ mod macos {
             height: u32,
             refresh_hz: u32,
             hidpi: bool,
-            ui_scale: u32,
+            ui_scale: f64,
             serial: u32,
             product: Option<u32>,
         ) -> Result<Self> {
-            let ui_scale = if hidpi { ui_scale.max(1) } else { 1 };
+            let ui_scale = if hidpi { ui_scale.max(1.0) } else { 1.0 };
             let (mode_w, mode_h) = (mode_points(width, ui_scale), mode_points(height, ui_scale));
             let handle = private_api::create(
                 mode_w,
@@ -1091,16 +1125,11 @@ mod macos {
             let scaled = self.hidpi
                 && points_w == mode_w
                 && self.pixel_width().is_none_or(|px| px == 2 * points_w);
+            forget_scale(self.display_id);
             if scaled {
-                HIDPI_DISPLAY_ID.store(self.display_id, std::sync::atomic::Ordering::Relaxed);
+                hidpi_displays().push(self.display_id);
                 return;
             }
-            let _ = HIDPI_DISPLAY_ID.compare_exchange(
-                self.display_id,
-                0,
-                std::sync::atomic::Ordering::Relaxed,
-                std::sync::atomic::Ordering::Relaxed,
-            );
             if self.hidpi && !one_to_one_by_choice {
                 tracing::warn!(
                     requested_points = ?(mode_w, self.size_pts.1),
@@ -1124,7 +1153,7 @@ mod macos {
         }
 
         /// Session pixels per UI point the display was last set to.
-        pub fn ui_scale(&self) -> u32 {
+        pub fn ui_scale(&self) -> f64 {
             self.ui_scale
         }
 
@@ -1263,8 +1292,8 @@ mod macos {
         /// visible. The display id is stable; the global-space origin can
         /// shift, so both cached values are refreshed. On a HiDPI display the
         /// mode is `width / ui_scale` points and stays HiDPI.
-        pub fn resize(&mut self, width: u32, height: u32, ui_scale: u32) -> Result<()> {
-            let ui_scale = if self.hidpi { ui_scale.max(1) } else { 1 };
+        pub fn resize(&mut self, width: u32, height: u32, ui_scale: f64) -> Result<()> {
+            let ui_scale = if self.hidpi { ui_scale.max(1.0) } else { 1.0 };
             let (mode_w, mode_h) = (mode_points(width, ui_scale), mode_points(height, ui_scale));
             // Until this succeeds the display is in no known mode (a failure
             // can leave it on a variant, or half-way through the steps
@@ -2892,7 +2921,7 @@ mod stub {
             _height: u32,
             _refresh_hz: u32,
             _hidpi: bool,
-            _ui_scale: u32,
+            _ui_scale: f64,
         ) -> Result<Self> {
             Err(anyhow!(
                 "virtual display is macOS-only — this binary was built for a \
@@ -2905,7 +2934,7 @@ mod stub {
             _height: u32,
             _refresh_hz: u32,
             _hidpi: bool,
-            _ui_scale: u32,
+            _ui_scale: f64,
             _serial: u32,
             _product: Option<u32>,
         ) -> Result<Self> {
@@ -2933,10 +2962,10 @@ mod stub {
         pub fn mode_px(&self) -> (u32, u32) {
             (0, 0)
         }
-        pub fn ui_scale(&self) -> u32 {
+        pub fn ui_scale(&self) -> f64 {
             1
         }
-        pub fn resize(&mut self, _width: u32, _height: u32, _ui_scale: u32) -> Result<()> {
+        pub fn resize(&mut self, _width: u32, _height: u32, _ui_scale: f64) -> Result<()> {
             Err(anyhow!("virtual display is macOS-only"))
         }
         pub fn reanchor_as_main(&mut self) -> Result<bool> {
@@ -3068,6 +3097,20 @@ mod tests {
     }
 
     #[test]
+    fn the_fitted_scale_leaves_a_usable_desktop() {
+        assert_eq!(fit_scale(2880, 1920, false), 2.0);
+        assert_eq!(fit_scale(3840, 2160, false), 2.0);
+        assert_eq!(fit_scale(2560, 1440, false), 1.5);
+        assert_eq!(fit_scale(2256, 1504, false), 1.5);
+        assert_eq!(fit_scale(1920, 1080, false), 1.0);
+        // The 2x framebuffer stays within what macOS scales.
+        assert_eq!(fit_scale(3440, 1440, false), 1.75);
+        // A small window can't be enlarged.
+        assert_eq!(fit_scale(1280, 720, false), 1.0);
+        assert_eq!(fit_scale(2556, 1179, true), 2.0);
+    }
+
+    #[test]
     fn a_mid_session_scale_change_switches_the_ui_scale() {
         use std::sync::{atomic::AtomicU32, Arc};
         let policy = HidpiPolicy::Auto(Arc::new(AtomicU32::new(200)));
@@ -3094,26 +3137,26 @@ mod tests {
     #[test]
     #[ignore = "creates a real virtual display"]
     fn hidpi_switching_live() {
-        let mut vd = VirtualDisplay::new(3456, 2170, 60, true, 2).unwrap();
+        let mut vd = VirtualDisplay::new(3456, 2170, 60, true, 2.0).unwrap();
         let id = vd.display_id();
         let state = |vd: &VirtualDisplay| (vd.size_pts(), is_hidpi_virtual_display(id));
         assert_eq!(state(&vd), ((1728.0, 1085.0), true), "created HiDPI");
         // Retina client at 3456x2168: 1728x1084 points.
-        vd.resize(3456, 2168, 2).unwrap();
+        vd.resize(3456, 2168, 2.0).unwrap();
         assert_eq!(state(&vd), ((1728.0, 1084.0), true), "2x client");
         // 1x client at 1728x1084: the same 1728x1084-point HiDPI mode,
         // captured at the session size. No scale switch.
-        vd.resize(1728, 1084, 1).unwrap();
+        vd.resize(1728, 1084, 1.0).unwrap();
         assert_eq!(state(&vd), ((1728.0, 1084.0), true), "1x client");
-        assert_eq!(vd.ui_scale(), 1);
+        assert_eq!(vd.ui_scale(), 1.0);
         // A live resize down and back up while staying HiDPI: the second
         // step is where the half-size variant can appear.
-        vd.resize(1728, 1084, 2).unwrap();
+        vd.resize(1728, 1084, 2.0).unwrap();
         assert_eq!(state(&vd), ((864.0, 542.0), true), "small HiDPI");
-        vd.resize(3456, 2168, 2).unwrap();
+        vd.resize(3456, 2168, 2.0).unwrap();
         assert_eq!(state(&vd), ((1728.0, 1084.0), true), "large HiDPI again");
         // A 1x client at another size.
-        vd.resize(1440, 900, 1).unwrap();
+        vd.resize(1440, 900, 1.0).unwrap();
         assert_eq!(state(&vd), ((1440.0, 900.0), true), "1x client at 1440x900");
     }
 
@@ -3142,9 +3185,9 @@ mod tests {
     #[test]
     #[ignore = "creates a real virtual display"]
     fn small_one_x_client_live() {
-        let mut vd = VirtualDisplay::new(3456, 2168, 60, true, 2).unwrap();
+        let mut vd = VirtualDisplay::new(3456, 2168, 60, true, 2.0).unwrap();
         let id = vd.display_id();
-        vd.resize(952, 510, 1).unwrap();
+        vd.resize(952, 510, 1.0).unwrap();
         eprintln!(
             "952x510 at 1x: points={:?} hidpi={}",
             vd.size_pts(),
@@ -3153,7 +3196,7 @@ mod tests {
         assert_eq!(vd.size_pts(), (952.0, 510.0), "1:1 at the session size");
         assert!(!is_hidpi_virtual_display(id));
         // Back to the Mac's own Retina session.
-        vd.resize(3456, 2168, 2).unwrap();
+        vd.resize(3456, 2168, 2.0).unwrap();
         assert_eq!(vd.size_pts(), (1728.0, 1084.0));
         assert!(is_hidpi_virtual_display(id));
     }
@@ -3172,7 +3215,7 @@ mod tests {
             .with_env_filter("info")
             .with_test_writer()
             .try_init();
-        let mut vd = VirtualDisplay::new(1920, 1080, 60, true, 2).unwrap();
+        let mut vd = VirtualDisplay::new(1920, 1080, 60, true, 2.0).unwrap();
         let id = vd.display_id();
         let mode = |id| {
             CGDisplay::new(id)
@@ -3184,7 +3227,7 @@ mod tests {
             mode(id),
             is_hidpi_virtual_display(id)
         );
-        vd.resize(1920, 1080, 1).unwrap();
+        vd.resize(1920, 1080, 1.0).unwrap();
         println!(
             "1x 1920x1080: {:?} hidpi={}",
             mode(id),
@@ -3194,7 +3237,7 @@ mod tests {
         // Whatever route took, the registry must match the real pixels.
         let px = mode(id).map(|m| m.2);
         assert_eq!(is_hidpi_virtual_display(id), px == Some(3840));
-        vd.resize(1920, 1080, 2).unwrap();
+        vd.resize(1920, 1080, 2.0).unwrap();
         println!(
             "2x 1920x1080: {:?} hidpi={}",
             mode(id),
@@ -3207,7 +3250,7 @@ mod tests {
             mode(id).map(|m| m.2) == Some(1920)
         );
         // Re-modes after that: a Retina client, then 1x at another size.
-        for (w, h, scale) in [(3456, 2168, 2), (1440, 900, 1), (1920, 1080, 1)] {
+        for (w, h, scale) in [(3456, 2168, 2.0), (1440, 900, 1.0), (1920, 1080, 1.0)] {
             vd.resize(w, h, scale).unwrap();
             println!(
                 "{w}x{h}@{scale}: {:?} points {:?} hidpi={}",
@@ -3215,11 +3258,12 @@ mod tests {
                 vd.size_pts(),
                 is_hidpi_virtual_display(id)
             );
-            assert_eq!(vd.size_pts().0 as u32, w / scale);
+            let points = (f64::from(w) / scale) as u32;
+            assert_eq!(vd.size_pts().0 as u32, points);
             let px = mode(id).map(|m| m.2);
             assert_eq!(
                 is_hidpi_virtual_display(id),
-                px == Some(u64::from(2 * (w / scale)))
+                px == Some(u64::from(2 * points))
             );
         }
     }
@@ -3344,13 +3388,13 @@ mod tests {
     fn stable_identity_is_reused_and_falls_back_live() {
         let pid = std::process::id();
         let stable = stable_serial(unsafe { libc::getuid() });
-        let first = VirtualDisplay::new(1280, 720, 60, false, 1).expect("first display");
+        let first = VirtualDisplay::new(1280, 720, 60, false, 1.0).expect("first display");
         assert_eq!(
             first.serial(),
             stable,
             "the first display takes the stable identity"
         );
-        let second = VirtualDisplay::new(1280, 720, 60, false, 1).expect("second display");
+        let second = VirtualDisplay::new(1280, 720, 60, false, 1.0).expect("second display");
         assert_eq!(
             second.serial(),
             pid,
@@ -3359,7 +3403,7 @@ mod tests {
         drop(second);
         drop(first);
         std::thread::sleep(std::time::Duration::from_secs(1));
-        let again = VirtualDisplay::new(1280, 720, 60, false, 1).expect("display after a restart");
+        let again = VirtualDisplay::new(1280, 720, 60, false, 1.0).expect("display after a restart");
         assert_eq!(again.serial(), stable, "the stable identity is free again");
     }
 

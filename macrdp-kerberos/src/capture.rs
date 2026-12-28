@@ -964,19 +964,6 @@ fn adopt_client_size(
     }
 }
 
-/// The UI scale for the main virtual display: the HiDPI policy's (2 for a
-/// Retina client under `VD_HIDPI=auto`), except 1 in a multi-monitor session.
-/// Multi-monitor arranges every display in points and treats a point as a
-/// pixel, and its extra displays are 1:1, so its main display is too. A HiDPI
-/// display keeps its HiDPI-ness; only its point size changes.
-pub(crate) fn session_ui_scale(multi_monitor: bool, policy: u32) -> u32 {
-    if multi_monitor {
-        1
-    } else {
-        policy
-    }
-}
-
 /// Clamp a client-requested size to `--max-client-size`, per dimension.
 ///
 /// The acceptor clamps the size it negotiates in Demand Active, but
@@ -1481,7 +1468,7 @@ impl CaptureDisplay {
         if layout.is_none() {
             self.sync_extra_displays(None);
         }
-        let served = self.sync_primary_display(primary_size);
+        let served = self.sync_primary_display(primary_size, layout.as_ref());
         if layout.is_some() {
             // With a layout the extra displays' arrangement also places the
             // main display (multi_monitor::ExtraDisplays::arrange).
@@ -1535,15 +1522,26 @@ impl CaptureDisplay {
     /// Keeps the main virtual display's mode in sync: the session size, or
     /// with `mode` (a multi-monitor session) the primary monitor's size.
     /// Returns the size to serve.
-    fn sync_primary_display(&mut self, mode: Option<(u16, u16)>) -> (u16, u16) {
+    fn sync_primary_display(
+        &mut self,
+        mode: Option<(u16, u16)>,
+        layout: Option<&crate::monitor_layout::Layout>,
+    ) -> (u16, u16) {
         let (width, height) = self.desktop_size.get();
         let Some(vd) = self.virtual_display.clone() else {
             return (width, height);
         };
         let mut vd = vd.lock().expect("virtual display mutex poisoned");
         self.resolve_virtual_display(&mut vd);
-        let ui_scale = session_ui_scale(mode.is_some(), self.vd_hidpi.ui_scale());
         let (mode_w, mode_h) = mode.unwrap_or((width, height));
+        let ui_scale = match layout {
+            Some(layout) => crate::multi_monitor::primary_scale(layout, &self.vd_hidpi),
+            None => self.vd_hidpi.scale_for(
+                u32::from(mode_w),
+                u32::from(mode_h),
+                crate::client_display::is_phone(),
+            ),
+        };
         // Compare in pixels: on a HiDPI vd the points are the session size
         // divided by the UI scale.
         if vd.mode_px() == (u32::from(mode_w), u32::from(mode_h)) && vd.ui_scale() == ui_scale {
@@ -1801,7 +1799,8 @@ impl CaptureDisplay {
             &ids,
             crate::client_display::frame_rate(self.fps, layout.desktop().0, layout.desktop().1),
             self.gfx.clone(),
-            self.cursor_scale * crate::client_display::pointer_scale(),
+            self.cursor_scale
+                * self.pointer_scale(layout.monitors()[layout.primary()].width),
             self.flush_frames,
             self.display_suppressed.clone(),
             self.desktop_size.clone(),
@@ -4494,14 +4493,6 @@ mod tests {
                 height: 8192
             })
         );
-    }
-
-    #[test]
-    fn a_multi_monitor_session_is_one_x() {
-        assert_eq!(session_ui_scale(false, 2), 2);
-        assert_eq!(session_ui_scale(false, 1), 1);
-        assert_eq!(session_ui_scale(true, 2), 1);
-        assert_eq!(session_ui_scale(true, 1), 1);
     }
 
     #[test]

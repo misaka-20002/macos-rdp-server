@@ -32,8 +32,8 @@ cd macrdp-kerberos && cargo build --release
 `macrdp-kerberos/packaging-kerberos/make-app.sh` builds, signs and installs
 `/Applications/macOS RDP Server.app`, **replacing the installed one**; `STAGE_ONLY=1` only builds and signs.
 It needs Xcode and a paid Apple Developer account's signing certificate, because the app contains a passkey
-provider and a driver for a virtual security key (`--security-key`, tested with Windows Hello in Safari and Edge); `PASSKEYS=0` leaves
-both out.
+provider, a driver for a virtual security key (`--security-key`, tested with Windows Hello in Safari and Edge) and a
+camera extension; `PASSKEYS=0` leaves them out.
 
 `macrdp-kerberos/packaging-kerberos/start.sh` restarts the installed app. It reads the keytab and the TLS
 certificate from `~/Library/Application Support/macOS RDP Server/` (`macrdp.keytab` and `cert/`).
@@ -44,9 +44,16 @@ With `--client-display`, which `start.sh` uses, the client decides the frame rat
 does not carry a refresh rate, so to state one add `alternate shell:s:fps=144` to the `.rdp` file; without it
 the rate is what the Mac's display and encoder allow at the client's resolution.
 
-`start.sh` also gives the session a virtual display of its own, at the client's resolution and 2x scaling. While a
+`start.sh` also gives the session a virtual display of its own, at the client's resolution, with the largest
+scaling (up to 2x) that leaves room for 1440x900 points, on each of the client's monitors. While a
 client is connected it is the main display, with the menu bar and the Dock; the Mac's own screen stays on. With
 `--client-display` it runs at the refresh rate of the Mac's display.
+
+It also accepts the client's drives, camera and microphone, which the client has to offer (`drivestoredirect:s:*`,
+`camerastoredirect:s:*` and `audiocapturemode:i:1` in the `.rdp` file). macOS asks to allow the camera extension
+once. The microphone needs a Core Audio plug-in, installed once with an administrator's password by
+`/Applications/macOS RDP Server.app/Contents/Resources/install-audio-plugin.sh` (`--uninstall` removes it). While a
+client's microphone is in use, other accounts on the Mac can read its sound.
 
 **The keytab is as good as a password. Never commit it.**
 

@@ -23,11 +23,11 @@ fn main() {
         .file("src/usb_redirect/usb_spike.m")
         .flag("-fobjc-arc")
         .compile("macrdp_usb_spike");
-    println!("cargo:rerun-if-changed=src/security_key/driver.m");
+    println!("cargo:rerun-if-changed=src/system_extension/request.m");
     cc::Build::new()
-        .file("src/security_key/driver.m")
+        .file("src/system_extension/request.m")
         .flag("-fobjc-arc")
-        .compile("macrdp_security_key_driver");
+        .compile("macrdp_system_extension");
     println!("cargo:rustc-link-lib=framework=SystemExtensions");
     println!("cargo:rustc-link-lib=framework=IOUSBHost");
     println!("cargo:rustc-link-lib=framework=Foundation");

@@ -64,6 +64,7 @@ mod security_key;
 mod shield;
 mod stats;
 mod switcher_hud;
+mod system_extension;
 mod tcp_drop;
 #[cfg(any(target_os = "macos", test))]
 mod ui_language;
@@ -389,8 +390,9 @@ struct Args {
     /// EXPERIMENTAL, IN PROGRESS: serve one remote monitor per client monitor
     /// (mstsc "Use all my monitors"). The virtual display serves the client's
     /// primary monitor and macrdp adds one virtual display per other monitor,
-    /// arranged like the client's. Requires --virtual-display; not yet with
-    /// --virtual-display-hidpi, the headless modes (--capture-primary,
+    /// arranged like the client's, and each scaled to fit with
+    /// --virtual-display-hidpi=fit. Requires --virtual-display; not yet with
+    /// the headless modes (--capture-primary,
     /// --detach-primary, --shield-primary, --make-primary) or
     /// --no-client-resolution. Each monitor gets its own capture and H.264
     /// surface. Not yet: live layout changes, blank recovery. Config:
@@ -1649,6 +1651,8 @@ enum VdHidpiArg {
     On,
     /// HiDPI only for a client that announces a 2× desktop scale factor.
     Auto,
+    /// The largest scale (2 to 1, in quarters) that leaves a desktop of at least 1440x900 points.
+    Fit,
 }
 
 /// Expiry classification for an operator-supplied cert. Pure (testable) split
@@ -4129,6 +4133,7 @@ async fn async_main() -> Result<()> {
     let vd_hidpi = match args.virtual_display_hidpi {
         None => virtual_display::HidpiPolicy::Off,
         Some(VdHidpiArg::On) => virtual_display::HidpiPolicy::On,
+        Some(VdHidpiArg::Fit) => virtual_display::HidpiPolicy::Fit,
         Some(VdHidpiArg::Auto) => virtual_display::HidpiPolicy::Auto(client_scale_factor.clone()),
     };
     let virtual_display: Option<Arc<std::sync::Mutex<virtual_display::VirtualDisplay>>> =
@@ -4174,7 +4179,7 @@ async fn async_main() -> Result<()> {
                         u32::from(h),
                         rate,
                         vd_hidpi.capable(),
-                        if vd_hidpi.capable() { 2 } else { 1 },
+                        vd_hidpi.scale_for(u32::from(w), u32::from(h), false),
                     )
                 };
                 at(vd_rate).or_else(|e| {
@@ -4738,8 +4743,11 @@ async fn async_main() -> Result<()> {
         active_monitors: active_monitors.clone(),
         extra_displays: args.multi_monitor.then(|| {
             Arc::new(std::sync::Mutex::new(
-                multi_monitor::ExtraDisplays::default()
-                    .with_main_while_connected(args.main_display_while_connected),
+                multi_monitor::ExtraDisplays::new(
+                    args.main_display_while_connected,
+                    vd_hidpi.clone(),
+                    client_display::virtual_display_rate(args.client_display),
+                ),
             ))
         }),
         main_display_while_connected: args.main_display_while_connected,
@@ -4835,6 +4843,8 @@ async fn async_main() -> Result<()> {
     // inert when the flag is off.
     let camera_factory: Option<Box<dyn ironrdp_server::RdCameraServerFactory>> =
         if args.enable_camera_redirection {
+            // Only our own app carries the extension; with macrdp's it is the controller's.
+            system_extension::install(system_extension::Extension::Camera);
             Some(Box::new(camera::MacCamera::new()))
         } else {
             None

@@ -107,20 +107,20 @@ impl Relayout {
             .virtual_display
             .lock()
             .map_err(|_| anyhow!("virtual display mutex poisoned"))?;
-        let p = layout.monitors()[layout.primary()];
-        let size = (u32::from(p.width), u32::from(p.height));
-        // At UI scale 1 (see capture::session_ui_scale): a HiDPI main display
-        // last used at 2x for a one-monitor client has the same pixels at a
-        // different scale.
-        let ui_scale = crate::capture::session_ui_scale(true, vd.ui_scale());
-        if vd.mode_px() != size || vd.ui_scale() != ui_scale {
-            vd.resize(size.0, size.1, ui_scale)
-                .context("re-moding the main display")?;
-        }
         let mut extras = self
             .extra_displays
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let p = layout.monitors()[layout.primary()];
+        let size = (u32::from(p.width), u32::from(p.height));
+        // At its own UI scale (see multi_monitor::arrangement): a HiDPI main display
+        // last used at 2x for a one-monitor client has the same pixels at a
+        // different scale.
+        let ui_scale = crate::multi_monitor::primary_scale(layout, extras.policy());
+        if vd.mode_px() != size || vd.ui_scale() != ui_scale {
+            vd.resize(size.0, size.1, ui_scale)
+                .context("re-moding the main display")?;
+        }
         extras.sync(layout, &mut vd)?;
         let ids = display_ids(layout, vd.display_id(), &extras.ids());
         if ids.len() != layout.monitors().len() {

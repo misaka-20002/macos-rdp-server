@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+	<key>CFBundleDisplayName</key><string>macOS RDP Server Camera</string>
+	<key>CFBundlePackageType</key><string>SYSX</string>
+	<key>NSSystemExtensionUsageDescription</key>
+	<string>Shows the remote computer's camera to this Mac as a camera.</string>
+	<key>CMIOExtension</key><dict>
+		<key>CMIOExtensionMachServiceName</key><string>$(DEVELOPMENT_TEAM).$(APP_ID)</string>
+	</dict>
+</dict></plist>

@@ -1,0 +1,14 @@
+// !$*UTF8*$!
+{ archiveVersion = 1; classes = {}; objectVersion = 60; rootObject = C00000000000000000000001; objects = {
+C00000000000000000000020 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../../gui/Sources/macrdpcamera/main.swift"; sourceTree = "<group>"; };
+C00000000000000000000040 = {isa = PBXBuildFile; fileRef = C00000000000000000000020; };
+C00000000000000000000001 = {isa = PBXProject; buildConfigurationList = C00000000000000000000003; compatibilityVersion = "Xcode 15.0"; mainGroup = C00000000000000000000002; targets = (C00000000000000000000010); };
+C00000000000000000000002 = {isa = PBXGroup; children = (C00000000000000000000020, C00000000000000000000012); sourceTree = "<group>"; };
+C00000000000000000000012 = {isa = PBXFileReference; explicitFileType = "wrapper.system-extension"; path = CameraExtension.systemextension; sourceTree = BUILT_PRODUCTS_DIR; };
+C00000000000000000000015 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (C00000000000000000000040); runOnlyForDeploymentPostprocessing = 0; };
+C00000000000000000000010 = {isa = PBXNativeTarget; name = CameraExtension; productName = CameraExtension; productType = "com.apple.product-type.system-extension"; productReference = C00000000000000000000012; buildPhases = (C00000000000000000000015); buildRules = (); dependencies = (); buildConfigurationList = C00000000000000000000004; };
+C00000000000000000000003 = {isa = XCConfigurationList; buildConfigurations = (C00000000000000000000005); defaultConfigurationName = Release; };
+C00000000000000000000004 = {isa = XCConfigurationList; buildConfigurations = (C00000000000000000000006); defaultConfigurationName = Release; };
+C00000000000000000000005 = {isa = XCBuildConfiguration; name = Release; buildSettings = {ALWAYS_SEARCH_USER_PATHS = NO; }; };
+C00000000000000000000006 = {isa = XCBuildConfiguration; name = Release; buildSettings = {SDKROOT = macosx; MACOSX_DEPLOYMENT_TARGET = 13.0; SWIFT_VERSION = 5.0; PRODUCT_NAME = "$(PRODUCT_BUNDLE_IDENTIFIER)"; PRODUCT_MODULE_NAME = CameraExtension; PRODUCT_BUNDLE_IDENTIFIER = "$(APP_ID).camera"; CODE_SIGN_STYLE = Automatic; CODE_SIGN_IDENTITY = "Apple Development"; CODE_SIGN_ENTITLEMENTS = Camera.entitlements; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_FILE = Info.plist; ENABLE_HARDENED_RUNTIME = YES; SKIP_INSTALL = YES; }; };
+}; }

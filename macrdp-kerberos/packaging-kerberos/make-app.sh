@@ -4,7 +4,7 @@
 # (Developer ID if there is one, else Apple Development). The signature names the bundle ID and the team, not
 # the certificate, so macOS keeps the permissions across rebuilds and across certificates of the same team.
 # STAGE_ONLY=1 builds and signs without installing. PASSKEYS=0 leaves out the passkey provider and the
-# virtual security key driver, which need Xcode and a paid developer account.
+# virtual security key driver and the camera extension, which need Xcode and a paid developer account.
 #   [SKIP_BUILD=1] [STAGE_ONLY=1] [APP_DIR=/Applications] [BUNDLE_ID=…] [CODESIGN_IDENTITY=…] packaging-kerberos/make-app.sh
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -54,7 +54,12 @@ if [ "${PASSKEYS:-1}" = 1 ]; then
     DRIVER="$("$ROOT/packaging-kerberos/security-key-driver/build.sh" "$TEAM" "$ID")"
     mkdir -p "$STAGE/Contents/Library/SystemExtensions"
     cp -R "$DRIVER" "$STAGE/Contents/Library/SystemExtensions/"
+    CAMERA="$("$ROOT/packaging-kerberos/camera-extension/build.sh" "$TEAM" "$ID")"
+    cp -R "$CAMERA" "$STAGE/Contents/Library/SystemExtensions/"
 fi
+# The microphone is a Core Audio plug-in: Contents/Resources/install-audio-plugin.sh puts it in /Library.
+CODESIGN_IDENTITY="$IDENTITY" "$ROOT/packaging/make-audio-plugin.sh" >&2
+cp -R "$ROOT/target/macrdp-mic.driver" "$ROOT/packaging/install-audio-plugin.sh" "$STAGE/Contents/Resources/"
 codesign --force --timestamp=none -s "$IDENTITY" ${ENTITLEMENTS[@]+"${ENTITLEMENTS[@]}"} \
     -r="designated => anchor apple generic and identifier \"$ID\" and certificate leaf[subject.OU] = \"$TEAM\"" "$STAGE"
 codesign --verify --deep --strict "$STAGE"
