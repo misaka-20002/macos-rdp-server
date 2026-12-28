@@ -7,4 +7,4 @@ BIND="${BIND:-$(ipconfig getifaddr "$(route -n get default | awk '/interface:/{p
 pkill -f '^/Applications/macOS RDP Server.app/Contents/MacOS/macrdp'; sleep 2
 open --env MACRDP_BLANK_RECOVERY=0 --env RUST_LOG="${MACRDP_LOG:-info,sspi=info,ironrdp_acceptor::connection=debug}" \
     -a '/Applications/macOS RDP Server.app' --args --bind "$BIND" \
-    --kerberos-keytab "$D/macrdp.keytab" --cert-dir "$D/cert" --bitrate 20 --client-display --capture-nv12 --map-ctrl-to-cmd --windows-shortcuts --webauthn "$@"
+    --kerberos-keytab "$D/macrdp.keytab" --cert-dir "$D/cert" --bitrate 20 --client-display --capture-nv12 --map-ctrl-to-cmd --windows-shortcuts --webauthn --security-key "$@"
