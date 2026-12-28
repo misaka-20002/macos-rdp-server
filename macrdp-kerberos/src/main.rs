@@ -60,6 +60,7 @@ mod relay_limit;
 mod relay_socket;
 #[cfg(target_os = "macos")]
 mod runloop_thread;
+mod security_key;
 mod shield;
 mod stats;
 mod switcher_hud;
@@ -982,6 +983,12 @@ struct Args {
     /// packaging-kerberos/edge-extension. Off by default. macOS-only.
     #[arg(long = "webauthn")]
     webauthn: bool,
+
+    /// Also show the client's authenticator to macOS as a USB security key, so
+    /// that any browser or app can use it. Needs --webauthn, and an app signed
+    /// with Apple's HID Virtual Device entitlement. Off by default. macOS-only.
+    #[arg(long = "security-key", requires = "webauthn")]
+    security_key: bool,
 
     /// Bundle ids (comma-separated) where --map-ctrl-to-cmd is suppressed, in
     /// addition to the built-in terminal list. Use this for apps with an embedded
@@ -5124,6 +5131,9 @@ async fn async_main() -> Result<()> {
     };
 
     if let (Some(bridge), Some(path)) = (webauthn_bridge, webauthn::socket_path()) {
+        if args.security_key {
+            tokio::spawn(security_key::run(bridge.clone()));
+        }
         tokio::spawn(bridge.serve(server.event_sender().clone(), path));
     }
 

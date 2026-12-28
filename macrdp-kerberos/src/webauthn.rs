@@ -578,6 +578,16 @@ pub struct Bridge {
     runtime: tokio::runtime::Handle,
 }
 
+/// Why the client gave no result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    /// No session, or the client never answered.
+    Gone,
+    Canceled,
+    /// The client's HRESULT.
+    Client(u32),
+}
+
 /// Closes an RPC's channel when the RPC ends or is dropped.
 struct OpenChannel {
     events: mpsc::UnboundedSender<ServerEvent>,
@@ -689,18 +699,20 @@ impl Bridge {
         });
     }
 
-    async fn ceremony(
+    /// Follows whether a client with WebAuthn is connected.
+    pub(crate) fn active(&self) -> watch::Receiver<bool> {
+        self.active.subscribe()
+    }
+
+    /// Sends one request to the client, and closes the client's prompt if
+    /// `canceled` fires. `cancellation_id` is the one in the request.
+    pub(crate) async fn ask(
         &self,
-        create: bool,
-        options: &Value,
+        request: RdpewaWebAuthnRequest,
+        cancellation_id: [u8; 16],
+        wait: Duration,
         canceled: oneshot::Receiver<()>,
-    ) -> Result<Value, DomError> {
-        let cancellation_id = random_id();
-        let (request, ceremony) =
-            build_request(create, options, cancellation_id, random_id()).map_err(invalid)?;
-        // Later than the client's own limit, so that normally it reports.
-        let wait = Duration::from_millis(timeout_ms(options) + 5_000);
-        tracing::info!(create, rp_id = ?request.rp_id, "WebAuthn: asking the client");
+    ) -> Result<WebAuthnResponsePayload, Refusal> {
         let rpc = self.rpc(wait, move |done| RdpewaServerRpc::webauthn(request, done));
         tokio::pin!(rpc);
         let answer = tokio::select! {
@@ -713,13 +725,29 @@ impl Bridge {
                 .await;
                 // Let the client close its prompt and answer before the channel goes.
                 let _ = tokio::time::timeout(PROBE_TIMEOUT, &mut rpc).await;
-                return Err(dom("AbortError", "canceled"));
+                return Err(Refusal::Canceled);
             }
         };
-        let result = match answer {
-            None => Err(dom("NotAllowedError", "the remote client did not answer")),
-            Some(Err(hresult)) => Err(hresult_error(hresult)),
-            Some(Ok(reply)) => build_credential(&ceremony, &reply),
+        answer.ok_or(Refusal::Gone)?.map_err(Refusal::Client)
+    }
+
+    async fn ceremony(
+        &self,
+        create: bool,
+        options: &Value,
+        canceled: oneshot::Receiver<()>,
+    ) -> Result<Value, DomError> {
+        let cancellation_id = random_id();
+        let (request, ceremony) =
+            build_request(create, options, cancellation_id, random_id()).map_err(invalid)?;
+        // Later than the client's own limit, so that normally it reports.
+        let wait = Duration::from_millis(timeout_ms(options) + 5_000);
+        tracing::info!(create, rp_id = ?request.rp_id, "WebAuthn: asking the client");
+        let result = match self.ask(request, cancellation_id, wait, canceled).await {
+            Ok(reply) => build_credential(&ceremony, &reply),
+            Err(Refusal::Canceled) => return Err(dom("AbortError", "canceled")),
+            Err(Refusal::Gone) => Err(dom("NotAllowedError", "the remote client did not answer")),
+            Err(Refusal::Client(hresult)) => Err(hresult_error(hresult)),
         };
         match &result {
             Ok(_) => tracing::info!(create, "WebAuthn: the client answered"),
@@ -833,7 +861,7 @@ impl Bridge {
     }
 }
 
-fn random_id() -> [u8; 16] {
+pub(crate) fn random_id() -> [u8; 16] {
     let mut id = [0; 16];
     getrandom::getrandom(&mut id).expect("the system has random numbers");
     id
@@ -967,3 +995,6 @@ async fn send_native(
 #[cfg(test)]
 #[path = "webauthn_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::client as test_client;

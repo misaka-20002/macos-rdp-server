@@ -69,7 +69,11 @@ fn fake_client(request: &[u8]) -> Vec<u8> {
     let body = request.webauthn_body().unwrap();
     let ctap = decode_all(&body.ctap_cbor).unwrap().into_map().unwrap();
     let rp_id = request.rp_id.unwrap();
-    let hash = CborValue::Bytes(Sha256::digest(request.client_data_json.unwrap()).to_vec());
+    // A security key's request has the hash alone.
+    let hash = match request.client_data_json {
+        Some(json) => CborValue::Bytes(Sha256::digest(json).to_vec()),
+        None => CborValue::Bytes(vec![7; 32]),
+    };
     let answer = if body.subcommand == WebAuthnSubcommand::MakeCredential {
         assert_eq!(ctap[&CborKey::Int(1)], hash);
         cbor_map(vec![
@@ -188,6 +192,16 @@ async fn session(
     let (read, write) = sock.into_split();
     let read = tokio::io::BufReader::new(read).lines();
     (bridge, Browser { read, write }, log)
+}
+
+/// A bridge to a fake client, and what the client was asked.
+pub(crate) fn client(answer: bool) -> (Bridge, Arc<std::sync::Mutex<Vec<String>>>) {
+    let (events, rx) = mpsc::unbounded_channel();
+    let log = Arc::default();
+    tokio::spawn(fake_session(rx, answer, Arc::clone(&log)));
+    let bridge = Bridge::new();
+    bridge.events.set(events).unwrap();
+    (bridge, log)
 }
 
 #[test]
