@@ -24,7 +24,8 @@ cd macrdp-kerberos && cargo build --release
 
 `macrdp-kerberos/packaging-kerberos/make-app.sh` builds, signs and installs
 `/Applications/macOS RDP Server.app`, **replacing the installed one**; `STAGE_ONLY=1` only builds and signs.
-It needs a code signing certificate named `macrdp Kerberos local signing` in the login keychain.
+It needs Xcode and a paid Apple Developer account's signing certificate, because the app contains a passkey
+provider; `PASSKEYS=0` leaves the provider out.
 
 `macrdp-kerberos/packaging-kerberos/start.sh` restarts the installed app. It reads the keytab and the TLS
 certificate from `~/Library/Application Support/macOS RDP Server/` (`macrdp.keytab` and `cert/`).
