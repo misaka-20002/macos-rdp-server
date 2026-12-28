@@ -4,7 +4,8 @@
 //! Hello's stay on their computer. A security key's don't have to be backed up,
 //! so this shows macOS a FIDO2 key while a client with WebAuthn is connected:
 //! CTAPHID and CTAP2 on the Mac's side, `webauthn::Bridge` on the client's. The
-//! device itself is in `device.rs`.
+//! device itself comes from the app's driver (`driver.rs`), or without it from
+//! `device.rs`, which needs an entitlement that only Apple can grant.
 //!
 //! The key holds nothing. Each request opens the client's own prompt, and what
 //! it can't pass on (PIN, reset, extensions) it doesn't offer.
@@ -24,6 +25,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::webauthn::{random_id, Bridge, Refusal};
 
 mod device;
+mod driver;
 
 const REPORT: usize = 64;
 type Report = [u8; REPORT];
@@ -480,25 +482,59 @@ fn refusal_status(refusal: Refusal) -> u8 {
 
 /// Plugs the key in while a client with WebAuthn is connected.
 pub async fn run(bridge: Bridge) {
+    let has_driver = driver::install();
     let mut active = bridge.active();
+    let mut warned = false;
     loop {
         if active.wait_for(|active| *active).await.is_err() {
             return;
         }
         let (reports, incoming) = mpsc::unbounded_channel();
-        let Some(device) = device::Device::new(reports) else {
-            tracing::warn!(
-                "security key: macOS refused the virtual device. The app must be signed with \
-                 the com.apple.developer.hid.virtual.device entitlement, which Apple grants"
-            );
-            return;
+        let Some(key) = Key::new(reports) else {
+            if !std::mem::replace(&mut warned, true) {
+                tracing::warn!(
+                    has_driver,
+                    "security key: not available yet. The app needs its driver allowed in System \
+                     Settings, or Apple's com.apple.developer.hid.virtual.device entitlement"
+                );
+            }
+            if !has_driver {
+                return;
+            }
+            // The user may be allowing the driver right now.
+            tokio::time::sleep(DRIVER_RETRY).await;
+            continue;
         };
         tracing::info!("security key: connected to macOS");
         tokio::select! {
-            () = serve(bridge.clone(), incoming, |report| device.send(report)) => {}
+            () = serve(bridge.clone(), incoming, |report| key.send(report)) => {}
             _ = active.wait_for(|active| !*active) => {}
         }
         tracing::info!("security key: removed from macOS");
+    }
+}
+
+/// How often to look for a driver that isn't there yet.
+const DRIVER_RETRY: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The key as macOS sees it, from whichever way this app may use.
+enum Key {
+    Driver(driver::Device),
+    Hid(device::Device),
+}
+
+impl Key {
+    fn new(reports: mpsc::UnboundedSender<Report>) -> Option<Self> {
+        driver::Device::new(reports.clone())
+            .map(Self::Driver)
+            .or_else(|| device::Device::new(reports).map(Self::Hid))
+    }
+
+    fn send(&self, report: &Report) {
+        match self {
+            Self::Driver(key) => key.send(report),
+            Self::Hid(key) => key.send(report),
+        }
     }
 }
 

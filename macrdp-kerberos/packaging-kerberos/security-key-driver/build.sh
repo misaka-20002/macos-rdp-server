@@ -1,0 +1,18 @@
+#!/bin/bash
+# Build the virtual security key driver that make-app.sh puts inside "macOS RDP Server.app", and print its path.
+# Xcode registers its App ID in the developer account when needed. The entitlements are the development ones,
+# which Apple grants to every paid account, so the driver only runs on Macs registered in that account.
+#   build.sh <Apple team ID> <app's bundle ID>
+set -euo pipefail
+cd "$(dirname "$0")"
+OUT="$(cd ../.. && pwd)/target/security-key-driver"
+# macOS replaces an installed driver when its version differs, which can need a restart, so the version changes
+# only with the sources. Drivers allow at most 4, 2 and 2 digits.
+SUM="$(cat ./*.iig ./*.cpp Info.plist Driver.entitlements | cksum | awk '{printf "%08d", $1 % 100000000}')"
+VERSION="$((10#${SUM:0:4} + 1)).$((10#${SUM:4:2})).$((10#${SUM:6:2}))"
+DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}" xcodebuild -quiet \
+    -project SecurityKeyDriver.xcodeproj -target SecurityKeyDriver -configuration Release \
+    -allowProvisioningUpdates -allowProvisioningDeviceRegistration \
+    SYMROOT="$OUT" OBJROOT="$OUT/obj" DEVELOPMENT_TEAM="$1" APP_ID="$2" \
+    MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$VERSION" build >&2
+echo "$OUT/Release-driverkit/$2.security-key.dext"

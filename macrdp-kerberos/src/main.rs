@@ -985,8 +985,9 @@ struct Args {
     webauthn: bool,
 
     /// Also show the client's authenticator to macOS as a USB security key, so
-    /// that any browser or app can use it. Needs --webauthn, and an app signed
-    /// with Apple's HID Virtual Device entitlement. Off by default. macOS-only.
+    /// that any browser or app can use it. Needs --webauthn, and the app's own
+    /// driver, which you allow once in System Settings (see
+    /// packaging-kerberos/security-key-driver). Off by default. macOS-only.
     #[arg(long = "security-key", requires = "webauthn")]
     security_key: bool,
 

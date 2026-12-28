@@ -3,7 +3,8 @@
 # and from the program that starts it. Signed with the Apple developer certificate in the login keychain
 # (Developer ID if there is one, else Apple Development). The signature names the bundle ID and the team, not
 # the certificate, so macOS keeps the permissions across rebuilds and across certificates of the same team.
-# STAGE_ONLY=1 builds and signs without installing. PASSKEYS=0 leaves out the passkey provider, which needs Xcode.
+# STAGE_ONLY=1 builds and signs without installing. PASSKEYS=0 leaves out the passkey provider and the
+# virtual security key driver, which need Xcode and a paid developer account.
 #   [SKIP_BUILD=1] [STAGE_ONLY=1] [APP_DIR=/Applications] [BUNDLE_ID=…] [CODESIGN_IDENTITY=…] packaging-kerberos/make-app.sh
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -44,11 +45,15 @@ if [ "${PASSKEYS:-1}" = 1 ]; then
     mkdir -p "$STAGE/Contents/PlugIns"
     cp -R "$STUB/Contents/PlugIns/PasskeyProvider.appex" "$STAGE/Contents/PlugIns/"
     cp "$STUB/Contents/embedded.provisionprofile" "$STAGE/Contents/"
+    rm -f "$ROOT/target/passkeys/app.entitlements" # codesign adds to an existing file
     codesign -d --entitlements "$ROOT/target/passkeys/app.entitlements" --xml "$STUB" 2>/dev/null
     ENTITLEMENTS=(--entitlements "$ROOT/target/passkeys/app.entitlements")
     # Or macOS registers the stub's copy of the provider as well.
     pluginkit -r "$STUB/Contents/PlugIns/PasskeyProvider.appex" 2>/dev/null || true
     rm -rf "$STUB" "$(dirname "$STUB")/PasskeyProvider.appex"
+    DRIVER="$("$ROOT/packaging-kerberos/security-key-driver/build.sh" "$TEAM" "$ID")"
+    mkdir -p "$STAGE/Contents/Library/SystemExtensions"
+    cp -R "$DRIVER" "$STAGE/Contents/Library/SystemExtensions/"
 fi
 codesign --force --timestamp=none -s "$IDENTITY" ${ENTITLEMENTS[@]+"${ENTITLEMENTS[@]}"} \
     -r="designated => anchor apple generic and identifier \"$ID\" and certificate leaf[subject.OU] = \"$TEAM\"" "$STAGE"
