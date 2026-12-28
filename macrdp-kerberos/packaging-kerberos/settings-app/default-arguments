@@ -11,6 +11,7 @@
 --virtual-display-hidpi=fit
 --main-display-while-connected
 --multi-monitor
+--touch
 --enable-drive-redirection
 --enable-camera-redirection
 --enable-microphone-redirection

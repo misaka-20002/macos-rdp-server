@@ -4,13 +4,11 @@
 //! Hello's stay on their computer. A security key's don't have to be backed up,
 //! so this shows macOS a FIDO2 key while a client with WebAuthn is connected:
 //! CTAPHID and CTAP2 on the Mac's side, `webauthn::Bridge` on the client's. The
-//! device itself comes from the app's driver (`driver.rs`), or without it from
-//! `device.rs`, which needs an entitlement that only Apple can grant.
+//! device itself comes from `virtual_hid`.
 //!
 //! The key holds nothing. Each request opens the client's own prompt, and what
 //! it can't pass on (PIN, reset, extensions) it doesn't offer.
 
-use crate::system_extension::{install, Extension};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -23,10 +21,8 @@ use ironrdp_rdpewa::{
 };
 use tokio::sync::{mpsc, oneshot};
 
+use crate::virtual_hid::{Description, Device};
 use crate::webauthn::{random_id, Bridge, Refusal};
-
-mod device;
-mod driver;
 
 const REPORT: usize = 64;
 type Report = [u8; REPORT];
@@ -481,9 +477,37 @@ fn refusal_status(refusal: Refusal) -> u8 {
     }
 }
 
+/// One report each way, on the FIDO usage page.
+const DESCRIPTOR: [u8; 34] = [
+    0x06, 0xD0, 0xF1, // usage page: FIDO alliance
+    0x09, 0x01, // usage: authenticator
+    0xA1, 0x01, // collection: application
+    0x09, 0x20, 0x15, 0x00, 0x26, 0xFF, 0x00, // data in, 0 to 255
+    0x75, 0x08, 0x95, 0x40, 0x81, 0x02, // 64 bytes
+    0x09, 0x21, 0x15, 0x00, 0x26, 0xFF, 0x00, // data out, 0 to 255
+    0x75, 0x08, 0x95, 0x40, 0x91, 0x02, // 64 bytes
+    0xC0,
+];
+
+fn plug_in(reports: mpsc::UnboundedSender<Report>) -> Option<Device> {
+    let description = Description {
+        name: "Remote client's authenticator",
+        product: 0x0001,
+        report_descriptor: &DESCRIPTOR,
+        usage: (0xF1D0, 0x01),
+        display_uuid: None,
+    };
+    Device::new(&description, move |report| match report.try_into() {
+        Ok(report) => drop(reports.send(report)),
+        Err(_) => tracing::debug!(
+            length = report.len(),
+            "security key: a report of another size"
+        ),
+    })
+}
+
 /// Plugs the key in while a client with WebAuthn is connected.
 pub async fn run(bridge: Bridge) {
-    let has_driver = install(Extension::SecurityKey);
     let mut active = bridge.active();
     let mut warned = false;
     loop {
@@ -491,19 +515,15 @@ pub async fn run(bridge: Bridge) {
             return;
         }
         let (reports, incoming) = mpsc::unbounded_channel();
-        let Some(key) = Key::new(reports) else {
+        let Some(key) = plug_in(reports) else {
             if !std::mem::replace(&mut warned, true) {
                 tracing::warn!(
-                    has_driver,
-                    "security key: not available yet. The app needs its driver allowed in System \
-                     Settings, or Apple's com.apple.developer.hid.virtual.device entitlement"
+                    "security key: macOS refused it. The app needs the \
+                     com.apple.developer.hid.virtual.device entitlement and Accessibility"
                 );
             }
-            if !has_driver {
-                return;
-            }
-            // The user may be allowing the driver right now.
-            tokio::time::sleep(DRIVER_RETRY).await;
+            // The user may be allowing Accessibility right now.
+            tokio::time::sleep(RETRY).await;
             continue;
         };
         tracing::info!("security key: connected to macOS");
@@ -515,29 +535,7 @@ pub async fn run(bridge: Bridge) {
     }
 }
 
-/// How often to look for a driver that isn't there yet.
-const DRIVER_RETRY: std::time::Duration = std::time::Duration::from_secs(3);
-
-/// The key as macOS sees it, from whichever way this app may use.
-enum Key {
-    Driver(driver::Device),
-    Hid(device::Device),
-}
-
-impl Key {
-    fn new(reports: mpsc::UnboundedSender<Report>) -> Option<Self> {
-        driver::Device::new(reports.clone())
-            .map(Self::Driver)
-            .or_else(|| device::Device::new(reports).map(Self::Hid))
-    }
-
-    fn send(&self, report: &Report) {
-        match self {
-            Self::Driver(key) => key.send(report),
-            Self::Hid(key) => key.send(report),
-        }
-    }
-}
+const RETRY: Duration = Duration::from_secs(30);
 
 #[cfg(test)]
 #[path = "tests.rs"]

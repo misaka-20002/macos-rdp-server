@@ -283,6 +283,12 @@ struct SettingsView: View {
             if PlugIn.included {
                 flag("--enable-camera-redirection", L("摄像头", "Camera")).disabled(server.managed.contains("Camera"))
                 flag("--enable-microphone-redirection", L("麦克风", "Microphone")).disabled(server.managed.contains("Microphone"))
+            }
+            flag("--touch", L("触摸屏", "Touch screen"),
+                 L("在 macOS 27 上最多五根手指。不支持时，手指当作鼠标用。",
+                   "Up to five fingers on macOS 27. Where that isn't possible, fingers act as the mouse."))
+                .disabled(server.managed.contains("Touch"))
+            if Server.hasSecurityKey {
                 Toggle(isOn: $server.draft.authenticator) {
                     Text(L("Windows Hello 和安全密钥", "Windows Hello and security keys"))
                     Text(L("在 Mac 的浏览器里用连接的电脑登录网站。", "Sign in to sites in the Mac's browsers with the client's."))
@@ -301,7 +307,6 @@ struct SettingsView: View {
 
     private var plugIns: some View {
         Section {
-            plugIn(.securityKey, L("安全密钥", "Security key"))
             plugIn(.camera, L("摄像头", "Camera"))
             plugIn(.microphone, L("麦克风", "Microphone"))
         } header: {

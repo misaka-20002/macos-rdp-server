@@ -69,6 +69,7 @@ mod stats;
 mod switcher_hud;
 mod system_extension;
 mod tcp_drop;
+mod touch;
 #[cfg(any(target_os = "macos", test))]
 mod ui_language;
 mod usb_redirect;
@@ -77,6 +78,7 @@ mod videotoolbox;
 mod virtual_display;
 #[cfg(target_os = "macos")]
 mod peer_signature;
+mod virtual_hid;
 mod webauthn;
 
 /// Manual A/V resync hotkey (Ctrl+Alt+Shift+R — handled in `input.rs`). Set true
@@ -1022,11 +1024,18 @@ struct Args {
     webauthn: bool,
 
     /// Also show the client's authenticator to macOS as a USB security key, so
-    /// that any browser or app can use it. Needs --webauthn, and the app's own
-    /// driver, which you allow once in System Settings (see
-    /// packaging-kerberos/security-key-driver). Off by default. macOS-only.
+    /// that any browser or app can use it. Needs --webauthn, and an app signed
+    /// with the com.apple.developer.hid.virtual.device entitlement. Off by
+    /// default. macOS-only.
     #[arg(long = "security-key", requires = "webauthn")]
     security_key: bool,
+
+    /// Take the client's touch screen. From macOS 27, and in an app signed with
+    /// the com.apple.developer.hid.virtual.device entitlement, apps get up to 5
+    /// real fingers. Otherwise a tap clicks, a held finger right-clicks, one
+    /// finger drags and two scroll. Off by default. macOS-only.
+    #[arg(long = "touch")]
+    touch: bool,
 
     /// Bundle ids (comma-separated) where --map-ctrl-to-cmd is suppressed, in
     /// addition to the built-in terminal list. Use this for apps with an embedded
@@ -4896,6 +4905,10 @@ async fn async_main() -> Result<()> {
     )?
     .with_active_monitors(active_monitors.clone());
     let release_handle = input_handler.release_handle();
+    let touch_factory = args.touch.then(|| {
+        Box::new(touch::Touch(input_handler.touch_input()))
+            as Box<dyn ironrdp_server::RdpeiServerFactory>
+    });
     let cliprdr: Box<dyn ironrdp_server::CliprdrServerFactory> = {
         #[cfg(target_os = "macos")]
         {
@@ -5115,6 +5128,7 @@ async fn async_main() -> Result<()> {
         .with_urbdrc_factory(usb_factory)
         .with_camera_factory(camera_factory)
         .with_audin_factory(audin_factory)
+        .with_rdpei_factory(touch_factory)
         .with_bitmap_codecs(bitmap_codecs())
         .with_gfx_factory(gfx_factory)
         .with_connection_handler(Some(Box::new(conn_hooks::ConnectionHooks::new(hooks))))

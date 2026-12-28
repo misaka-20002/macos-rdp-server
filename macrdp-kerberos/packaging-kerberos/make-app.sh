@@ -4,10 +4,13 @@
 # (Developer ID if there is one, else Apple Development). The signature names the bundle ID and the team, not
 # the certificate, so macOS keeps the permissions across rebuilds and across certificates of the same team.
 # STAGE_ONLY=1 builds and signs without installing. PASSKEYS=0 leaves out the passkey provider and the
-# virtual security key, microphone and camera, which need Xcode and a paid developer account.
+# virtual security key, touch screen, microphone and camera, which need Xcode and a paid developer account.
+# Fingers then act as the mouse.
 # RELEASE=1 makes one for other Macs, which Apple can notarize: hardened runtime and secure timestamps, with
 # PASSKEYS=0, because Apple hasn't approved the drivers for distribution. release.sh does the rest.
 # CODESIGN_IDENTITY=- needs no certificate, for trying a build: permissions are then lost at every rebuild.
+# VIRTUAL_HID=1 with PASSKEYS=0 adds the virtual security key and touch screen without a developer account. macOS
+# kills such an app unless System Integrity Protection is off (see the README). Not tested.
 #   [SKIP_BUILD=1] [STAGE_ONLY=1] [APP_DIR=/Applications] [BUNDLE_ID=…] [CODESIGN_IDENTITY=…] packaging-kerberos/make-app.sh
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -24,6 +27,9 @@ SIGN=(--force --timestamp=none)
 if [ "${RELEASE:-0}" = 1 ]; then
     [ "${PASSKEYS:-1}" = 0 ] || { echo "RELEASE=1 needs PASSKEYS=0" >&2; exit 1; }
     [ "$IDENTITY" = - ] || SIGN=(--force --timestamp)
+fi
+if [ "${VIRTUAL_HID:-0}" = 1 ]; then
+    [ "${PASSKEYS:-1}" = 0 ] && [ "${RELEASE:-0}" != 1 ] || { echo "VIRTUAL_HID=1 needs PASSKEYS=0, without RELEASE=1" >&2; exit 1; }
 fi
 [ "$IDENTITY" != - ] || [ "${PASSKEYS:-1}" = 0 ] || { echo "CODESIGN_IDENTITY=- needs PASSKEYS=0" >&2; exit 1; }
 
@@ -66,9 +72,7 @@ if [ "${PASSKEYS:-1}" = 1 ]; then
     # Or macOS registers the stub's copy of the provider as well.
     pluginkit -r "$STUB/Contents/PlugIns/PasskeyProvider.appex" 2>/dev/null || true
     rm -rf "$STUB" "$(dirname "$STUB")/PasskeyProvider.appex"
-    DRIVER="$("$ROOT/packaging-kerberos/security-key-driver/build.sh" "$TEAM" "$ID")"
     mkdir -p "$STAGE/Contents/Library/SystemExtensions"
-    cp -R "$DRIVER" "$STAGE/Contents/Library/SystemExtensions/"
     CAMERA="$("$ROOT/packaging-kerberos/camera-extension/build.sh" "$TEAM" "$ID")"
     cp -R "$CAMERA" "$STAGE/Contents/Library/SystemExtensions/"
     MICROPHONE="$("$ROOT/packaging-kerberos/microphone-driver/build.sh" "$TEAM" "$ID")"
@@ -85,12 +89,15 @@ codesign "${SIGN[@]}" --options runtime -s "$IDENTITY" "$STAGE/Contents/Resource
 cp "$ROOT/packaging-kerberos/start.sh" "$ROOT/packaging-kerberos/start-at-login.sh" \
     "$ROOT/packaging-kerberos/settings-app/default-arguments" "$STAGE/Contents/Resources/"
 if [ "${PASSKEYS:-1}" = 0 ]; then
-    grep -vxE -e '--(webauthn|security-key|enable-(camera|microphone)-redirection)' \
+    MISSING='--(webauthn|security-key|enable-(camera|microphone)-redirection)'
+    [ "${VIRTUAL_HID:-0}" = 0 ] || MISSING='--enable-(camera|microphone)-redirection'
+    grep -vxE -e "$MISSING" \
         "$ROOT/packaging-kerberos/settings-app/default-arguments" > "$STAGE/Contents/Resources/default-arguments"
 fi
 # Library validation keeps other code out of the program, which has permission to see and control the screen.
 OPTIONS=library REQUIREMENT=()
 [ "$IDENTITY" = - ] || REQUIREMENT=(-r="designated => anchor apple generic and identifier \"$ID\" and certificate leaf[subject.OU] = \"$TEAM\"")
+[ "${VIRTUAL_HID:-0}" = 0 ] || ENTITLEMENTS=(--entitlements "$ROOT/packaging-kerberos/virtual-hid.entitlements")
 if [ "${RELEASE:-0}" = 1 ]; then
     OPTIONS=runtime # which includes library validation
     ENTITLEMENTS=(--entitlements "$ROOT/packaging-kerberos/release.entitlements")

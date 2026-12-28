@@ -107,7 +107,111 @@ impl MacInputHandler {
     }
 }
 
+/// What the touch screen (`touch`) needs of the input handler.
+#[derive(Clone)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub struct TouchInput {
+    desktop_size: crate::capture::SharedDesktopSize,
+    #[cfg(target_os = "macos")]
+    inner: std::sync::Arc<std::sync::Mutex<macos::Inner>>,
+}
+
+#[cfg(target_os = "macos")]
+impl TouchInput {
+    /// The displays of the session.
+    pub fn displays(&self) -> Vec<u32> {
+        lock_inner(&self.inner).session_displays()
+    }
+
+    pub fn display_uuid(&self, display: u32) -> Option<String> {
+        crate::virtual_hid::display_uuid(display)
+    }
+
+    /// Where the client's main monitor starts on its desktop.
+    pub fn main_corner(&self) -> (i32, i32) {
+        lock_inner(&self.inner).main_corner()
+    }
+
+    /// The display that the client's `(x, y)` is on, and where that is on the client's desktop.
+    pub fn touch_area(&self, x: i32, y: i32) -> Option<(u32, crate::touch::Area)> {
+        let (width, height) = self.desktop_size.get();
+        let letterbox = self.desktop_size.letterbox();
+        lock_inner(&self.inner).touch_area(x, y, width, height, letterbox)
+    }
+
+    pub fn mouse(&self, event: MouseEvent) {
+        let event = match event {
+            // The content follows the fingers, whichever way the wheel is set.
+            MouseEvent::VerticalScroll { value } => MouseEvent::VerticalScroll {
+                value: finger_scroll(value),
+            },
+            MouseEvent::HorizontalScroll { value } => MouseEvent::HorizontalScroll {
+                value: finger_scroll(value),
+            },
+            event => event,
+        };
+        let (width, height) = self.desktop_size.get();
+        let letterbox = self.desktop_size.letterbox();
+        objc2::rc::autoreleasepool(|_| {
+            lock_inner(&self.inner).mouse(event, width, height, letterbox);
+        });
+    }
+}
+
+/// Undoes `--reverse-scroll`, which `scroll` applies.
+#[cfg(target_os = "macos")]
+fn finger_scroll(value: i16) -> i16 {
+    let reverse = REVERSE_SCROLL.load(std::sync::atomic::Ordering::Relaxed);
+    wheel_delta(i32::from(value), reverse) as i16
+}
+
+#[cfg(not(target_os = "macos"))]
+impl TouchInput {
+    pub fn displays(&self) -> Vec<u32> {
+        Vec::new()
+    }
+
+    pub fn main_corner(&self) -> (i32, i32) {
+        (0, 0)
+    }
+
+    pub fn display_uuid(&self, _display: u32) -> Option<String> {
+        None
+    }
+
+    pub fn touch_area(&self, _x: i32, _y: i32) -> Option<(u32, crate::touch::Area)> {
+        None
+    }
+
+    pub fn mouse(&self, event: MouseEvent) {
+        trace!(?event, "touch event (stub)");
+    }
+}
+
+/// Whether this macOS hands apps the fingers on a touch screen.
+pub fn has_direct_touch() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let version = macos_version();
+        let major = version
+            .split('.')
+            .next()
+            .and_then(|v| v.parse::<u32>().ok());
+        major.is_some_and(|major| major >= 27)
+    }
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
 impl MacInputHandler {
+    pub fn touch_input(&self) -> TouchInput {
+        TouchInput {
+            desktop_size: self.desktop_size.clone(),
+            #[cfg(target_os = "macos")]
+            inner: std::sync::Arc::clone(&self.inner),
+        }
+    }
+
     /// --multi-monitor: share the cell the multi-monitor capture fills, so a
     /// pointer event goes to the monitor it lands on.
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
@@ -1808,11 +1912,7 @@ mod macos {
                     return b;
                 }
             }
-            let d = match self.target_display_id {
-                Some(id) => CGDisplay::new(crate::virtual_display::current_id(id)),
-                None => CGDisplay::main(),
-            };
-            let b = d.bounds();
+            let b = self.target_display().bounds();
             let bounds = (b.origin.x, b.origin.y, b.size.width, b.size.height);
             self.cached_bounds = Some(bounds);
             self.bounds_cached_at = Instant::now();
@@ -2792,6 +2892,90 @@ mod macos {
                 (x, y),
                 (m.x, m.y, m.width, m.height),
                 (b.origin.x, b.origin.y, b.size.width, b.size.height),
+            ))
+        }
+
+        fn target_display(&self) -> CGDisplay {
+            match self.target_display_id {
+                Some(id) => CGDisplay::new(crate::virtual_display::current_id(id)),
+                None => CGDisplay::main(),
+            }
+        }
+
+        pub(super) fn session_displays(&self) -> Vec<u32> {
+            let guard = self
+                .active_monitors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match guard.as_ref() {
+                Some((_, ids)) => ids
+                    .iter()
+                    .map(|id| crate::virtual_display::current_id(*id))
+                    .collect(),
+                None => vec![self.target_display().id],
+            }
+        }
+
+        pub(super) fn main_corner(&self) -> (i32, i32) {
+            let guard = self
+                .active_monitors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .and_then(|(layout, _)| layout.monitors().get(layout.primary()))
+                .map_or((0, 0), |m| (i32::from(m.x), i32::from(m.y)))
+        }
+
+        /// See `TouchInput::touch_area`.
+        pub(super) fn touch_area(
+            &mut self,
+            x: i32,
+            y: i32,
+            desktop_w: u16,
+            desktop_h: u16,
+            letterbox: bool,
+        ) -> Option<(u32, crate::touch::Area)> {
+            mark_input_activity();
+            let area = |x: f64, y: f64, width: f64, height: f64| crate::touch::Area {
+                x,
+                y,
+                width,
+                height,
+            };
+            {
+                let guard = self
+                    .active_monitors
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some((layout, ids)) = guard.as_ref() {
+                    let on_desktop = |p: i32| p.clamp(0, i32::from(u16::MAX)) as u16;
+                    let i = layout.monitor_at(on_desktop(x), on_desktop(y));
+                    let m = layout.monitors().get(i)?;
+                    return Some((
+                        crate::virtual_display::current_id(*ids.get(i)?),
+                        area(
+                            f64::from(m.x),
+                            f64::from(m.y),
+                            f64::from(m.width),
+                            f64::from(m.height),
+                        ),
+                    ));
+                }
+            }
+            let (_, _, sw, sh) = self.target_bounds();
+            // The picture is centered: its bars are as wide on both sides.
+            let (bar_x, bar_y) =
+                super::map_display_to_client(0.0, 0.0, desktop_w, desktop_h, sw, sh, letterbox);
+            let (bar_x, bar_y) = (f64::from(bar_x), f64::from(bar_y));
+            Some((
+                self.target_display().id,
+                area(
+                    bar_x,
+                    bar_y,
+                    f64::from(desktop_w) - 2.0 * bar_x,
+                    f64::from(desktop_h) - 2.0 * bar_y,
+                ),
             ))
         }
 

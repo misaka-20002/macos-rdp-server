@@ -3,7 +3,7 @@
 # allows it to use the keyboard and mouse. Nothing can allow it to see the screen except someone at the Mac.
 #   [BUNDLE_ID=…] make-profile.sh <team ID of the app's certificate> [<key>=<value> …] > macos-rdp-server.mobileconfig
 # Keys: Mode (control, extend, mirror), SignIn (kerberos, password), AllowedUser, OtherNames, DomainController,
-# UserName, and with true or false: LockOnDisconnect (with Mode=control), MultipleMonitors, Clipboard, Drives, Camera, Microphone, SecurityKeys.
+# UserName, and with true or false: LockOnDisconnect (with Mode=control), MultipleMonitors, Clipboard, Drives, Camera, Microphone, SecurityKeys, Touch.
 # What isn't named stays the user's choice. It is the same profile at every run, so MDM replaces the one before.
 set -euo pipefail
 exec python3 -I - "${BUNDLE_ID:-io.github.misaka-20002.macos-rdp-server}" "$@" <<'P'
@@ -14,7 +14,7 @@ if not re.fullmatch(r"[A-Z0-9]{10}", team):
     sys.exit(f"{team} is not a team ID, which has 10 letters and digits")
 choices = {"Mode": ("control", "extend", "mirror"), "SignIn": ("kerberos", "password")}
 texts = ("AllowedUser", "OtherNames", "DomainController", "UserName")
-switches = ("LockOnDisconnect", "MultipleMonitors", "Clipboard", "Drives", "Camera", "Microphone", "SecurityKeys")
+switches = ("LockOnDisconnect", "MultipleMonitors", "Clipboard", "Drives", "Camera", "Microphone", "SecurityKeys", "Touch")
 values = {}
 for setting in settings:
     key, equals, value = setting.partition("=")

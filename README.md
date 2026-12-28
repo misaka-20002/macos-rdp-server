@@ -33,14 +33,28 @@ cd macrdp-kerberos && cargo build --release
 `macrdp-kerberos/packaging-kerberos/make-app.sh` builds, signs and installs
 `/Applications/macOS RDP Server.app`, **replacing the installed one**; `STAGE_ONLY=1` only builds and signs.
 It needs Xcode and a paid Apple Developer account's signing certificate, because the app contains a passkey
-provider, a driver for a virtual security key (`--security-key`, tested with Windows Hello in Safari and Edge) and a
-camera extension; `PASSKEYS=0` leaves them out.
+provider, a virtual security key (`--security-key`) and touch screen (`--touch`), and camera and microphone extensions;
+`PASSKEYS=0` leaves them out. The app's App ID needs the HID Virtual Device capability, which you turn on once under
+[Identifiers](https://developer.apple.com/account/resources/identifiers/list) in the developer account.
+
+#### Virtual security key and touch screen without a developer account
+
+macOS starts a program that makes virtual HID devices only with a profile from Apple, or with System Integrity
+Protection off. It is your Mac and your choice, but it is a real one: without it, malware that gets administrator rights
+can change macOS itself. It also turns off some features, such as Apple Pay and iPhone apps. **Nobody has tested this
+way yet**, and macOS may ask for more than this.
+
+1. Start the Mac in recovery, open Terminal from the Utilities menu, run `csrutil disable` and restart.
+2. `CODESIGN_IDENTITY=- PASSKEYS=0 VIRTUAL_HID=1 packaging-kerberos/make-app.sh` in `macrdp-kerberos`.
+3. Allow the app under Accessibility again after each build.
+
+`csrutil enable` in recovery undoes it; the app then no longer starts until you build it without `VIRTUAL_HID=1`.
 
 ### Release
 
 `packaging-kerberos/release.sh` makes the disk image for other people's Macs, signed with a Developer ID certificate and
-notarized by Apple, with its checksum and a Homebrew cask. It is built with `PASSKEYS=0`: the security key and
-microphone drivers only have Apple's development entitlements, so they don't run on other Macs. Pushing a tag
+notarized by Apple, with its checksum and a Homebrew cask. It is built with `PASSKEYS=0`: the virtual security key, touch
+screen and microphone only have Apple's development entitlements, so they don't run on other Macs. Pushing a tag
 `v<version>` does the same on GitHub and makes a draft release; `.github/workflows/release.yml` lists the secrets that
 this needs. For `brew install`, put the cask in a repository named `homebrew-<name>`. The settings app looks for a newer
 release when asked and opens its page; it doesn't install anything.
@@ -108,9 +122,11 @@ client is connected it is the main display, with the menu bar and the Dock. With
 
 It also accepts the client's drives, camera and microphone, which the client has to offer (`drivestoredirect:s:*`,
 `camerastoredirect:s:*` and `audiocapturemode:i:1` in the `.rdp` file). The camera and the microphone are
-extensions inside the app, which macOS asks to allow once each. Only the server can feed the microphone. Like the
-security key, its driver has Apple's development entitlements, so it runs only on Macs registered in the developer
+extensions inside the app, which macOS asks to allow once each. Only the server can feed the microphone. Its driver has Apple's development entitlements, so it runs only on Macs registered in the developer
 account that signed it.
+
+The client's touch screen works too (`--touch`). From macOS 27, apps get up to five real fingers. On older versions, and
+in the downloadable app, a tap clicks, a held finger right-clicks, one finger drags and two scroll.
 
 ### Managed Macs (MDM)
 
@@ -122,7 +138,7 @@ like. It allows the app to use the keyboard and mouse and to start at login, and
 | `Mode` | `control`, `extend` or `mirror` |
 | `SignIn` | `kerberos` or `password` |
 | `AllowedUser`, `OtherNames`, `DomainController`, `UserName` | Text, as in the settings; empty text means the default |
-| `LockOnDisconnect` (with `Mode` `control`), `MultipleMonitors`, `Clipboard`, `Drives`, `Camera`, `Microphone`, `SecurityKeys` | `true` or `false` |
+| `LockOnDisconnect` (with `Mode` `control`), `MultipleMonitors`, `Clipboard`, `Drives`, `Camera`, `Microphone`, `SecurityKeys`, `Touch` | `true` or `false` |
 
 The settings app shows these greyed out, and the server doesn't start with other values, or with a value that it doesn't
 understand. They take effect when the server starts. The person at the Mac still has to allow screen recording, because

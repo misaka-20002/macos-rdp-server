@@ -1,11 +1,10 @@
-//! Installing and removing the system extensions that are inside the app: the virtual
-//! security key and microphone drivers, and the camera. The user has to allow each one once in
+//! Installing and removing the system extensions that are inside the app: the
+//! microphone driver and the camera. The user has to allow each one once in
 //! System Settings.
 
 /// An extension of the app.
 #[derive(Clone, Copy, Debug)]
 pub enum Extension {
-    SecurityKey,
     Camera,
     Microphone,
 }
@@ -45,7 +44,6 @@ mod macos {
 
     pub fn install(extension: Extension) -> bool {
         let (name, report): (&CStr, Report) = match extension {
-            Extension::SecurityKey => (c"security-key", security_key),
             Extension::Camera => (c"camera", camera),
             Extension::Microphone => (c"microphone", microphone),
         };
@@ -74,7 +72,6 @@ mod macos {
             _ => return 64,
         };
         let name = match name {
-            "security-key" => c"security-key",
             "camera" => c"camera",
             "microphone" => c"microphone",
             _ => return 64,
@@ -101,10 +98,6 @@ mod macos {
                 }
             }
         }
-    }
-
-    extern "C" fn security_key(status: c_int, detail: *const c_char) {
-        log("security key driver", "Driver Extensions", status, detail);
     }
 
     extern "C" fn camera(status: c_int, detail: *const c_char) {

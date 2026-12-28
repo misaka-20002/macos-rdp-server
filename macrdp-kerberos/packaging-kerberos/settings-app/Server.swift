@@ -41,11 +41,10 @@ enum ExtensionState { case on, waiting, off }
 
 /// The app's plug-ins, by the end of their bundle IDs, and the argument that makes the server use each.
 enum PlugIn: String, CaseIterable {
-    case securityKey = "security-key", camera, microphone
+    case camera, microphone
 
     var flag: String {
         switch self {
-        case .securityKey: "--security-key"
         case .camera: "--enable-camera-redirection"
         case .microphone: "--enable-microphone-redirection"
         }
@@ -186,6 +185,10 @@ final class Server: ObservableObject {
             Secret.allCases.forEach { try? FileManager.default.removeItem(at: $0.new) }
         }
     }
+
+    /// The downloadable app has no virtual security key (make-app.sh).
+    static let hasSecurityKey = (try? String(contentsOf: defaults, encoding: .utf8))?
+        .split(separator: "\n").contains("--security-key") ?? false
 
     static let defaults = Paths.scripts.appendingPathComponent("default-arguments")
 

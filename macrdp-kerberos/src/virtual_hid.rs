@@ -1,37 +1,35 @@
-//! The virtual HID device: IOKit's `IOHIDUserDevice`. macOS creates one only for
-//! a process with the `com.apple.developer.hid.virtual.device` entitlement.
+//! Virtual HID devices: IOKit's `IOHIDUserDevice`. macOS makes one only for a program with the
+//! `com.apple.developer.hid.virtual.device` entitlement and the Accessibility permission.
 
-use tokio::sync::mpsc;
-
-use super::Report;
+/// What macOS is told about a device.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub struct Description<'a> {
+    pub name: &'a str,
+    pub product: i32,
+    pub report_descriptor: &'a [u8],
+    /// Usage page and usage.
+    pub usage: (i32, i32),
+    /// The display that a touch screen belongs to.
+    pub display_uuid: Option<&'a str>,
+}
 
 #[cfg(target_os = "macos")]
-pub use macos::Device;
+pub use macos::{display_uuid, Device};
 
 #[cfg(not(target_os = "macos"))]
 pub struct Device;
 
 #[cfg(not(target_os = "macos"))]
 impl Device {
-    pub fn new(_reports: mpsc::UnboundedSender<Report>) -> Option<Self> {
+    pub fn new(
+        _description: &Description<'_>,
+        _received: impl Fn(&[u8]) + Send + 'static,
+    ) -> Option<Self> {
         None
     }
 
-    pub fn send(&self, _report: &Report) {}
+    pub fn send(&self, _report: &[u8]) {}
 }
-
-/// One 64-byte report each way, on the FIDO usage page.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-const DESCRIPTOR: [u8; 34] = [
-    0x06, 0xD0, 0xF1, // usage page: FIDO alliance
-    0x09, 0x01, // usage: authenticator
-    0xA1, 0x01, // collection: application
-    0x09, 0x20, 0x15, 0x00, 0x26, 0xFF, 0x00, // data in, 0 to 255
-    0x75, 0x08, 0x95, 0x40, 0x81, 0x02, // 64 bytes
-    0x09, 0x21, 0x15, 0x00, 0x26, 0xFF, 0x00, // data out, 0 to 255
-    0x75, 0x08, 0x95, 0x40, 0x91, 0x02, // 64 bytes
-    0xC0,
-];
 
 #[cfg(target_os = "macos")]
 mod macos {
@@ -43,9 +41,9 @@ mod macos {
     use core_foundation::data::CFData;
     use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
     use core_foundation::number::CFNumber;
-    use core_foundation::string::CFString;
+    use core_foundation::string::{CFString, CFStringRef};
 
-    use super::{mpsc, Report, DESCRIPTOR};
+    use super::Description;
 
     type DeviceRef = *mut c_void;
     type Queue = *mut c_void;
@@ -72,11 +70,31 @@ mod macos {
         ) -> i32;
     }
 
+    #[link(name = "ColorSync", kind = "framework")]
+    extern "C" {
+        fn CGDisplayCreateUUIDFromDisplayID(display: u32) -> *const c_void;
+    }
+
     extern "C" {
         fn dispatch_queue_create(label: *const c_char, attributes: *const c_void) -> Queue;
         fn dispatch_release(queue: Queue);
         fn mach_absolute_time() -> u64;
+        fn CFUUIDCreateString(allocator: *const c_void, uuid: *const c_void) -> CFStringRef;
         fn CFRelease(object: *const c_void);
+    }
+
+    /// `None` when there is no such display.
+    pub fn display_uuid(display: u32) -> Option<String> {
+        // SAFETY: both calls return objects that this function owns, or null.
+        unsafe {
+            let uuid = CGDisplayCreateUUIDFromDisplayID(display);
+            if uuid.is_null() {
+                return None;
+            }
+            let text = CFUUIDCreateString(ptr::null(), uuid);
+            CFRelease(uuid);
+            (!text.is_null()).then(|| CFString::wrap_under_create_rule(text).to_string())
+        }
     }
 
     pub struct Device(DeviceRef);
@@ -87,40 +105,40 @@ mod macos {
     unsafe impl Sync for Device {}
 
     impl Device {
-        /// `None` when macOS refuses, as it does without the entitlement.
-        pub fn new(reports: mpsc::UnboundedSender<Report>) -> Option<Self> {
+        /// `received` gets the reports that macOS sends to the device. `None` when macOS refuses.
+        pub fn new(
+            description: &Description<'_>,
+            received: impl Fn(&[u8]) + Send + 'static,
+        ) -> Option<Self> {
             let number = |n: i32| CFNumber::from(n).as_CFType();
             let string = |s: &str| CFString::new(s).as_CFType();
-            let properties: Vec<(CFString, CFType)> = [
-                (
-                    "ReportDescriptor",
-                    CFData::from_buffer(&DESCRIPTOR).as_CFType(),
-                ),
-                // 0x1209/0x0001: pid.codes' IDs for tests, not a vendor's.
+            let descriptor = CFData::from_buffer(description.report_descriptor).as_CFType();
+            let mut properties: Vec<(CFString, CFType)> = [
+                ("ReportDescriptor", descriptor),
+                // 0x1209: pid.codes' ID, with product IDs for tests, not a vendor's.
                 ("VendorID", number(0x1209)),
-                ("ProductID", number(0x0001)),
-                ("Product", string("Remote client's authenticator")),
+                ("ProductID", number(description.product)),
+                ("Product", string(description.name)),
                 ("Manufacturer", string("macOS RDP Server")),
                 ("Transport", string("Virtual")),
+                ("PrimaryUsagePage", number(description.usage.0)),
+                ("PrimaryUsage", number(description.usage.1)),
             ]
             .into_iter()
             .map(|(k, v)| (CFString::new(k), v))
             .collect();
+            if let Some(uuid) = description.display_uuid {
+                properties.push((CFString::new("displayUUID"), string(uuid)));
+            }
             let properties = CFDictionary::from_CFType_pairs(&properties);
 
             let set_report = RcBlock::new(
                 move |kind: u32, _id: u32, report: *const u8, length: isize| -> i32 {
-                    if kind != REPORT_TYPE_OUTPUT || report.is_null() {
-                        return 0;
-                    }
-                    // SAFETY: macOS passes `length` readable bytes for the call.
-                    let data = unsafe {
-                        std::slice::from_raw_parts(report, usize::try_from(length).unwrap_or(0))
-                    };
-                    if let Ok(report) = data.try_into() {
-                        let _ = reports.send(report);
-                    } else {
-                        tracing::debug!(length, "security key: a report of another size");
+                    if kind == REPORT_TYPE_OUTPUT && !report.is_null() {
+                        // SAFETY: macOS passes `length` readable bytes for the call.
+                        received(unsafe {
+                            std::slice::from_raw_parts(report, usize::try_from(length).unwrap_or(0))
+                        });
                     }
                     0
                 },
@@ -137,7 +155,7 @@ mod macos {
                 if device.is_null() {
                     return None;
                 }
-                let queue = dispatch_queue_create(c"macrdp.security-key".as_ptr(), ptr::null());
+                let queue = dispatch_queue_create(c"macrdp.virtual-hid".as_ptr(), ptr::null());
                 IOHIDUserDeviceRegisterSetReportBlock(device, &set_report);
                 IOHIDUserDeviceSetDispatchQueue(device, queue);
                 let release = RcBlock::new(move || {
@@ -150,7 +168,7 @@ mod macos {
             }
         }
 
-        pub fn send(&self, report: &Report) {
+        pub fn send(&self, report: &[u8]) {
             // SAFETY: the device lives until `drop`, and copies the report.
             let status = unsafe {
                 IOHIDUserDeviceHandleReportWithTimeStamp(
@@ -161,7 +179,7 @@ mod macos {
                 )
             };
             if status != 0 {
-                tracing::debug!(status, "security key: a report was not delivered");
+                tracing::debug!(status, "virtual HID device: a report was not delivered");
             }
         }
     }
