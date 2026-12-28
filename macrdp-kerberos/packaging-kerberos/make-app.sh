@@ -65,8 +65,7 @@ cp -R "$SETTINGS" "$STAGE/Contents/Helpers/"
 codesign --force --timestamp=none -s "$IDENTITY" "$STAGE/Contents/Helpers/Settings.app"
 cp "$ROOT/packaging-kerberos/start.sh" "$ROOT/packaging-kerberos/start-at-login.sh" \
     "$ROOT/packaging-kerberos/settings-app/default-arguments" "$STAGE/Contents/Resources/"
-cp -R "$ROOT/packaging-kerberos/edge-extension" "$STAGE/Contents/Resources/"
-# Library validation keeps other code out of the program, which the passkey socket trusts by its signature.
+# Library validation keeps other code out of the program, which has permission to see and control the screen.
 codesign --force --timestamp=none --options library -s "$IDENTITY" ${ENTITLEMENTS[@]+"${ENTITLEMENTS[@]}"} \
     -r="designated => anchor apple generic and identifier \"$ID\" and certificate leaf[subject.OU] = \"$TEAM\"" "$STAGE"
 codesign --verify --deep --strict "$STAGE"

@@ -89,7 +89,7 @@ struct Settings: Equatable {
         set { set("--virtual-display-hidpi", newValue == .off ? nil : newValue.rawValue) }
     }
 
-    /// The security key answers through the same path as the browser extension.
+    /// The security key answers through the same path as the passkey provider.
     var authenticator: Bool {
         get { self["--webauthn"] }
         set {

@@ -181,7 +181,7 @@ final class Server: ObservableObject {
     nonisolated static func look() -> Status {
         var status = Status()
         let program = Paths.app.appendingPathComponent("Contents/MacOS/macrdp").path
-        // Browsers run the same program, with other arguments, for the extension.
+        // This app runs the same program too, with other arguments.
         status.pid = run("/usr/bin/pgrep", ["-u", String(getuid()), "-f", "^" + program + " --bind "])?
             .split(separator: "\n").first.flatMap { Int($0) }
         if let pid = status.pid {

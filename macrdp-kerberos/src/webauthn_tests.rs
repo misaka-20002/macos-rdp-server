@@ -1,21 +1,21 @@
 use super::*;
+use sha2::{Digest as _, Sha256};
 use ironrdp_core::encode_vec;
 use ironrdp_rdpewa::{DeviceInfo, RdpewaRequest, RdpewaResponse, RpcCommand, S_OK};
 
 fn options(create: bool) -> Value {
-    let ext = json!({"credProps": true, "remoteDesktopClientOverride":
-        {"origin": "https://login.example.com", "sameOriginWithAncestors": true}});
+    let hash = b64(&[7; 32]);
     if create {
         json!({
-            "attestation": "none", "challenge": "AAEC", "excludeCredentials": [{"id": "CQk", "type": "public-key"}],
+            "attestation": "none", "clientDataHash": hash, "excludeCredentials": [{"id": "CQk", "type": "public-key"}],
             "authenticatorSelection": {"residentKey": "required", "userVerification": "required", "authenticatorAttachment": "platform"},
             "pubKeyCredParams": [{"alg": -7, "type": "public-key"}, {"alg": -257, "type": "public-key"}],
             "rp": {"id": "example.com", "name": "Example"},
-            "user": {"id": "AQI", "name": "u", "displayName": "U"}, "extensions": ext,
+            "user": {"id": "AQI", "name": "u", "displayName": "U"},
         })
     } else {
         json!({"allowCredentials": [{"id": "CQk", "type": "public-key", "transports": ["internal"]}],
-            "challenge": "AAEC", "rpId": "example.com", "userVerification": "preferred", "extensions": ext})
+            "clientDataHash": hash, "rpId": "example.com", "userVerification": "preferred"})
     }
 }
 
@@ -62,18 +62,14 @@ fn auth_data(rp_id: &str, id: &[u8], key: &CborValue) -> Vec<u8> {
 fn fake_client(request: &[u8]) -> Vec<u8> {
     let request = RdpewaRequest::decode(request).unwrap();
     if request.command != RpcCommand::WebAuthn {
-        // "no" lets a browser test tell this answer from the Mac's own.
-        let no = std::env::var_os("FAKE_UVPAA_NO").is_some();
-        return RdpewaResponse::with_u32(S_OK, u32::from(!no)).to_bytes();
+        return RdpewaResponse::with_u32(S_OK, 1).to_bytes();
     }
     let body = request.webauthn_body().unwrap();
     let ctap = decode_all(&body.ctap_cbor).unwrap().into_map().unwrap();
     let rp_id = request.rp_id.unwrap();
-    // A security key's request has the hash alone.
-    let hash = match request.client_data_json {
-        Some(json) => CborValue::Bytes(Sha256::digest(json).to_vec()),
-        None => CborValue::Bytes(vec![7; 32]),
-    };
+    // Requests have the client data's hash alone.
+    assert!(request.client_data_json.is_none());
+    let hash = CborValue::Bytes(vec![7; 32]);
     let answer = if body.subcommand == WebAuthnSubcommand::MakeCredential {
         assert_eq!(ctap[&CborKey::Int(1)], hash);
         cbor_map(vec![
@@ -153,12 +149,12 @@ async fn fake_session(
     }
 }
 
-struct Browser {
+struct Provider {
     read: tokio::io::Lines<tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>>,
     write: tokio::net::unix::OwnedWriteHalf,
 }
 
-impl Browser {
+impl Provider {
     async fn send(&mut self, v: Value) {
         self.write
             .write_all(format!("{v}\n").as_bytes())
@@ -174,7 +170,7 @@ impl Browser {
 async fn session(
     name: &str,
     answer: bool,
-) -> (Bridge, Browser, Arc<std::sync::Mutex<Vec<String>>>) {
+) -> (Bridge, Provider, Arc<std::sync::Mutex<Vec<String>>>) {
     let path = PathBuf::from(format!("/tmp/macrdp-wa-{name}-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let (events, rx) = mpsc::unbounded_channel();
@@ -191,7 +187,7 @@ async fn session(
     let _ = std::fs::remove_file(&path);
     let (read, write) = sock.into_split();
     let read = tokio::io::BufReader::new(read).lines();
-    (bridge, Browser { read, write }, log)
+    (bridge, Provider { read, write }, log)
 }
 
 /// A bridge to a fake client, and what the client was asked.
@@ -207,15 +203,11 @@ pub(crate) fn client(answer: bool) -> (Bridge, Arc<std::sync::Mutex<Vec<String>>
 #[test]
 fn a_registration_becomes_an_rdpewa_request() {
     let (request, ceremony) = build_request(true, &options(true), [1; 16], [2; 16]).unwrap();
-    assert_eq!(
-        String::from_utf8(request.client_data_json.clone()).unwrap(),
-        r#"{"type":"webauthn.create","challenge":"AAEC","origin":"https://login.example.com","crossOrigin":false}"#
-    );
     assert_eq!(request.rp_id.as_deref(), Some("example.com"));
     assert_eq!(request.para.attachment, Attachment::Platform);
     assert_eq!(request.para.user_verification, UserVerification::Required);
     assert!(request.para.require_resident_key && !request.para.prefer_resident_key);
-    assert!(ceremony.strip_attestation && ceremony.cred_props);
+    assert!(ceremony.strip_attestation);
     let ctap = decode_all(&request.body.ctap_cbor)
         .unwrap()
         .into_map()
@@ -223,23 +215,6 @@ fn a_registration_becomes_an_rdpewa_request() {
     let keys: Vec<_> = ctap.keys().cloned().collect();
     assert_eq!(keys, [1, 2, 3, 4, 5, 7].map(CborKey::Int));
     assert_eq!(ctap[&CborKey::Int(4)].as_array().unwrap().len(), 2);
-}
-
-#[test]
-fn a_request_without_the_browsers_origin_is_refused() {
-    let mut o = options(false);
-    o["extensions"] = json!({});
-    assert!(build_request(false, &o, [1; 16], [2; 16]).is_err());
-}
-
-#[test]
-fn an_embedded_page_is_marked_cross_origin() {
-    let mut o = options(false);
-    o["extensions"]["remoteDesktopClientOverride"]["sameOriginWithAncestors"] = false.into();
-    let (request, _) = build_request(false, &o, [1; 16], [2; 16]).unwrap();
-    assert!(String::from_utf8(request.client_data_json)
-        .unwrap()
-        .ends_with(r#""crossOrigin":true}"#));
 }
 
 #[test]
@@ -267,76 +242,37 @@ fn authenticator_errors_become_dom_exceptions() {
     assert_eq!(hresult_error(0x8009_000F).name, "InvalidStateError");
 }
 
-/// The DER built here must be what OpenSSL reads as the same key.
 #[test]
-fn public_keys_are_valid_der() {
-    let openssl = |spki: &[u8], args: &[&str]| {
-        use std::io::Write as _;
-        let mut child = std::process::Command::new("/usr/bin/openssl")
-            .args(args)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        child.stdin.take().unwrap().write_all(spki).unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert!(out.status.success());
-        String::from_utf8(out.stdout).unwrap().to_lowercase()
-    };
-    let key = AttestedKey::parse(&auth_data("e", &[9, 9], &es256_key())).unwrap();
-    assert_eq!((key.id.as_slice(), key.algorithm), (&[9, 9][..], -7));
-    let text = openssl(
-        &key.spki.unwrap(),
-        &["ec", "-pubin", "-inform", "DER", "-noout", "-text"],
-    );
-    assert!(
-        text.replace([':', ' ', '\n'], "")
-            .contains(&format!("04{GX}{GY}")),
-        "{text}"
-    );
-
-    let mut n = vec![0xC3; 256];
-    n[255] = 0x01;
-    let rsa = cbor_map(vec![
-        (1, int(3)),
-        (3, int(-257)),
-        (-1, CborValue::Bytes(n.clone())),
-        (-2, CborValue::Bytes(vec![1, 0, 1])),
-    ]);
-    let key = AttestedKey::parse(&auth_data("e", &[9, 9], &rsa)).unwrap();
-    let modulus = openssl(
-        &key.spki.unwrap(),
-        &["rsa", "-pubin", "-inform", "DER", "-noout", "-modulus"],
-    );
-    assert_eq!(modulus.trim(), format!("modulus={}01", "c3".repeat(255)));
+fn a_cut_off_registration_has_no_id() {
+    let data = auth_data("e", &[9, 9], &es256_key());
+    assert_eq!(attested_id(&data).unwrap(), [9, 9]);
+    for len in 0..57 {
+        assert!(attested_id(&data[..len]).is_err(), "{len}");
+    }
 }
 
 #[tokio::test]
-async fn a_browser_registers_and_signs_in() {
-    let (bridge, mut browser, log) = session("ok", true).await;
+async fn the_provider_registers_and_signs_in() {
+    let (bridge, mut provider, log) = session("ok", true).await;
     assert_eq!(
-        browser.next().await,
+        provider.next().await,
         json!({"type": "state", "active": false})
     );
     bridge.probe(&[Duration::ZERO]);
     assert_eq!(
-        browser.next().await,
+        provider.next().await,
         json!({"type": "state", "active": true})
     );
 
-    browser
+    provider
         .send(json!({"type": "create", "id": -5, "options": options(true)}))
         .await;
-    let created = browser.next().await;
+    let created = provider.next().await;
     assert_eq!(created["id"], -5);
     let r = &created["result"];
     assert_eq!(
         (&r["id"], &r["authenticatorAttachment"]),
         (&json!("CQk"), &json!("platform"))
-    );
-    assert_eq!(
-        r["clientExtensionResults"],
-        json!({"credProps": {"rk": true}})
     );
     let object = decode_all(&unb64(&r["response"]["attestationObject"], "o").unwrap())
         .unwrap()
@@ -344,10 +280,10 @@ async fn a_browser_registers_and_signs_in() {
         .unwrap();
     assert_eq!(object[&CborKey::text("fmt")], text("none"));
 
-    browser
+    provider
         .send(json!({"type": "get", "id": 6, "options": options(false)}))
         .await;
-    let got = browser.next().await;
+    let got = provider.next().await;
     assert_eq!(
         (
             &got["result"]["id"],
@@ -356,31 +292,26 @@ async fn a_browser_registers_and_signs_in() {
         (&json!("CQk"), &json!("AQI"))
     );
 
-    browser.send(json!({"type": "uvpaa", "id": 7})).await;
-    assert_eq!(
-        browser.next().await,
-        json!({"type": "result", "id": 7, "result": true})
-    );
     tokio::time::sleep(Duration::from_millis(50)).await;
     let log = log.lock().unwrap();
-    assert_eq!(log.iter().filter(|l| *l == "closed").count(), 4, "{log:?}");
+    assert_eq!(log.iter().filter(|l| *l == "closed").count(), 3, "{log:?}");
 }
 
 #[tokio::test]
 async fn canceling_closes_the_clients_prompt() {
-    let (_bridge, mut browser, log) = session("cancel", false).await;
-    browser.next().await;
-    browser
+    let (_bridge, mut provider, log) = session("cancel", false).await;
+    provider.next().await;
+    provider
         .send(json!({"type": "get", "id": 1, "options": options(false)}))
         .await;
     tokio::time::sleep(Duration::from_millis(100)).await;
-    browser.send(json!({"type": "cancel", "id": 1})).await;
+    provider.send(json!({"type": "cancel", "id": 1})).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(*log.lock().unwrap(), ["WebAuthn", "CancelCurOp", "closed"]);
 }
 
 #[tokio::test]
-async fn without_a_session_the_page_gets_an_error() {
+async fn without_a_session_the_provider_gets_an_error() {
     let (events, rx) = mpsc::unbounded_channel();
     // As the server does between connections: the request is dropped.
     tokio::spawn(async move {
@@ -397,68 +328,10 @@ async fn without_a_session_the_page_gets_an_error() {
     assert_eq!(error.name, "NotAllowedError");
 }
 
-#[tokio::test]
-async fn the_native_host_relays_both_ways() {
-    let path = PathBuf::from(format!("/tmp/macrdp-wa-relay-{}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&path);
-    let listener = crate::local_socket::bind_private(&path).unwrap();
-    let (mut to_host, stdin) = tokio::io::duplex(4096);
-    let (stdout, mut from_host) = tokio::io::duplex(4096);
-    let host = tokio::spawn(relay(stdin, stdout, path.clone()));
-    let (sock, _) = listener.accept().await.unwrap();
-    let _ = std::fs::remove_file(&path);
-    let (read, mut write) = sock.into_split();
-    send_native(&mut to_host, br#"{"id":1}"#).await.unwrap();
-    let mut line = String::new();
-    tokio::io::BufReader::new(read)
-        .read_line(&mut line)
-        .await
-        .unwrap();
-    assert_eq!(line, "{\"id\":1}\n");
-    write.write_all(b"{\"ok\":1}\n").await.unwrap();
-    let mut got = [0; 12];
-    from_host.read_exact(&mut got).await.unwrap();
-    assert_eq!(&got[4..], br#"{"ok":1}"#);
-    drop(to_host);
-    assert_eq!(host.await.unwrap(), 0);
-}
-
-#[test]
-fn edge_is_told_which_program_to_run() {
-    let dir = std::env::temp_dir().join(format!("macrdp-host-{}", std::process::id()));
-    let exe = std::path::Path::new("/Applications/Some.app/Contents/MacOS/macrdp");
-    write_native_host(&dir, exe).unwrap();
-    let file = dir.join(format!("{NATIVE_HOST}.json"));
-    let manifest: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    assert_eq!(manifest["path"], exe.to_str().unwrap());
-    let script = include_str!("../packaging-kerberos/edge-extension/background.js");
-    assert!(script.contains(&format!("HOST = {}", manifest["name"])));
-    // An unchanged file is left alone.
-    let written = std::fs::metadata(&file).unwrap().modified().unwrap();
-    write_native_host(&dir, exe).unwrap();
-    assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), written);
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-/// Not a test: serves the real socket path with the fake client, so that a real
-/// browser can be tried without a Windows computer. Set HOME to a scratch folder.
-#[tokio::test]
-#[ignore]
-async fn fake_server_for_a_browser() {
-    let (events, rx) = mpsc::unbounded_channel();
-    tokio::spawn(fake_session(rx, true, Arc::default()));
-    let bridge = Bridge::new();
-    bridge.probe(&CONNECT_PROBES);
-    let serve = bridge.serve(events, socket_path().unwrap());
-    let _ = tokio::time::timeout(Duration::from_secs(45), serve).await;
-}
-
 #[test]
 fn a_hash_only_request_leaves_out_the_client_data() {
     for create in [true, false] {
         let mut options = options(create);
-        options["extensions"] = json!({});
-        options["clientDataHash"] = json!(b64(&[7; 32]));
         let (request, _) = build_request(create, &options, [1; 16], [2; 16]).unwrap();
         assert!(request.client_data_json.is_empty());
         assert_eq!(

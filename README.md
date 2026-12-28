@@ -57,10 +57,9 @@ as `macrdp.keytab.previous`.
 Without `--kerberos-user`, the account that Platform SSO linked to the Mac user is allowed. That is the Entra user
 name; where the account in Active Directory has another name or realm, state it as `--kerberos-user user@REALM`.
 
-For passkeys in Edge without the security key driver, open `edge://extensions`, turn on developer mode and load
-`/Applications/macOS RDP Server.app/Contents/Resources/edge-extension`; the server tells Edge which program it runs.
-The extension's and the passkey provider's requests come over a socket that accepts no other program. The virtual
-security key is open to every browser and app, like a real one, so check the site that the prompt on the client shows.
+Passkeys work in every browser and app: macOS sees the client's authenticator as a security key, and the app's
+passkey provider serves what macOS sends it. The provider's socket accepts no other program. The virtual security key
+is open to every program, like a real one, so check the site that the prompt on the client shows.
 
 `start.sh` also gives the session a virtual display of its own, at the client's resolution, with the largest
 scaling (up to 2x) that leaves room for 1440x900 points, on each of the client's monitors. While a

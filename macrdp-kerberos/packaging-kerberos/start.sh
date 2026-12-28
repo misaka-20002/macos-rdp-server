@@ -18,7 +18,7 @@ case "$(cd "$(dirname "$0")" && pwd)" in
     *.app/Contents/Resources) MACRDP_APP="$(cd "$(dirname "$0")/../.." && pwd)" ;;
 esac
 APP="${MACRDP_APP:-/Applications/macOS RDP Server.app}"
-# Not the same program as the browser's helper for passkeys, or while it installs a plug-in.
+# Not the same program while it installs a plug-in or checks settings.
 SERVER="^$(printf %s "$APP" | sed 's/[][\.*^$+?(){}|]/\\&/g')/Contents/MacOS/macrdp --bind "
 # The settings app writes "arguments", one per line; until then the app's defaults count.
 ARGS=(); FILE="$D/arguments"; [ -e "$FILE" ] || FILE="$APP/Contents/Resources/default-arguments"

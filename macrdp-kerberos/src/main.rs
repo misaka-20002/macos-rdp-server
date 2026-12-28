@@ -988,9 +988,10 @@ struct Args {
     #[arg(long = "windows-shortcuts")]
     windows_shortcuts: bool,
 
-    /// Let a browser on the Mac use the client's authenticator, such as Windows
-    /// Hello or a security key, through the extension in
-    /// packaging-kerberos/edge-extension. Off by default. macOS-only.
+    /// Let websites and apps on the Mac use the client's authenticator, such as
+    /// Windows Hello or a security key: through the app's passkey provider, and
+    /// with --security-key through macOS's security keys. Off by default.
+    /// macOS-only.
     #[arg(long = "webauthn")]
     webauthn: bool,
 
@@ -2861,11 +2862,7 @@ fn main() -> Result<()> {
                 let spec = argv.next().unwrap_or_default();
                 std::process::exit(virtual_display::run_select_mode_helper(&spec));
             }
-            // Started by the browser as its native messaging host (--webauthn).
             Some(input_source::NEXT_ARG) => std::process::exit(input_source::run_next()),
-            Some(arg) if webauthn::is_native_host_arg(arg) => {
-                std::process::exit(webauthn::run_native_host())
-            }
             // Opened from Finder: the app's settings, if it has them (packaging-kerberos/settings-app).
             None if open_settings_app() => return Ok(()),
             Some(kerberos::CHECK_ARG) => std::process::exit(kerberos::run_check(argv)),
@@ -4931,7 +4928,7 @@ async fn async_main() -> Result<()> {
         hooks.push(Box::new(kerberos::LogonHook));
     }
     hooks.push(Box::new(display_awake::AwakeHook));
-    // --webauthn: browsers learn when a client with WebAuthn comes or goes.
+    // --webauthn: the Mac learns when a client with WebAuthn comes or goes.
     let webauthn_bridge = args.webauthn.then(webauthn::Bridge::new);
     if let Some(bridge) = &webauthn_bridge {
         hooks.push(Box::new(webauthn::WebAuthnHook(bridge.clone())));
@@ -5191,8 +5188,6 @@ async fn async_main() -> Result<()> {
         if args.security_key {
             tokio::spawn(security_key::run(bridge.clone()));
         }
-        #[cfg(target_os = "macos")]
-        webauthn::install_native_host();
         tokio::spawn(bridge.serve(server.event_sender().clone(), path));
     }
 

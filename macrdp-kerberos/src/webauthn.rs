@@ -1,19 +1,17 @@
-//! `--webauthn`: a browser on the Mac uses the client's authenticator (Windows
-//! Hello, a security key) over the MS-RDPEWA channel.
+//! `--webauthn`: websites and apps on the Mac use the client's authenticator
+//! (Windows Hello, a security key) over the MS-RDPEWA channel.
 //!
 //! ```text
-//! browser extension <-native messaging-> this binary, run by the browser
-//!   <-webauthn.sock-> server <-WebAuthN_Channel-> mstsc -> Windows Hello
+//! any browser or app -> macOS -> virtual security key (`security_key`) ----+
+//!                         `-> passkey provider <-webauthn.sock-> server <--+
+//! server <-WebAuthN_Channel-> mstsc -> Windows Hello
 //! ```
 //!
-//! The extension (`packaging-kerberos/edge-extension`) uses Chromium's
-//! `webAuthenticationProxy`, made for remote desktops: the browser has checked
-//! the site and the RP ID by then, and passes the site's origin along. The
-//! socket carries one JSON object per line. The server sends
-//! `{"type":"state","active":bool}` when a client that can do WebAuthn comes or
-//! goes, so that without one the browser keeps using the Mac's own passkeys.
-//! The macOS passkey provider (`packaging-kerberos/passkey-provider`) uses the
-//! same socket, for any browser or app, but knows only the client data's hash.
+//! This is the channel's end, and the socket of the macOS passkey provider
+//! (`packaging-kerberos/passkey-provider`). The socket carries one JSON object
+//! per line. The server sends `{"type":"state","active":bool}` when a client
+//! that can do WebAuthn comes or goes. macOS has checked the site against the
+//! RP ID by then, and passes only the client data's hash along.
 //! Every signature still needs the user's gesture on the client.
 
 use std::collections::BTreeMap;
@@ -35,12 +33,11 @@ use ironrdp_server::{
     ConnectionHandler, ConnectionInfo, PostConnectionAction, ServerError, ServerEvent,
 };
 use serde_json::{json, Value};
-use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{mpsc, oneshot, watch};
 
 const SOCKET: &str = "webauthn.sock";
-/// Longest line read from the socket, and longest native message.
+/// Longest line read from the socket.
 const MAX_MESSAGE: usize = 1024 * 1024;
 /// Waits before each try to reach the client's authenticator after it connects:
 /// dynamic channels open a moment after the session starts.
@@ -128,90 +125,30 @@ fn text_map(entries: Vec<(&str, CborValue)>) -> CborValue {
 #[derive(Debug, Clone)]
 struct Ceremony {
     create: bool,
-    client_data_json: Vec<u8>,
     /// The site asked for no attestation: it gets none, as from a local browser.
     strip_attestation: bool,
-    cred_props: bool,
     /// The only allowed credential; an authenticator may then leave it out.
     single_credential: Option<Vec<u8>>,
 }
 
-/// What the authenticator signs for the page.
-struct ClientData {
-    /// Empty when only the hash is known.
-    json: Vec<u8>,
-    hash: Vec<u8>,
-    /// Shown in the client's prompt.
-    origin: String,
-}
-
-/// From the browser extension's request, which names the calling site.
-fn client_data(create: bool, options: &Value) -> Result<ClientData> {
-    // The browser adds the calling site itself; a page can't set this one.
-    let caller = &options["extensions"]["remoteDesktopClientOverride"];
-    let origin = caller["origin"]
-        .as_str()
-        .context("the browser did not say which site is asking")?;
-    let same_origin = caller["sameOriginWithAncestors"].as_bool().unwrap_or(false);
-    let challenge = b64(&unb64(&options["challenge"], "challenge")?);
-    let kind = if create {
-        "webauthn.create"
-    } else {
-        "webauthn.get"
-    };
-    // Field order as in the WebAuthn spec's serialization.
-    let json = format!(
-        r#"{{"type":"{kind}","challenge":"{challenge}","origin":{},"crossOrigin":{}}}"#,
-        serde_json::to_string(origin)?,
-        !same_origin
-    )
-    .into_bytes();
-    Ok(ClientData {
-        hash: Sha256::digest(&json).to_vec(),
-        json,
-        origin: origin.to_owned(),
-    })
-}
-
-/// From the macOS passkey provider (`packaging-kerberos/passkey-provider`):
-/// macOS has checked the site against the RP ID, and passes only the hash.
-fn client_data_from_hash(create: bool, options: &Value) -> Result<ClientData> {
-    let hash = unb64(&options["clientDataHash"], "clientDataHash")?;
-    if hash.len() != 32 {
-        bail!("clientDataHash is not a SHA-256 hash");
-    }
-    let rp_id = if create {
-        &options["rp"]["id"]
-    } else {
-        &options["rpId"]
-    };
-    Ok(ClientData {
-        json: Vec::new(),
-        hash,
-        origin: format!(
-            "https://{}",
-            rp_id.as_str().context("the RP ID is missing")?
-        ),
-    })
-}
-
-/// The browser's `requestDetailsJson` as an MS-RDPEWA request.
+/// The passkey provider's request as an MS-RDPEWA request.
 fn build_request(
     create: bool,
     options: &Value,
     cancellation_id: [u8; 16],
     transaction_id: [u8; 16],
 ) -> Result<(RdpewaWebAuthnRequest, Ceremony)> {
-    let ClientData {
-        json: client_data_json,
-        hash,
-        origin,
-    } = if options["clientDataHash"].is_null() {
-        client_data(create, options)?
-    } else {
-        client_data_from_hash(create, options)?
-    };
+    let hash = unb64(&options["clientDataHash"], "clientDataHash")?;
+    if hash.len() != 32 {
+        bail!("clientDataHash is not a SHA-256 hash");
+    }
     let hash = CborValue::Bytes(hash);
+    let rp_id = if create {
+        &options["rp"]["id"]
+    } else {
+        &options["rpId"]
+    };
+    let rp_id = rp_id.as_str().context("the RP ID is missing")?;
 
     let selection = &options["authenticatorSelection"];
     let user_verification = if create {
@@ -226,15 +163,14 @@ fn build_request(
             _ => UserVerification::Preferred,
         },
         cancellation_id: Some(cancellation_id.to_vec()),
-        ui_origin: Some(origin),
+        // Shown in the client's prompt.
+        ui_origin: Some(format!("https://{rp_id}")),
         ..WebAuthnPara::default()
     };
 
     let mut ctap = BTreeMap::new();
     let mut single_credential = None;
-    let rp_id;
     if create {
-        rp_id = options["rp"]["id"].as_str().context("rp.id is missing")?;
         let user = &options["user"];
         let params: Vec<CborValue> = options["pubKeyCredParams"]
             .as_array()
@@ -292,7 +228,6 @@ fn build_request(
             );
         }
     } else {
-        rp_id = options["rpId"].as_str().context("rpId is missing")?;
         ctap.insert(CborKey::Int(1), text(rp_id));
         ctap.insert(CborKey::Int(2), hash);
         let (mut ids, allowed) = credentials(&options["allowCredentials"])?;
@@ -306,16 +241,14 @@ fn build_request(
 
     let ceremony = Ceremony {
         create,
-        client_data_json: client_data_json.clone(),
         strip_attestation: para.attestation == Attestation::None,
-        cred_props: options["extensions"]["credProps"].as_bool() == Some(true),
         single_credential,
     };
     let request = RdpewaWebAuthnRequest {
         rp_id: Some(rp_id.to_owned()),
         timeout_ms: u32::try_from(timeout_ms(options)).unwrap_or(u32::MAX),
         transaction_id,
-        client_data_json,
+        client_data_json: Vec::new(),
         para,
         body: WebAuthnRequestBody {
             subcommand: if create {
@@ -402,8 +335,8 @@ fn build_credential(c: &Ceremony, reply: &WebAuthnResponsePayload) -> Result<Val
     };
     let auth_data = bytes(2)?;
 
-    let (id, extensions, response) = if c.create {
-        let key = AttestedKey::parse(&auth_data).map_err(|e| bad(&format!("{e:#}")))?;
+    let (id, response) = if c.create {
+        let id = attested_id(&auth_data).map_err(|e| bad(&format!("{e:#}")))?;
         let (fmt, statement) = if c.strip_attestation {
             (text("none"), CborValue::Map(BTreeMap::new()))
         } else {
@@ -418,22 +351,8 @@ fn build_credential(c: &Ceremony, reply: &WebAuthnResponsePayload) -> Result<Val
             ("authData", CborValue::Bytes(auth_data.clone())),
         ]))
         .map_err(|e| bad(&e.to_string()))?;
-        let mut response = json!({
-            "clientDataJSON": b64(&c.client_data_json),
-            "authenticatorData": b64(&auth_data),
-            "attestationObject": b64(&object),
-            "transports": transports,
-            "publicKeyAlgorithm": key.algorithm,
-        });
-        if let Some(spki) = &key.spki {
-            response["publicKey"] = b64(spki).into();
-        }
-        let extensions = match info.resident_key {
-            Some(rk) if c.cred_props => json!({"credProps": {"rk": rk}}),
-            _ if c.cred_props => json!({"credProps": {}}),
-            _ => json!({}),
-        };
-        (key.id, extensions, response)
+        let response = json!({"attestationObject": b64(&object)});
+        (id, response)
     } else {
         let id = map
             .get(&CborKey::Int(1))
@@ -444,7 +363,6 @@ fn build_credential(c: &Ceremony, reply: &WebAuthnResponsePayload) -> Result<Val
             .or_else(|| c.single_credential.clone())
             .ok_or_else(|| bad("the credential id is missing"))?;
         let mut response = json!({
-            "clientDataJSON": b64(&c.client_data_json),
             "authenticatorData": b64(&auth_data),
             "signature": b64(&bytes(3)?),
         });
@@ -456,108 +374,25 @@ fn build_credential(c: &Ceremony, reply: &WebAuthnResponsePayload) -> Result<Val
         if let Some(user) = user {
             response["userHandle"] = b64(user).into();
         }
-        (id, json!({}), response)
+        (id, response)
     };
     Ok(json!({
         "id": b64(&id),
         "rawId": b64(&id),
         "type": "public-key",
         "authenticatorAttachment": attachment,
-        "clientExtensionResults": extensions,
         "response": response,
     }))
 }
 
-/// The new credential in a registration's authenticator data.
-struct AttestedKey {
-    id: Vec<u8>,
-    algorithm: i64,
-    /// The public key as a DER SubjectPublicKeyInfo, for the usual key types.
-    spki: Option<Vec<u8>>,
-}
-
-impl AttestedKey {
-    /// 32 bytes RP ID hash, 1 flags, 4 counter, 16 AAGUID, 2 length, ID, COSE key.
-    fn parse(auth_data: &[u8]) -> Result<Self> {
-        const ID_AT: usize = 55;
-        let length = auth_data.get(53..ID_AT).context("no credential data")?;
-        let end = ID_AT + usize::from(u16::from_be_bytes([length[0], length[1]]));
-        let id = auth_data
-            .get(ID_AT..end)
-            .context("credential id cut short")?;
-        let mut rest = ironrdp_core::ReadCursor::new(&auth_data[end..]);
-        let key = ironrdp_rdpewa::pdu::decode_value(&mut rest).map_err(|e| anyhow!("{e}"))?;
-        let key = key.as_map().map_err(|e| anyhow!("{e}"))?;
-        let bytes = |k: i64| key.get(&CborKey::Int(k)).and_then(|v| v.as_bytes().ok());
-        let algorithm = key
-            .get(&CborKey::Int(3))
-            .and_then(|v| v.as_i64().ok())
-            .context("the key has no algorithm")?;
-        let spki = match algorithm {
-            // ES256: id-ecPublicKey, prime256v1, uncompressed point.
-            -7 => bytes(-2)
-                .zip(bytes(-3))
-                .filter(|(x, y)| x.len() == 32 && y.len() == 32)
-                .map(|(x, y)| {
-                    let mut der = vec![
-                        0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02,
-                        0x01, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07, 0x03,
-                        0x42, 0x00, 0x04,
-                    ];
-                    der.extend_from_slice(x);
-                    der.extend_from_slice(y);
-                    der
-                }),
-            // EdDSA: Ed25519.
-            -8 => bytes(-2).filter(|x| x.len() == 32).map(|x| {
-                let mut der = vec![
-                    0x30, 0x2A, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70, 0x03, 0x21, 0x00,
-                ];
-                der.extend_from_slice(x);
-                der
-            }),
-            // RS256: rsaEncryption, NULL.
-            -257 => bytes(-1).zip(bytes(-2)).map(|(n, e)| {
-                let key = der(0x30, &[der_uint(n), der_uint(e)].concat());
-                let algorithm = [
-                    0x30, 0x0D, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01,
-                    0x05, 0x00,
-                ];
-                let bits = der(0x03, &[&[0][..], &key].concat());
-                der(0x30, &[&algorithm[..], &bits].concat())
-            }),
-            _ => None,
-        };
-        Ok(Self {
-            id: id.to_vec(),
-            algorithm,
-            spki,
-        })
-    }
-}
-
-fn der(tag: u8, body: &[u8]) -> Vec<u8> {
-    let mut out = vec![tag];
-    let len = body.len().to_be_bytes();
-    let len = &len[len.iter().take_while(|&&b| b == 0).count()..];
-    if body.len() < 0x80 {
-        out.push(body.len() as u8);
-    } else {
-        out.push(0x80 | len.len() as u8);
-        out.extend_from_slice(len);
-    }
-    out.extend_from_slice(body);
-    out
-}
-
-fn der_uint(n: &[u8]) -> Vec<u8> {
-    let n = &n[n.iter().take_while(|&&b| b == 0).count()..];
-    let mut body = Vec::with_capacity(n.len() + 1);
-    if n.first().map_or(true, |&b| b >= 0x80) {
-        body.push(0);
-    }
-    body.extend_from_slice(n);
-    der(0x02, &body)
+/// The new credential's ID in a registration's authenticator data: 32 bytes RP
+/// ID hash, 1 flags, 4 counter, 16 AAGUID, 2 length, ID, public key.
+fn attested_id(auth_data: &[u8]) -> Result<Vec<u8>> {
+    const ID_AT: usize = 55;
+    let length = auth_data.get(53..ID_AT).context("no credential data")?;
+    let end = ID_AT + usize::from(u16::from_be_bytes([length[0], length[1]]));
+    let id = auth_data.get(ID_AT..end).context("credential id cut short")?;
+    Ok(id.to_vec())
 }
 
 // ---------------------------------------------------------------------------
@@ -694,7 +529,7 @@ impl Bridge {
                 }
             }
             tracing::info!(
-                "WebAuthn: no client with WebAuthn; browsers use the Mac's own passkeys"
+                "WebAuthn: no client with WebAuthn; sites use the Mac's own passkeys"
             );
         });
     }
@@ -756,7 +591,7 @@ impl Bridge {
         result
     }
 
-    /// Serves the browser's end of the bridge until the process exits.
+    /// Serves the passkey provider until the process exits.
     pub async fn serve(self, events: mpsc::UnboundedSender<ServerEvent>, path: PathBuf) {
         let _ = self.events.set(events);
         let listener = match crate::local_socket::bind_private(&path) {
@@ -767,21 +602,21 @@ impl Bridge {
             }
         };
         #[cfg(target_os = "macos")]
-        let callers = crate::peer_signature::Callers::of_this_app();
+        let provider = crate::peer_signature::Provider::of_this_app();
         #[cfg(target_os = "macos")]
-        if callers.is_none() {
-            tracing::warn!("WebAuthn: this build has no developer signature, so any program of this user can ask");
+        if provider.is_none() {
+            tracing::warn!("WebAuthn: this build has no developer signature, so any program of this user can use this socket");
         }
-        tracing::info!(path = %path.display(), "WebAuthn: waiting for the passkey provider or browser extension");
+        tracing::info!(path = %path.display(), "WebAuthn: waiting for the passkey provider");
         loop {
             match listener.accept().await {
                 Ok((sock, _)) if crate::local_socket::peer_allowed(&sock, false) => {
                     #[cfg(target_os = "macos")]
-                    if callers.as_ref().is_some_and(|callers| !callers.allow(&sock)) {
-                        tracing::warn!("WebAuthn: refusing a program that is not this app's");
+                    if provider.as_ref().is_some_and(|provider| !provider.is_peer(&sock)) {
+                        tracing::warn!("WebAuthn: refusing a program that is not the passkey provider");
                         continue;
                     }
-                    tokio::spawn(self.clone().serve_browser(sock));
+                    tokio::spawn(self.clone().serve_provider(sock));
                 }
                 Ok(_) => tracing::debug!("WebAuthn: refusing a connection from another user"),
                 Err(e) => {
@@ -792,7 +627,7 @@ impl Bridge {
         }
     }
 
-    async fn serve_browser(self, sock: tokio::net::UnixStream) {
+    async fn serve_provider(self, sock: tokio::net::UnixStream) {
         let (read, mut write) = sock.into_split();
         let mut read = tokio::io::BufReader::new(read);
         let (out, mut outgoing) = mpsc::unbounded_channel::<Value>();
@@ -852,7 +687,6 @@ impl Bridge {
                             .ceremony(kind == "create", &message["options"], canceled)
                             .await
                     }
-                    "uvpaa" => Ok(json!(matches!(bridge.iuvpaa().await, Some(Ok(true))))),
                     _ => Err(dom("NotSupportedError", "unknown request")),
                 };
                 let _ = out.send(match result {
@@ -862,7 +696,7 @@ impl Bridge {
                 });
             });
         }
-        // The browser is gone: nobody is left to use an open prompt's answer.
+        // The provider is gone: nobody is left to use an open prompt's answer.
         for (_, cancel) in cancels {
             let _ = cancel.send(());
         }
@@ -898,158 +732,6 @@ impl ConnectionHandler for WebAuthnHook {
         self.0.probe(&DISCONNECT_PROBES);
         PostConnectionAction::Continue
     }
-}
-
-// ---------------------------------------------------------------------------
-// Native messaging host: the browser runs this binary
-// ---------------------------------------------------------------------------
-
-/// The browser's name for this program, in `edge-extension/background.js`.
-const NATIVE_HOST: &str = "local.macos_rdp_server.webauthn";
-/// The ID that the key in `edge-extension/manifest.json` gives the extension.
-const EXTENSION_ID: &str = include_str!("../packaging-kerberos/edge-extension/extension-id.txt");
-
-/// Tells Edge which program its extension may run, if Edge has been used and this is the app.
-#[cfg(target_os = "macos")]
-pub fn install_native_host() {
-    let (Ok(exe), Some(home)) = (std::env::current_exe(), std::env::var_os("HOME")) else {
-        return;
-    };
-    let edge = PathBuf::from(home).join("Library/Application Support/Microsoft Edge");
-    if !exe.to_string_lossy().contains(".app/Contents/MacOS/") || !edge.is_dir() {
-        return;
-    }
-    if let Err(e) = write_native_host(&edge.join("NativeMessagingHosts"), &exe) {
-        tracing::warn!(error = %e, "WebAuthn: Edge's extension will not find this app");
-    }
-}
-
-fn write_native_host(dir: &std::path::Path, exe: &std::path::Path) -> std::io::Result<()> {
-    let manifest = json!({
-        "name": NATIVE_HOST,
-        "description": "macOS RDP Server: websites use the remote client's Windows Hello or security key",
-        "path": exe,
-        "type": "stdio",
-        "allowed_origins": [format!("chrome-extension://{}/", EXTENSION_ID.trim())],
-    });
-    let path = dir.join(format!("{NATIVE_HOST}.json"));
-    let current = std::fs::read(&path).ok();
-    if current.and_then(|text| serde_json::from_slice::<Value>(&text).ok()).as_ref() == Some(&manifest) {
-        return Ok(());
-    }
-    std::fs::create_dir_all(dir)?;
-    std::fs::write(path, format!("{manifest:#}\n"))
-}
-
-/// Which file this program is, to notice that the app was replaced.
-fn program_file() -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt as _;
-    let file = std::fs::metadata(std::env::current_exe().ok()?).ok()?;
-    Some((file.dev(), file.ino()))
-}
-
-/// Whether the browser started this process: it passes the extension's origin.
-pub fn is_native_host_arg(arg: &str) -> bool {
-    arg.starts_with("chrome-extension://")
-}
-
-/// Relays between the browser (length-prefixed JSON on stdin and stdout) and the
-/// server's socket (JSON lines), until the browser closes stdin. While no server
-/// runs, the browser is told that there is no session.
-pub fn run_native_host() -> i32 {
-    let Some(path) = socket_path() else {
-        return 1;
-    };
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(r) => r,
-        Err(_) => return 1,
-    };
-    let code = runtime.block_on(relay(tokio::io::stdin(), tokio::io::stdout(), path));
-    // Tokio reads stdin on a thread that can't be stopped.
-    runtime.shutdown_background();
-    code
-}
-
-async fn relay(
-    mut stdin: impl tokio::io::AsyncRead + Unpin + Send + 'static,
-    mut stdout: impl tokio::io::AsyncWrite + Unpin,
-    path: PathBuf,
-) -> i32 {
-    let started_as = program_file();
-    let (tx, mut from_browser) = mpsc::unbounded_channel::<Vec<u8>>();
-    tokio::spawn(async move {
-        loop {
-            let mut len = [0; 4];
-            if stdin.read_exact(&mut len).await.is_err() {
-                return;
-            }
-            let len = u32::from_ne_bytes(len) as usize;
-            if len > MAX_MESSAGE {
-                return;
-            }
-            let mut body = vec![0; len];
-            if stdin.read_exact(&mut body).await.is_err() || tx.send(body).is_err() {
-                return;
-            }
-        }
-    });
-    loop {
-        if let Ok(sock) = tokio::net::UnixStream::connect(&path).await {
-            let (read, mut write) = sock.into_split();
-            let mut lines = tokio::io::BufReader::new(read).lines();
-            loop {
-                tokio::select! {
-                    line = lines.next_line() => match line {
-                        Ok(Some(line)) => {
-                            if send_native(&mut stdout, line.as_bytes()).await.is_err() {
-                                return 0;
-                            }
-                        }
-                        _ => break,
-                    },
-                    message = from_browser.recv() => {
-                        let Some(mut message) = message else { return 0 };
-                        // One line per message; the browser's JSON has no raw newlines.
-                        message.retain(|&b| b != b'\n');
-                        message.push(b'\n');
-                        if write.write_all(&message).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        // The server only accepts its own version; the extension starts the new one.
-        if program_file() != started_as {
-            return 0;
-        }
-        // No server, or it went away: requests under way won't be answered.
-        let gone = json!({"type": "state", "active": false}).to_string();
-        if send_native(&mut stdout, gone.as_bytes()).await.is_err() {
-            return 0;
-        }
-        let retry = tokio::time::sleep(Duration::from_secs(3));
-        tokio::pin!(retry);
-        loop {
-            tokio::select! {
-                () = &mut retry => break,
-                message = from_browser.recv() => if message.is_none() { return 0 },
-            }
-        }
-    }
-}
-
-async fn send_native(
-    stdout: &mut (impl tokio::io::AsyncWrite + Unpin),
-    body: &[u8],
-) -> std::io::Result<()> {
-    let len = u32::try_from(body.len()).map_err(std::io::Error::other)?;
-    stdout.write_all(&len.to_ne_bytes()).await?;
-    stdout.write_all(body).await?;
-    stdout.flush().await
 }
 
 #[cfg(test)]
