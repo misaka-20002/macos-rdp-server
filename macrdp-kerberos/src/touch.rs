@@ -14,6 +14,7 @@ use ironrdp_server::{
 use tokio::sync::mpsc;
 
 use crate::input::TouchInput;
+use crate::side_thread::{Side, SideThread};
 use crate::virtual_hid::{Description, Device};
 
 pub struct Touch(pub TouchInput);
@@ -24,13 +25,28 @@ impl ServerEventSender for Touch {
 
 impl RdpeiServerFactory for Touch {
     fn build_server(&self) -> RdpeiServer {
-        RdpeiServer::new(Box::new(Handler {
+        let handler = Handler {
             input: self.0.clone(),
             screens: BTreeMap::new(),
             fingers: BTreeMap::new(),
             gestures: Gestures::default(),
             native: false,
-        }))
+        };
+        RdpeiServer::new(Box::new(Side::new(SideThread::new("touch", 1000), handler)))
+    }
+}
+
+impl RdpeiHandler for Side<Handler> {
+    fn cs_ready(&mut self, pdu: CsReadyPdu) {
+        self.call(|h| h.cs_ready(pdu));
+    }
+
+    fn touch(&mut self, pdu: TouchEventPdu) {
+        self.call(|h| h.touch(pdu));
+    }
+
+    fn close(&mut self) {
+        self.call(Handler::close);
     }
 }
 

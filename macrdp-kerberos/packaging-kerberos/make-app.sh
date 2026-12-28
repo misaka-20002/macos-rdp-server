@@ -53,6 +53,11 @@ plutil -replace CFBundleName -string "macOS RDP Server" "$STAGE/Contents/Info.pl
 plutil -replace CFBundleDisplayName -string "macOS RDP Server" "$STAGE/Contents/Info.plist"
 plutil -replace NSLocalNetworkUsageDescription \
     -string "macOS RDP Server exchanges remote desktop data with computers on your network." "$STAGE/Contents/Info.plist"
+# Shown when macOS asks whether the app may read a file that is copied to the client.
+for PLACE in DesktopFolder DocumentsFolder DownloadsFolder RemovableVolumes NetworkVolumes; do
+    plutil -replace "NS${PLACE}UsageDescription" \
+        -string "Files you copy here can then be pasted on the computer you connect from." "$STAGE/Contents/Info.plist"
+done
 cp "$ROOT/target/release/macrdp" "$STAGE/Contents/MacOS/macrdp"
 "$ROOT/packaging/make-bundle-icon.sh" "$STAGE" "$ROOT/packaging/icon.png"
 codesign "${SIGN[@]}" -s "$IDENTITY" "$STAGE"

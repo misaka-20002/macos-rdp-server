@@ -147,7 +147,7 @@ fn release_device(key: &str) {
 /// kernel's EP0 transfers by driving this same handle, so the client's device
 /// enumerates locally in `ioreg`.
 fn drive_device(handle: UsbHandle) {
-    tokio::spawn(async move {
+    crate::side_thread::spawn("usb", async move {
         // Fetch the descriptor BEFORE claiming: the dedup key is the device's stable
         // hardware identity, which only the descriptor carries (the client's instance
         // id varies per announce — see PRESENTED_DEVICES). This read is cheap and was

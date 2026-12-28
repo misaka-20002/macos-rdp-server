@@ -32,6 +32,8 @@
 
 use tokio::sync::mpsc;
 
+use crate::side_thread::{Side, SideThread};
+
 use ironrdp_server::{
     CameraSampleSink, RdCameraServer, RdCameraServerFactory, ServerEvent, ServerEventSender,
 };
@@ -260,7 +262,20 @@ impl RdCameraServerFactory for MacCamera {
     }
 
     fn build_sample_sink(&self) -> Option<Box<dyn CameraSampleSink>> {
-        Some(Box::new(CameraSink::new()))
+        // Two seconds or so of pictures.
+        let thread = SideThread::new("camera", 60);
+        Some(Box::new(Side::new(thread, CameraSink::new())))
+    }
+}
+
+impl CameraSampleSink for Side<CameraSink> {
+    fn on_media_type(&mut self, format: u8, width: u32, height: u32) {
+        self.call(move |sink| sink.on_media_type(format, width, height));
+    }
+
+    fn on_sample(&mut self, data: &[u8]) {
+        let data = data.to_vec();
+        self.call(move |sink| sink.on_sample(&data));
     }
 }
 

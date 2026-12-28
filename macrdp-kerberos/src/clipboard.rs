@@ -30,6 +30,8 @@ use ironrdp_server::{CliprdrServerFactory, ServerEvent, ServerEventSender};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+use crate::side_thread::{Side, SideThread};
+
 /// Hard ceiling on the number of bytes we'll return for a single RANGE
 /// request. mstsc and Microsoft Remote Desktop both chunk at <= 1 MiB in
 /// practice; this cap keeps a malicious or buggy peer from getting us to
@@ -475,6 +477,9 @@ struct AdvertiseState {
 
 #[derive(Debug)]
 pub struct MacCliprdr {
+    /// Where the backends run. All on one thread, so that a session's cleanup
+    /// is over before the next session starts.
+    thread: SideThread,
     sender: Sender,
     /// Absolute paths corresponding to the FILEGROUPDESCRIPTORW most recently
     /// pushed to the cliprdr server. Shared with every backend instance so
@@ -551,6 +556,7 @@ impl MacCliprdr {
             self_change_count.clone(),
         );
         Self {
+            thread: SideThread::new("clipboard", 1000),
             sender: Arc::new(Mutex::new(None)),
             file_paths: Arc::new(Mutex::new(Vec::new())),
             download_router: crate::file_promise::DownloadRouter::default(),
@@ -570,6 +576,7 @@ impl MacCliprdr {
 impl MacCliprdr {
     pub fn new() -> Self {
         Self {
+            thread: SideThread::new("clipboard", 1000),
             sender: Arc::new(Mutex::new(None)),
             file_paths: Arc::new(Mutex::new(Vec::new())),
             advertise_state: Arc::new(AdvertiseState::default()),
@@ -795,13 +802,12 @@ impl CliprdrBackendFactory for MacCliprdr {
         // clipboard channel. Balanced by the decrement in the backend's Drop.
         self.active_backends
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Box::new(MacCliprdrBackend {
+        let backend = MacCliprdrBackend {
             sender: self.sender.clone(),
             fetch: RemoteFetch::default(),
             rich_clipboard: self.rich_clipboard,
             active_backends: self.active_backends.clone(),
-            file_paths: self.file_paths.clone(),
-            locked_paths: std::collections::HashMap::new(),
+            files: MacFiles::new(self.sender.clone(), self.file_paths.clone()),
             #[cfg(target_os = "macos")]
             download_router: self.download_router.clone(),
             #[cfg(target_os = "macos")]
@@ -820,11 +826,117 @@ impl CliprdrBackendFactory for MacCliprdr {
             initial_advertise_pending: true,
             connect_fetch_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             initial_remote_copy_pending: true,
+        };
+        Box::new(SideClipboard {
+            files: backend.files.clone(),
+            #[cfg(target_os = "macos")]
+            download_router: self.download_router.clone(),
+            backend: Side::new(self.thread.clone(), backend),
         })
     }
 }
 
 impl CliprdrServerFactory for MacCliprdr {}
+
+/// What the server calls. All but the files copied on the Mac goes to the
+/// clipboard's thread: another app can take its time to hand over what it
+/// copied.
+#[derive(Debug)]
+struct SideClipboard {
+    backend: Side<MacCliprdrBackend>,
+    files: MacFiles,
+    #[cfg(target_os = "macos")]
+    download_router: crate::file_promise::DownloadRouter,
+}
+
+impl ironrdp_core::AsAny for SideClipboard {
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+        self
+    }
+}
+
+impl CliprdrBackend for SideClipboard {
+    fn temporary_directory(&self) -> &str {
+        TEMPORARY_DIRECTORY
+    }
+
+    fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
+        capabilities()
+    }
+
+    fn on_ready(&mut self) {
+        self.backend.call(MacCliprdrBackend::on_ready);
+    }
+
+    fn on_request_format_list(&mut self) {
+        self.backend.call(MacCliprdrBackend::on_request_format_list);
+    }
+
+    fn on_format_list_response(&mut self, ok: bool) {
+        self.backend.call(move |b| b.on_format_list_response(ok));
+    }
+
+    fn on_process_negotiated_capabilities(
+        &mut self,
+        capabilities: ClipboardGeneralCapabilityFlags,
+    ) {
+        self.backend
+            .call(move |b| b.on_process_negotiated_capabilities(capabilities));
+    }
+
+    fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]) {
+        let formats = available_formats.to_vec();
+        self.backend.call(move |b| b.on_remote_copy(&formats));
+    }
+
+    fn on_format_data_request(&mut self, request: FormatDataRequest) {
+        self.backend.call(|b| b.on_format_data_request(request));
+    }
+
+    fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
+        use ironrdp_core::IntoOwned;
+        let response = response.into_owned();
+        self.backend.call(|b| b.on_format_data_response(response));
+    }
+
+    fn on_file_contents_request(&mut self, request: FileContentsRequest) {
+        self.files.serve(request);
+    }
+
+    /// Straight to the download: the clipboard's thread may be waiting for an
+    /// app that waits for these bytes.
+    fn on_file_contents_response(&mut self, response: FileContentsResponse<'_>) {
+        #[cfg(target_os = "macos")]
+        {
+            use ironrdp_core::IntoOwned;
+            self.download_router.deliver(response.into_owned());
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = response;
+    }
+
+    fn on_lock(&mut self, data_id: LockDataId) {
+        self.files.lock(data_id);
+    }
+
+    fn on_unlock(&mut self, data_id: LockDataId) {
+        self.files.unlock(data_id);
+    }
+
+    fn on_remote_file_list(&mut self, files: &[FileDescriptor], clip_data_id: Option<u32>) {
+        let files = files.to_vec();
+        self.backend
+            .call(move |b| b.on_remote_file_list(&files, clip_data_id));
+    }
+
+    fn on_outgoing_locks_expired(&mut self, clip_data_ids: &[LockDataId]) {
+        let ids = clip_data_ids.to_vec();
+        self.backend.call(move |b| b.on_outgoing_locks_expired(&ids));
+    }
+}
 
 #[derive(Debug)]
 struct MacCliprdrBackend {
@@ -838,16 +950,7 @@ struct MacCliprdrBackend {
     // backend was built, decremented in Drop. Parks the pasteboard poller
     // while no client has a clipboard channel. See MacCliprdr::active_backends.
     active_backends: Arc<std::sync::atomic::AtomicUsize>,
-    // Shared with `MacCliprdr` so the poller and the backend agree on which
-    // paths back the currently-advertised FILEGROUPDESCRIPTORW.
-    file_paths: Paths,
-    // Mac→client file copy: the paths each client lock (clipDataId) was taken
-    // against. ironrdp-cliprdr snapshots its descriptor list on a Lock PDU and
-    // serves requests carrying that id from the snapshot, so a newer Mac copy
-    // can't change what a paste in progress receives. This is the matching
-    // snapshot of the paths, so `request.index` names the same file. See
-    // `on_lock`.
-    locked_paths: std::collections::HashMap<u32, Vec<PathBuf>>,
+    files: MacFiles,
     // Windows→Mac side: route FileContentsResponses to whichever download
     // task is awaiting the matching stream_id.
     #[cfg(target_os = "macos")]
@@ -1079,66 +1182,180 @@ impl MacCliprdrBackend {
             mark,
         );
     }
+}
 
-    /// Serve a single FileContentsRequest. A request carrying a clipDataId is
-    /// served from that lock's snapshot, the paths the client locked, and fails
-    /// if there is none; a request without one is served from the most recent
-    /// file-copy advertise. This mirrors how ironrdp-cliprdr picks the
-    /// descriptor list it validated the index against (it refuses a request
-    /// for an unknown lock before it reaches us). Returns `None` on any failure
-    /// so the caller can synthesize a CB_RESPONSE_FAIL.
-    fn serve_file_contents(
-        &self,
-        request: FileContentsRequest,
-    ) -> Option<FileContentsResponse<'static>> {
-        let idx = usize::try_from(request.index).ok()?;
-        let path = match request.data_id {
-            Some(id) => self.locked_paths.get(&id)?.get(idx).cloned()?,
-            None => self.file_paths.lock().unwrap().get(idx).cloned()?,
-        };
-        let meta = std::fs::metadata(&path)
-            .map_err(|e| warn!(?path, "metadata failed: {e}"))
-            .ok()?;
-        // Directories appear in FILEGROUPDESCRIPTORW so the client can render
-        // them in the paste UI, but they aren't byte-readable. Phase 3 (if
-        // we ever do recursive directory copy) would generate per-entry
-        // descriptors with relative_path set instead.
-        if meta.is_dir() {
-            debug!(?path, "file contents requested on a directory; refusing");
-            return None;
+/// Serves the files copied on the Mac to the client. It never blocks, so it
+/// runs where the server calls: a lock then holds the list of that moment.
+#[derive(Clone, Debug)]
+struct MacFiles {
+    sender: Sender,
+    // Shared with `MacCliprdr` so the poller and the backend agree on which
+    // paths back the currently-advertised FILEGROUPDESCRIPTORW.
+    file_paths: Paths,
+    // The paths each client lock (clipDataId) was taken against.
+    // ironrdp-cliprdr snapshots its descriptor list on a Lock PDU and serves
+    // requests carrying that id from the snapshot, so a newer Mac copy can't
+    // change what a paste in progress receives. This is the matching snapshot
+    // of the paths, so `request.index` names the same file. See `lock`.
+    locked_paths: Arc<Mutex<std::collections::HashMap<u32, Vec<PathBuf>>>>,
+}
+
+impl MacFiles {
+    fn new(sender: Sender, file_paths: Paths) -> Self {
+        Self {
+            sender,
+            file_paths,
+            locked_paths: Arc::default(),
         }
-        if request.flags.contains(FileContentsFlags::SIZE) {
-            debug!(
-                stream = request.stream_id,
-                ?path,
-                size = meta.len(),
-                "SIZE response"
-            );
-            return Some(FileContentsResponse::new_size_response(
-                request.stream_id,
-                meta.len(),
-            ));
-        }
-        if request.flags.contains(FileContentsFlags::RANGE) {
-            let bytes = read_file_range(&path, request.position, request.requested_size)
-                .map_err(|e| warn!(?path, "read failed: {e}"))
-                .ok()?;
-            debug!(
-                stream = request.stream_id,
-                ?path,
-                position = request.position,
-                returned = bytes.len(),
-                "RANGE response",
-            );
-            return Some(FileContentsResponse::new_data_response(
-                request.stream_id,
-                bytes,
-            ));
-        }
-        // Upstream's decode rejects flag combinations other than exactly-
-        // one-of {SIZE, RANGE}, so this is unreachable in practice.
-        None
     }
+
+    /// The Mac file a FileContentsRequest names, by index into the list the
+    /// client locked, or the current list if it names no lock (cliprdr answers
+    /// for an unknown lock before it reaches us).
+    fn requested_path(&self, request: &FileContentsRequest) -> Option<PathBuf> {
+        let idx = usize::try_from(request.index).ok()?;
+        match request.data_id {
+            Some(id) => self.locked_paths.lock().unwrap().get(&id)?.get(idx).cloned(),
+            None => self.file_paths.lock().unwrap().get(idx).cloned(),
+        }
+    }
+
+    fn serve(&self, request: FileContentsRequest) {
+        let stream_id = request.stream_id;
+        // This runs on the RDP server thread, and opening the file can block:
+        // macOS asks once before letting an app read the Desktop, Documents or
+        // Downloads folder, and holds the open until someone answers. Blocking
+        // here froze the picture that shows the question (2026-12-28), so the
+        // file is read on a thread of its own.
+        use std::sync::atomic::Ordering;
+        let sender = self.sender.clone();
+        let path = self.requested_path(&request);
+        let answer = move |response: Option<FileContentsResponse<'static>>| {
+            let response = response.unwrap_or_else(|| FileContentsResponse::new_error(stream_id));
+            send(
+                &sender,
+                ServerEvent::Clipboard(ClipboardMessage::SendFileContentsResponse(response)),
+            );
+        };
+        let Some(path) = path else {
+            answer(None);
+            return;
+        };
+        if MAX_FILE_READS <= FILE_READS.fetch_add(1, Ordering::Relaxed) {
+            FILE_READS.fetch_sub(1, Ordering::Relaxed);
+            warn!("too many file reads waiting; refusing one");
+            answer(None);
+            return;
+        }
+        let refuse = answer.clone();
+        let spawned = std::thread::Builder::new()
+            .name("macrdp-file-read".into())
+            .spawn(move || {
+                let response = serve_file_contents(&path, &request);
+                FILE_READS.fetch_sub(1, Ordering::Relaxed);
+                answer(response);
+            });
+        if let Err(e) = spawned {
+            FILE_READS.fetch_sub(1, Ordering::Relaxed);
+            warn!("couldn't start a thread to read a file: {e}");
+            refuse(None);
+        }
+    }
+
+    /// The client locked our clipboard (MS-RDPECLIP 3.1.5.3.2) before pasting
+    /// our files. ironrdp-cliprdr has just snapshotted its descriptor list for
+    /// this id; snapshot the paths too. At its cap ironrdp-cliprdr evicts its
+    /// oldest lock and reports it through `on_unlock` first, so the two maps
+    /// stay in step. It also calls this when it stored nothing, so the map is
+    /// capped here too.
+    ///
+    /// One window is left: the poller swaps in a new path list before the
+    /// server sends the matching descriptors, so a lock processed in between
+    /// (well under a millisecond) pairs the old descriptors with the new
+    /// paths. Closing it needs ironrdp-cliprdr to hand the backend its list.
+    fn lock(&self, data_id: LockDataId) {
+        let paths = self.file_paths.lock().unwrap().clone();
+        if paths.is_empty() {
+            return;
+        }
+        let mut locked = self.locked_paths.lock().unwrap();
+        if MAX_LOCKED_PATH_SNAPSHOTS <= locked.len()
+            && !locked.contains_key(&data_id.0)
+        {
+            warn!(
+                clip_data_id = data_id.0,
+                "too many clipboard locks held; this lock is served from the current file list"
+            );
+            return;
+        }
+        debug!(
+            clip_data_id = data_id.0,
+            files = paths.len(),
+            "clipboard lock: snapshotting file paths"
+        );
+        locked.insert(data_id.0, paths);
+    }
+    /// Release (MS-RDPECLIP 3.1.5.3.4), or ironrdp-cliprdr evicting its oldest
+    /// lock at its cap, which it reports the same way.
+    fn unlock(&self, data_id: LockDataId) {
+        self.locked_paths.lock().unwrap().remove(&data_id.0);
+    }
+}
+
+/// File reads for the client that may be under way at once, waiting for macOS
+/// to let us open the file included. Clients ask for one chunk at a time.
+const MAX_FILE_READS: usize = 64;
+static FILE_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Answer one FileContentsRequest from `path`. Returns `None` on any failure
+/// so the caller can synthesize a CB_RESPONSE_FAIL. May block, see
+/// `on_file_contents_request`.
+fn serve_file_contents(
+    path: &std::path::Path,
+    request: &FileContentsRequest,
+) -> Option<FileContentsResponse<'static>> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| warn!(?path, "metadata failed: {e}"))
+        .ok()?;
+    // Directories appear in FILEGROUPDESCRIPTORW so the client can render
+    // them in the paste UI, but they aren't byte-readable. Phase 3 (if
+    // we ever do recursive directory copy) would generate per-entry
+    // descriptors with relative_path set instead.
+    if meta.is_dir() {
+        debug!(?path, "file contents requested on a directory; refusing");
+        return None;
+    }
+    if request.flags.contains(FileContentsFlags::SIZE) {
+        debug!(
+            stream = request.stream_id,
+            ?path,
+            size = meta.len(),
+            "SIZE response"
+        );
+        return Some(FileContentsResponse::new_size_response(
+            request.stream_id,
+            meta.len(),
+        ));
+    }
+    if request.flags.contains(FileContentsFlags::RANGE) {
+        let bytes = read_file_range(path, request.position, request.requested_size)
+            .map_err(|e| warn!(?path, "read failed: {e}"))
+            .ok()?;
+        debug!(
+            stream = request.stream_id,
+            ?path,
+            position = request.position,
+            returned = bytes.len(),
+            "RANGE response",
+        );
+        return Some(FileContentsResponse::new_data_response(
+            request.stream_id,
+            bytes,
+        ));
+    }
+    // Upstream's decode rejects flag combinations other than exactly-
+    // one-of {SIZE, RANGE}, so this is unreachable in practice.
+    None
 }
 
 /// Whether to ignore the client's connect-time Format List instead of fetching
@@ -1352,40 +1569,46 @@ fn read_file_range(
     Ok(buf)
 }
 
+const TEMPORARY_DIRECTORY: &str = "/tmp";
+
+fn capabilities() -> ClipboardGeneralCapabilityFlags {
+    // STREAM_FILECLIP_ENABLED is the gate that lets either side use
+    // FileGroupDescriptorW + FileContents{Request,Response}. Without
+    // it, clients won't advertise file paste at all.
+    //
+    // CAN_LOCK_CLIPDATA enables cliprdr's automatic Lock/Unlock cycle
+    // around incoming file-list pastes ([MS-RDPECLIP] 1.3.2.3 / Figure
+    // 3). Without it, the upstream `send_lock` short-circuits (see
+    // vendor/ironrdp-cliprdr/src/lib.rs:929) and Windows Explorer is
+    // never told when we're "done" with a FileGroupDescriptorW it
+    // gave us. Symptom on mstsc: after a successful file paste, a
+    // rapid follow-up Ctrl-C in Windows is silently dropped (no
+    // FormatList reaches the Mac), and very large downloads can be
+    // released mid-stream (CB_RESPONSE_FAIL) when the source app
+    // decides the descriptor isn't being held. Advertising the cap
+    // lets cliprdr issue LockData on the incoming format list and
+    // UnlockData on supersession/timeout automatically.
+    //
+    // FILECLIP_NO_FILE_PATHS says file lists carry no source paths.
+    // Without it a client may use paths into its own drives instead
+    // ([MS-RDPECLIP] 3.1.1.3), which only works when they are redirected.
+    // We never send absolute paths (`descriptor_fits_wire`).
+    //
+    // HUGE_FILE_SUPPORT_ENABLED allows reads past 2 GiB; without it
+    // ironrdp-cliprdr refuses to ask for them.
+    ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED
+        | ClipboardGeneralCapabilityFlags::FILECLIP_NO_FILE_PATHS
+        | ClipboardGeneralCapabilityFlags::CAN_LOCK_CLIPDATA
+        | ClipboardGeneralCapabilityFlags::HUGE_FILE_SUPPORT_ENABLED
+}
+
 impl CliprdrBackend for MacCliprdrBackend {
     fn temporary_directory(&self) -> &str {
-        "/tmp"
+        TEMPORARY_DIRECTORY
     }
 
     fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
-        // STREAM_FILECLIP_ENABLED is the gate that lets either side use
-        // FileGroupDescriptorW + FileContents{Request,Response}. Without
-        // it, clients won't advertise file paste at all.
-        //
-        // CAN_LOCK_CLIPDATA enables cliprdr's automatic Lock/Unlock cycle
-        // around incoming file-list pastes ([MS-RDPECLIP] 1.3.2.3 / Figure
-        // 3). Without it, the upstream `send_lock` short-circuits (see
-        // vendor/ironrdp-cliprdr/src/lib.rs:929) and Windows Explorer is
-        // never told when we're "done" with a FileGroupDescriptorW it
-        // gave us. Symptom on mstsc: after a successful file paste, a
-        // rapid follow-up Ctrl-C in Windows is silently dropped (no
-        // FormatList reaches the Mac), and very large downloads can be
-        // released mid-stream (CB_RESPONSE_FAIL) when the source app
-        // decides the descriptor isn't being held. Advertising the cap
-        // lets cliprdr issue LockData on the incoming format list and
-        // UnlockData on supersession/timeout automatically.
-        //
-        // FILECLIP_NO_FILE_PATHS says file lists carry no source paths.
-        // Without it a client may use paths into its own drives instead
-        // ([MS-RDPECLIP] 3.1.1.3), which only works when they are redirected.
-        // We never send absolute paths (`descriptor_fits_wire`).
-        //
-        // HUGE_FILE_SUPPORT_ENABLED allows reads past 2 GiB; without it
-        // ironrdp-cliprdr refuses to ask for them.
-        ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED
-            | ClipboardGeneralCapabilityFlags::FILECLIP_NO_FILE_PATHS
-            | ClipboardGeneralCapabilityFlags::CAN_LOCK_CLIPDATA
-            | ClipboardGeneralCapabilityFlags::HUGE_FILE_SUPPORT_ENABLED
+        capabilities()
     }
 
     fn on_ready(&mut self) {
@@ -1402,7 +1625,7 @@ impl CliprdrBackend for MacCliprdrBackend {
             // (`skip_connect_time_fetch`), this advertise is the only thing
             // that syncs the two clipboards, and mstsc can reject it.
             let sender = self.sender.clone();
-            let file_paths = self.file_paths.clone();
+            let file_paths = self.files.file_paths.clone();
             let rich = self.rich_clipboard;
             let state = self.advertise_state.clone();
             let own = self.own_writes();
@@ -1420,11 +1643,11 @@ impl CliprdrBackend for MacCliprdrBackend {
             });
             return;
         }
-        advertise_pasteboard(&self.sender, &self.file_paths, self.rich_clipboard);
+        advertise_pasteboard(&self.sender, &self.files.file_paths, self.rich_clipboard);
     }
 
     fn on_request_format_list(&mut self) {
-        advertise_pasteboard(&self.sender, &self.file_paths, self.rich_clipboard);
+        advertise_pasteboard(&self.sender, &self.files.file_paths, self.rich_clipboard);
     }
 
     fn on_format_list_response(&mut self, ok: bool) {
@@ -1553,6 +1776,7 @@ impl CliprdrBackend for MacCliprdrBackend {
 
     fn on_remote_file_list(&mut self, files: &[FileDescriptor], clip_data_id: Option<u32>) {
         // The file-list request is answered here, not via on_format_data_response.
+        self.reply_arrived();
         if self.discard_stale_reply() {
             return;
         }
@@ -1764,11 +1988,7 @@ impl CliprdrBackend for MacCliprdrBackend {
     }
 
     fn on_file_contents_request(&mut self, request: FileContentsRequest) {
-        let stream_id = request.stream_id;
-        let response = self
-            .serve_file_contents(request)
-            .unwrap_or_else(|| FileContentsResponse::new_error(stream_id));
-        self.push(ClipboardMessage::SendFileContentsResponse(response));
+        self.files.serve(request);
     }
     fn on_file_contents_response(&mut self, response: FileContentsResponse<'_>) {
         // Owned copy so we can hand it to the awaiting task (which lives
@@ -1781,42 +2001,11 @@ impl CliprdrBackend for MacCliprdrBackend {
         #[cfg(not(target_os = "macos"))]
         let _ = response;
     }
-    /// The client locked our clipboard (MS-RDPECLIP 3.1.5.3.2) before pasting
-    /// our files. ironrdp-cliprdr has just snapshotted its descriptor list for
-    /// this id; snapshot the paths too. At its cap ironrdp-cliprdr evicts its
-    /// oldest lock and reports it through `on_unlock` first, so the two maps
-    /// stay in step. It also calls this when it stored nothing, so the map is
-    /// capped here too.
-    ///
-    /// One window is left: the poller swaps in a new path list before the
-    /// server sends the matching descriptors, so a lock processed in between
-    /// (well under a millisecond) pairs the old descriptors with the new
-    /// paths. Closing it needs ironrdp-cliprdr to hand the backend its list.
     fn on_lock(&mut self, data_id: LockDataId) {
-        let paths = self.file_paths.lock().unwrap().clone();
-        if paths.is_empty() {
-            return;
-        }
-        if MAX_LOCKED_PATH_SNAPSHOTS <= self.locked_paths.len()
-            && !self.locked_paths.contains_key(&data_id.0)
-        {
-            warn!(
-                clip_data_id = data_id.0,
-                "too many clipboard locks held; this lock is served from the current file list"
-            );
-            return;
-        }
-        debug!(
-            clip_data_id = data_id.0,
-            files = paths.len(),
-            "clipboard lock: snapshotting file paths"
-        );
-        self.locked_paths.insert(data_id.0, paths);
+        self.files.lock(data_id);
     }
-    /// Release (MS-RDPECLIP 3.1.5.3.4), or ironrdp-cliprdr evicting its oldest
-    /// lock at its cap, which it reports the same way.
     fn on_unlock(&mut self, data_id: LockDataId) {
-        self.locked_paths.remove(&data_id.0);
+        self.files.unlock(data_id);
     }
 
     /// Fires once per Windows clipboard transition, with the lock IDs
@@ -2038,62 +2227,69 @@ mod pb {
     /// walked directory) to avoid following them into unintended paths and
     /// to prevent cycles. Unreadable paths or directories we can't open are
     /// logged but don't abort the rest of the walk.
+    ///
+    /// The walk runs after the pasteboard is released: macOS can hold it until
+    /// the user allows access to the folder, and the RDP server thread would
+    /// then wait for the pasteboard.
     pub fn read_files() -> Vec<FileEntry> {
+        let mut out: Vec<FileEntry> = Vec::new();
+        'items: for path in file_paths() {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned)
+            else {
+                continue;
+            };
+            // symlink_metadata so we don't transparently follow a
+            // top-level symlink into someone else's filesystem subtree.
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(e) => {
+                    tracing::warn!(?path, "metadata failed for pasteboard item: {e}");
+                    continue;
+                }
+            };
+            if meta.file_type().is_symlink() {
+                tracing::debug!(?path, "skipping symlink on pasteboard");
+                continue;
+            }
+            let is_dir = meta.is_dir();
+            let size = if is_dir { None } else { Some(meta.len()) };
+            out.push(FileEntry {
+                name: name.clone(),
+                size,
+                is_dir,
+                path: path.clone(),
+                relative_path: None,
+            });
+            if out.len() >= MAX_FILES_PER_COPY {
+                break 'items;
+            }
+            if is_dir && !walk_inner(&mut out, &path, name) {
+                break 'items;
+            }
+        }
+        if out.len() >= MAX_FILES_PER_COPY {
+            tracing::warn!(
+                cap = MAX_FILES_PER_COPY,
+                "file list truncated at cap; deeper entries omitted from this paste"
+            );
+        }
+        out
+    }
+
+    /// The paths of the files on the pasteboard.
+    fn file_paths() -> Vec<std::path::PathBuf> {
         let _pb_guard = super::pasteboard_guard();
         autoreleasepool(|_| unsafe {
             let pb = super::pasteboard();
             let Some(items) = pb.pasteboardItems() else {
                 return Vec::new();
             };
-            let mut out: Vec<FileEntry> = Vec::new();
-            'items: for i in 0..items.count() {
-                let item = items.objectAtIndex(i);
-                let Some(url_str) = item.stringForType(NSPasteboardTypeFileURL) else {
-                    continue;
-                };
-                let Some(path) = resolve_file_url(&url_str) else {
-                    continue;
-                };
-                let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned)
-                else {
-                    continue;
-                };
-                // symlink_metadata so we don't transparently follow a
-                // top-level symlink into someone else's filesystem subtree.
-                let meta = match std::fs::symlink_metadata(&path) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        tracing::warn!(?path, "metadata failed for pasteboard item: {e}");
-                        continue;
-                    }
-                };
-                if meta.file_type().is_symlink() {
-                    tracing::debug!(?path, "skipping symlink on pasteboard");
-                    continue;
-                }
-                let is_dir = meta.is_dir();
-                let size = if is_dir { None } else { Some(meta.len()) };
-                out.push(FileEntry {
-                    name: name.clone(),
-                    size,
-                    is_dir,
-                    path: path.clone(),
-                    relative_path: None,
-                });
-                if out.len() >= MAX_FILES_PER_COPY {
-                    break 'items;
-                }
-                if is_dir && !walk_inner(&mut out, &path, name) {
-                    break 'items;
-                }
-            }
-            if out.len() >= MAX_FILES_PER_COPY {
-                tracing::warn!(
-                    cap = MAX_FILES_PER_COPY,
-                    "file list truncated at cap; deeper entries omitted from this paste"
-                );
-            }
-            out
+            (0..items.count())
+                .filter_map(|i| {
+                    let url = items.objectAtIndex(i).stringForType(NSPasteboardTypeFileURL)?;
+                    resolve_file_url(&url)
+                })
+                .collect()
         })
     }
 
@@ -2456,6 +2652,40 @@ mod tests {
         }
     }
 
+    fn serve(
+        backend: &MacCliprdrBackend,
+        request: FileContentsRequest,
+    ) -> Option<FileContentsResponse<'static>> {
+        serve_file_contents(&backend.files.requested_path(&request)?, &request)
+    }
+
+    /// Opening a FIFO nobody writes to waits, as opening a file on the Desktop
+    /// does while macOS asks the user.
+    #[test]
+    fn a_file_that_takes_time_to_open_holds_up_nobody() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let path = std::env::temp_dir().join(format!("macrdp-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(made.unwrap().success());
+        let files = MacFiles::new(
+            Arc::new(Mutex::new(Some(tx))),
+            Arc::new(Mutex::new(vec![path.clone()])),
+        );
+        files.serve(range_request(0, None));
+        assert!(rx.try_recv().is_err(), "nothing to answer yet");
+        // The open goes on now. (A FIFO can't seek, so the answer is an error.)
+        let writer = std::fs::OpenOptions::new().write(true).open(&path);
+        let Some(ServerEvent::Clipboard(ClipboardMessage::SendFileContentsResponse(answer))) =
+            rx.blocking_recv()
+        else {
+            panic!("no answer");
+        };
+        drop(writer);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(answer.stream_id(), 1);
+    }
+
     fn range_request(index: i32, data_id: Option<u32>) -> FileContentsRequest {
         FileContentsRequest {
             stream_id: 1,
@@ -2486,19 +2716,17 @@ mod tests {
         let (mut backend, _rx) = test_backend();
         let a = tmpfile(b"copy A");
         let b = tmpfile(b"copy B");
-        *backend.file_paths.lock().unwrap() = vec![a.0.clone()];
+        *backend.files.file_paths.lock().unwrap() = vec![a.0.clone()];
         backend.on_lock(LockDataId(7));
-        *backend.file_paths.lock().unwrap() = vec![b.0.clone()];
+        *backend.files.file_paths.lock().unwrap() = vec![b.0.clone()];
 
-        let locked = backend
-            .serve_file_contents(range_request(0, Some(7)))
-            .unwrap();
+        let locked = serve(&backend, range_request(0, Some(7))).unwrap();
         assert_eq!(
             locked.data(),
             b"copy A",
             "a request under lock 7 reads what was locked"
         );
-        let current = backend.serve_file_contents(range_request(0, None)).unwrap();
+        let current = serve(&backend, range_request(0, None)).unwrap();
         assert_eq!(
             current.data(),
             b"copy B",
@@ -2514,18 +2742,12 @@ mod tests {
     fn a_request_for_an_unknown_or_released_lock_fails() {
         let (mut backend, _rx) = test_backend();
         let a = tmpfile(b"copy A");
-        *backend.file_paths.lock().unwrap() = vec![a.0.clone()];
-        assert!(backend
-            .serve_file_contents(range_request(0, Some(8)))
-            .is_none());
+        *backend.files.file_paths.lock().unwrap() = vec![a.0.clone()];
+        assert!(serve(&backend, range_request(0, Some(8))).is_none());
         backend.on_lock(LockDataId(7));
-        assert!(backend
-            .serve_file_contents(range_request(0, Some(7)))
-            .is_some());
+        assert!(serve(&backend, range_request(0, Some(7))).is_some());
         backend.on_unlock(LockDataId(7));
-        assert!(backend
-            .serve_file_contents(range_request(0, Some(7)))
-            .is_none());
+        assert!(serve(&backend, range_request(0, Some(7))).is_none());
     }
 
     /// ironrdp-cliprdr calls `on_lock` even when it holds no file list, so a
@@ -2535,18 +2757,18 @@ mod tests {
     fn lock_snapshots_are_capped_and_skip_an_empty_list() {
         let (mut backend, _rx) = test_backend();
         backend.on_lock(LockDataId(1));
-        assert!(backend.locked_paths.is_empty(), "nothing to snapshot");
+        assert!(backend.files.locked_paths.lock().unwrap().is_empty(), "nothing to snapshot");
 
         let a = tmpfile(b"copy A");
-        *backend.file_paths.lock().unwrap() = vec![a.0.clone()];
+        *backend.files.file_paths.lock().unwrap() = vec![a.0.clone()];
         let cap = u32::try_from(MAX_LOCKED_PATH_SNAPSHOTS).unwrap();
         for id in 0..cap + 10 {
             backend.on_lock(LockDataId(id));
         }
-        assert_eq!(backend.locked_paths.len(), MAX_LOCKED_PATH_SNAPSHOTS);
+        assert_eq!(backend.files.locked_paths.lock().unwrap().len(), MAX_LOCKED_PATH_SNAPSHOTS);
         backend.on_lock(LockDataId(0));
         assert_eq!(
-            backend.locked_paths.len(),
+            backend.files.locked_paths.lock().unwrap().len(),
             MAX_LOCKED_PATH_SNAPSHOTS,
             "re-locking a held id at the cap still works"
         );
@@ -2710,13 +2932,13 @@ mod tests {
     #[cfg(target_os = "macos")]
     fn test_backend() -> (MacCliprdrBackend, mpsc::UnboundedReceiver<ServerEvent>) {
         let (tx, rx) = mpsc::unbounded_channel();
+        let sender = Arc::new(Mutex::new(Some(tx)));
         let backend = MacCliprdrBackend {
-            sender: Arc::new(Mutex::new(Some(tx))),
+            files: MacFiles::new(sender.clone(), Arc::default()),
+            sender,
             fetch: RemoteFetch::default(),
             rich_clipboard: true,
             active_backends: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
-            file_paths: Arc::new(Mutex::new(Vec::new())),
-            locked_paths: std::collections::HashMap::new(),
             download_router: crate::file_promise::DownloadRouter::default(),
             paste_temp_dir: Arc::new(Mutex::new(None)),
             self_change_count: Arc::new(std::sync::atomic::AtomicI64::new(-1)),
@@ -2943,7 +3165,7 @@ mod tests {
         let (backend, mut rx) = test_backend();
         pb::write_remote_promise("copied on another Apple device");
 
-        let outcome = advertise_pasteboard(&backend.sender, &backend.file_paths, true);
+        let outcome = advertise_pasteboard(&backend.sender, &backend.files.file_paths, true);
 
         assert_eq!(outcome, Advertised::NothingToSend);
         assert!(rx.try_recv().is_err(), "a promise must not be advertised");
@@ -3006,7 +3228,7 @@ mod tests {
 
         let alive = advertise_wave(
             &backend.sender,
-            &backend.file_paths,
+            &backend.files.file_paths,
             true,
             &backend.advertise_state,
             &backend.own_writes(),

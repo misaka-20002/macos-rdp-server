@@ -73,6 +73,8 @@ use nfsserve::nfs::nfsstat3;
 use tokio::sync::mpsc;
 use tracing::info;
 
+use crate::side_thread::{Side, SideThread};
+
 /// Factory for the RDPDR static channel (mirrors `MacCliprdr` / `MacRdpsnd`).
 /// The one channel carries both drive redirection and smart-card redirection;
 /// the flags select which the backend acts on.
@@ -102,7 +104,7 @@ impl RdpdrBackendFactory for MacRdpdr {
     fn build_backend(&self) -> Box<dyn RdpdrServerHandler> {
         #[cfg(not(target_os = "macos"))]
         let _ = (self.enable_drive, self.enable_smartcard);
-        Box::new(MacRdpdrHandler {
+        let handler = MacRdpdrHandler {
             handle: None,
             #[cfg(target_os = "macos")]
             enable_drive: self.enable_drive,
@@ -112,7 +114,8 @@ impl RdpdrBackendFactory for MacRdpdr {
             surfaces: HashMap::new(),
             #[cfg(target_os = "macos")]
             smartcard: None,
-        })
+        };
+        Box::new(Side::new(SideThread::new("devices", 100), handler))
     }
 
     fn computer_name(&self) -> String {
@@ -121,6 +124,17 @@ impl RdpdrBackendFactory for MacRdpdr {
 }
 
 impl RdpdrDriveServerFactory for MacRdpdr {}
+
+impl RdpdrServerHandler for Side<MacRdpdrHandler> {
+    fn set_handle(&mut self, handle: RdpdrHandle) {
+        self.call(|h| h.set_handle(handle));
+    }
+
+    fn on_devices_announced(&mut self, devices: &[AnnouncedDevice]) {
+        let devices = devices.to_vec();
+        self.call(move |h| h.on_devices_announced(&devices));
+    }
+}
 
 /// Backend for the RDPDR server processor. Logs announced devices and, on
 /// macOS, mounts each redirected filesystem as its own real NFS volume

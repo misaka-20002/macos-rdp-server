@@ -15,7 +15,8 @@
 //! A healthy runtime executes the probe in microseconds; a deadlocked one never
 //! does. After `failures_before_exit` consecutive misses the watchdog logs and
 //! [`std::process::exit`]s with a distinct code, so launchd starts a clean
-//! process.
+//! process. Inside "macOS RDP Server.app" launchd doesn't do that, so there the
+//! watchdog runs the app's own start.sh first.
 //!
 //! It is intentionally conservative — a generous timeout plus a
 //! multiple-consecutive-miss requirement — so a merely busy runtime (a heavy
@@ -228,8 +229,9 @@ fn run(handle: tokio::runtime::Handle, cfg: HealthConfig) {
                 misses = consecutive_misses,
                 stack_sample = ?sample,
                 "health-check watchdog: wedged across consecutive checks — \
-                 exiting so launchd restarts a fresh process"
+                 exiting so a fresh process can start"
             );
+            start_app_again();
             // `_exit`, not `exit`: exit runs atexit handlers and framework
             // destructors, and one that needs a lock the stuck thread holds
             // would hang the exit too. The log writer writes straight to its
@@ -237,6 +239,53 @@ fn run(handle: tokio::runtime::Handle, cfg: HealthConfig) {
             // SAFETY: _exit only ends the process.
             unsafe { libc::_exit(WATCHDOG_EXIT_CODE) };
         }
+    }
+}
+
+/// The app's start script, if `exe` is the server inside an app that has one.
+fn start_script(exe: &Path) -> Option<PathBuf> {
+    let script = exe.parent()?.parent()?.join("Resources/start.sh");
+    script.is_file().then_some(script)
+}
+
+/// The value of `--bind` in the server's arguments.
+fn bind_argument(args: impl IntoIterator<Item = String>) -> Option<String> {
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        if arg == "--bind" {
+            return args.next();
+        }
+        if let Some(value) = arg.strip_prefix("--bind=") {
+            return Some(value.to_owned());
+        }
+    }
+    None
+}
+
+/// Run the app's start script, which waits for this process to end and then
+/// opens the app with the settings in use, on the same address.
+fn start_app_again() {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    let Some(script) = std::env::current_exe().ok().and_then(|e| start_script(&e)) else {
+        return;
+    };
+    let mut command = std::process::Command::new(script);
+    if let Some(bind) = bind_argument(std::env::args()) {
+        command.env("BIND", bind);
+    }
+    if let Ok(log) = std::env::var("RUST_LOG") {
+        command.env("MACRDP_LOG", log);
+    }
+    let started = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn();
+    match started {
+        Ok(_) => info!("health-check watchdog: starting the app again"),
+        Err(e) => error!("health-check watchdog: couldn't start the app again: {e}"),
     }
 }
 
@@ -353,6 +402,27 @@ fn parse_u32(raw: Option<&str>, default: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_app_with_a_start_script_is_started_again() {
+        let app = std::env::temp_dir().join(format!("macrdp-health-{}.app", std::process::id()));
+        let exe = app.join("Contents/MacOS/macrdp");
+        assert_eq!(start_script(&exe), None);
+        let script = app.join("Contents/Resources/start.sh");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, "").unwrap();
+        assert_eq!(start_script(&exe), Some(script));
+        std::fs::remove_dir_all(&app).unwrap();
+    }
+
+    #[test]
+    fn the_address_in_use_is_found_in_the_arguments() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let address = Some("10.0.0.2:3389".to_owned());
+        assert_eq!(bind_argument(args(&["macrdp", "--bind", "10.0.0.2:3389"])), address);
+        assert_eq!(bind_argument(args(&["macrdp", "--bind=10.0.0.2:3389"])), address);
+        assert_eq!(bind_argument(args(&["macrdp"])), None);
+    }
 
     #[test]
     fn explicit_env_override_wins_over_tty() {

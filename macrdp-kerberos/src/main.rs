@@ -65,6 +65,7 @@ mod relay_socket;
 mod runloop_thread;
 mod security_key;
 mod shield;
+mod side_thread;
 mod stats;
 mod switcher_hud;
 mod system_extension;
@@ -5294,7 +5295,7 @@ async fn async_main() -> Result<()> {
 
     if let (Some(bridge), Some(path)) = (webauthn_bridge, webauthn::socket_path()) {
         if args.security_key {
-            tokio::spawn(security_key::run(bridge.clone()));
+            side_thread::spawn("security-key", security_key::run(bridge.clone()));
         }
         tokio::spawn(bridge.serve(server.event_sender().clone(), path));
     }

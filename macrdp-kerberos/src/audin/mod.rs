@@ -13,7 +13,10 @@
 //! vendored `AudinSampleSink` seam. See `TODO.md` ("Microphone / audio-input
 //! redirection").
 
+use ironrdp_rdpsnd::pdu::AudioFormat;
 use ironrdp_server::{AudinSampleSink, AudinServer, AudinServerFactory};
+
+use crate::side_thread::{Side, SideThread};
 
 mod wav_dump;
 use wav_dump::WavDumpSink;
@@ -66,7 +69,24 @@ impl AudinServerFactory for MacAudin {
                 None
             }
         };
+        let sink = sink.map(|sink| {
+            // Two seconds or so of sound.
+            let sink = Side::new(SideThread::new("microphone", 200), sink);
+            Box::new(sink) as Box<dyn AudinSampleSink>
+        });
         AudinServer::new(sink)
+    }
+}
+
+impl AudinSampleSink for Side<Box<dyn AudinSampleSink>> {
+    fn on_format(&mut self, format: &AudioFormat) {
+        let format = format.clone();
+        self.call(move |sink| sink.on_format(&format));
+    }
+
+    fn on_data(&mut self, data: &[u8]) {
+        let data = data.to_vec();
+        self.call(move |sink| sink.on_data(&data));
     }
 }
 
