@@ -25,7 +25,7 @@ cd macrdp-kerberos && cargo build --release
 `macrdp-kerberos/packaging-kerberos/make-app.sh` builds, signs and installs
 `/Applications/macOS RDP Server.app`, **replacing the installed one**; `STAGE_ONLY=1` only builds and signs.
 It needs Xcode and a paid Apple Developer account's signing certificate, because the app contains a passkey
-provider and a driver for a virtual security key (`--security-key`, not yet tested in a browser); `PASSKEYS=0` leaves
+provider and a driver for a virtual security key (`--security-key`, tested with Windows Hello in Safari and Edge); `PASSKEYS=0` leaves
 both out.
 
 `macrdp-kerberos/packaging-kerberos/start.sh` restarts the installed app. It reads the keytab and the TLS
