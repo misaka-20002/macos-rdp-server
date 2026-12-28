@@ -5,6 +5,17 @@ func L(_ chinese: String, _ english: String) -> String {
     Locale.preferredLanguages.first?.hasPrefix("zh") == true ? chinese : english
 }
 
+/// Where System Settings lists the programs that may use the keyboard and mouse.
+/// macOS 27 renamed Accessibility, and 27.3 moved programs like this one to a list of its own.
+private let controlPane: String = {
+    let version = ProcessInfo.processInfo.operatingSystemVersion
+    switch (version.majorVersion, version.minorVersion) {
+    case (..<27, _): return L("辅助功能", "Accessibility")
+    case (27, ..<3): return "Device Control & Data Access"
+    default: return "System & App Protection Override"
+    }
+}()
+
 private enum Pane { case extensions, screen, accessibility, network }
 
 private func open(_ pane: Pane) {
@@ -22,6 +33,8 @@ struct SettingsView: View {
     @ObservedObject var server: Server
     @State private var question: Question?
     @State private var message: String?
+    @State private var checking = false
+    @State private var update: (version: String, page: URL)?
 
     enum Question { case apply, restart, stop }
 
@@ -33,7 +46,7 @@ struct SettingsView: View {
                 display
                 input
                 devices
-                plugIns
+                if PlugIn.included { plugIns }
                 permissions
             }
             .formStyle(.grouped)
@@ -59,6 +72,13 @@ struct SettingsView: View {
                     : ""))
         }
         .alert(message ?? "", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {}
+        .alert(L("有新版本 \(update?.version ?? "")", "Version \(update?.version ?? "") is available"),
+               isPresented: Binding(get: { update != nil }, set: { if !$0 { update = nil } }), presenting: update) { update in
+            Button(L("打开下载页", "Open Download Page")) { NSWorkspace.shared.open(update.page) }
+            Button(L("取消", "Cancel"), role: .cancel) {}
+        } message: { _ in
+            Text(L("安装会替换这个 app，设置会保留。", "Installing it replaces this app and keeps its settings."))
+        }
     }
 
     private var title: String {
@@ -119,26 +139,43 @@ struct SettingsView: View {
         guard stats.connected else { return L("没有", "None") }
         var parts = ["\(stats.width) × \(stats.height)", "\(stats.fps) fps"]
         if stats.rtt_ms > 0 { parts.append("\(stats.rtt_ms) ms") }
+        if server.saved.mode == .control, server.status.pid != nil {
+            parts.append(stats.mac_screens_black == true ? L("Mac 屏幕已变黑", "Mac's screens black")
+                : L("Mac 屏幕没有变黑，请看日志", "Mac's screens NOT black, see the log"))
+        }
         return parts.joined(separator: " · ")
     }
 
     private var signIn: some View {
         Section {
             let now = server.status.signIn
-            LabeledContent(L("方式", "Method"), value: L("Active Directory（Kerberos），不收密码", "Active Directory (Kerberos), no passwords"))
-            if let error = now?.error {
-                Label(error, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            Picker(L("方式", "Method"), selection: $server.draft.usesPassword) {
+                Text(L("Active Directory（Kerberos），不收密码", "Active Directory (Kerberos), no passwords")).tag(false)
+                Text(L("单独的密码", "A separate password")).tag(true)
             }
-            LabeledContent(L("连接时用的名字", "Connect to")) { Text(now?.host ?? "–").textSelection(.enabled) }
-            TextField(L("其他名字", "Other names"), text: $server.draft.otherNames,
-                      prompt: Text(L("可选，用逗号隔开，要先加到 AD", "Optional, separated by commas; add them to AD first")))
-            TextField(L("允许登录的账号", "Allowed account"), text: $server.draft.allowedUser,
-                      prompt: Text(server.saved.allowedUser.isEmpty ? now?.allowed ?? "" : L("这台 Mac 关联的账号", "The account linked to this Mac")))
-            TextField(L("域控制器", "Domain controller"), text: $server.draft.domainController,
-                      prompt: Text(L("自动查找", "Found automatically")))
-            LabeledContent(L("密钥文件（keytab）", "Key file (keytab)")) {
-                Text(server.hasNewKeytab ? L("新文件，待应用", "New file, not applied yet") : now?.kvno.map { L("版本 \($0)", "Version \($0)") } ?? "–")
-                Button(L("更换…", "Replace…"), action: chooseKeytab)
+            if server.draft.usesPassword {
+                TextField(L("用户名", "User name"), text: $server.draft.userName, prompt: Text(NSUserName()))
+                SecureField(L("密码", "Password"), text: $server.newPassword,
+                            prompt: Text(server.hasPassword ? L("已设置，输入新的来更换", "Set; type a new one to replace it")
+                                : L("至少 \(Settings.shortestPassword) 个字符", "At least \(Settings.shortestPassword) characters")))
+                Text(L("只用于远程连接，不要用这台 Mac 的登录密码。连接时填这里的用户名和密码。",
+                       "Only for remote connections; don't use this Mac's own password. Clients sign in with this name and password."))
+                    .font(.callout).foregroundStyle(.secondary)
+            } else {
+                if let error = now?.error {
+                    Label(error, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                }
+                LabeledContent(L("连接时用的名字", "Connect to")) { Text(now?.host ?? "–").textSelection(.enabled) }
+                TextField(L("其他名字", "Other names"), text: $server.draft.otherNames,
+                          prompt: Text(L("可选，用逗号隔开，要先加到 AD", "Optional, separated by commas; add them to AD first")))
+                TextField(L("允许登录的账号", "Allowed account"), text: $server.draft.allowedUser,
+                          prompt: Text(server.saved.allowedUser.isEmpty ? now?.allowed ?? "" : L("这台 Mac 关联的账号", "The account linked to this Mac")))
+                TextField(L("域控制器", "Domain controller"), text: $server.draft.domainController,
+                          prompt: Text(L("自动查找", "Found automatically")))
+                LabeledContent(L("密钥文件（keytab）", "Key file (keytab)")) {
+                    Text(server.hasNewKeytab ? L("新文件，待应用", "New file, not applied yet") : now?.kvno.map { L("版本 \($0)", "Version \($0)") } ?? "–")
+                    Button(L("更换…", "Replace…"), action: chooseKeytab)
+                }
             }
             LabeledContent(L("上次登录", "Last sign-in")) {
                 if let logon = server.status.logon {
@@ -173,10 +210,13 @@ struct SettingsView: View {
 
     private var display: some View {
         Section(L("画面", "Display")) {
-            Toggle(isOn: $server.draft.ownDisplay) {
-                Text(L("远程使用单独的屏幕", "A display of its own"))
-                Text(L("大小跟随连接的电脑。关掉则显示 Mac 自己的屏幕。", "At the client's size. Off shows the Mac's own screen."))
+            Picker(L("模式", "Mode"), selection: $server.draft.mode) {
+                Text(L("控制", "Control")).tag(Settings.Mode.control)
+                Text(L("扩展", "Extend")).tag(Settings.Mode.extend)
+                Text(L("镜像", "Mirror")).tag(Settings.Mode.mirror)
             }
+            .pickerStyle(.segmented)
+            Text(modeDetail).font(.callout).foregroundStyle(.secondary)
             if server.draft.ownDisplay {
                 Picker(L("缩放", "Scaling"), selection: $server.draft.scaling) {
                     Text(L("自动", "Automatic")).tag(Settings.Scaling.fit)
@@ -195,6 +235,19 @@ struct SettingsView: View {
         }
     }
 
+    private var modeDetail: String {
+        switch server.draft.mode {
+        case .control:
+            L("窗口移到远程会话，Mac 自己的屏幕变黑。在 Mac 上按住 Esc 2 秒会锁定它并断开连接。",
+              "Windows move into the session and the Mac's own screens go black. Holding Esc for 2 seconds at the Mac locks it and ends the session.")
+        case .extend:
+            L("远程使用单独的屏幕，Mac 自己的屏幕保持打开，别人看得到上面的内容。",
+              "The session has a display of its own. The Mac's screens stay on, and people near it see what is on them.")
+        case .mirror:
+            L("远程显示 Mac 自己的屏幕。", "The session shows the Mac's own screen.")
+        }
+    }
+
     private var input: some View {
         Section(L("键盘", "Keyboard")) {
             flag("--map-ctrl-to-cmd", L("Ctrl 组合键当作 ⌘ 用", "Ctrl shortcuts act as ⌘"),
@@ -208,16 +261,21 @@ struct SettingsView: View {
     private var devices: some View {
         Section {
             flag("--enable-drive-redirection", L("磁盘", "Drives"))
-            flag("--enable-camera-redirection", L("摄像头", "Camera"))
-            flag("--enable-microphone-redirection", L("麦克风", "Microphone"))
-            Toggle(isOn: $server.draft.authenticator) {
-                Text(L("Windows Hello 和安全密钥", "Windows Hello and security keys"))
-                Text(L("在 Mac 的浏览器里用连接的电脑登录网站。", "Sign in to sites in the Mac's browsers with the client's."))
+            if PlugIn.included {
+                flag("--enable-camera-redirection", L("摄像头", "Camera"))
+                flag("--enable-microphone-redirection", L("麦克风", "Microphone"))
+                Toggle(isOn: $server.draft.authenticator) {
+                    Text(L("Windows Hello 和安全密钥", "Windows Hello and security keys"))
+                    Text(L("在 Mac 的浏览器里用连接的电脑登录网站。", "Sign in to sites in the Mac's browsers with the client's."))
+                }
             }
         } header: {
             Text(L("连接的电脑带来的设备", "Devices of the client"))
         } footer: {
-            Text(L("磁盘、摄像头和麦克风还要在连接的电脑上勾选。", "Drives, camera and microphone also have to be ticked on the client."))
+            Text(PlugIn.included
+                ? L("磁盘、摄像头和麦克风还要在连接的电脑上勾选。", "Drives, camera and microphone also have to be ticked on the client.")
+                : L("磁盘还要在连接的电脑上勾选。这个版本不带摄像头、麦克风和安全密钥，它们需要 Apple 批准。",
+                    "Drives also have to be ticked on the client. This build has no camera, microphone or security key, which need Apple's approval."))
         }
     }
 
@@ -269,7 +327,7 @@ struct SettingsView: View {
         Section(L("权限", "Permissions")) {
             let granted = server.status.permissions
             row(L("屏幕录制", "Screen Recording"), granted.map { $0.screen ? .on : .off }, .screen)
-            row(L("辅助功能（键盘和鼠标）", "Accessibility (keyboard and mouse)"), granted.map { $0.accessibility ? .on : .off },
+            row(L("\(controlPane)（键盘和鼠标）", "\(controlPane) (keyboard and mouse)"), granted.map { $0.accessibility ? .on : .off },
                 .accessibility)
             row(L("本地网络", "Local Network"), nil, .network)
         }
@@ -295,9 +353,23 @@ struct SettingsView: View {
         }
     }
 
+    private func checkForUpdates() {
+        checking = true
+        Task {
+            defer { checking = false }
+            switch await Release.check(installed: Server.version) {
+            case .upToDate: message = L("已是最新版本：\(Server.version)", "This is the newest version: \(Server.version)")
+            case .none: message = L("还没有发布过版本。", "Nothing has been released yet.")
+            case .failed: message = L("没能查到更新，请稍后再试。", "Couldn't look for updates. Try again later.")
+            case .newer(let version, let page): update = (version, page)
+            }
+        }
+    }
+
     private var footer: some View {
         HStack {
             Button(L("打开日志", "Open Log")) { NSWorkspace.shared.open(Paths.log) }
+            Button(L("检查更新", "Check for Updates"), action: checkForUpdates).disabled(checking)
             Spacer()
             if server.changed {
                 Button(L("还原", "Revert")) { server.revert() }

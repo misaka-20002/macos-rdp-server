@@ -634,6 +634,36 @@ pub fn audit_disconnect(ip: IpAddr, port: u16, duration: Duration, outcome: Outc
     }
 }
 
+/// Audit-log that someone at the Mac ended the session (src/control.rs).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn audit_taken_back(refused_for: Duration) {
+    if audit_enabled() {
+        tracing::warn!(
+            target: "macrdp::audit",
+            schema_version = AUDIT_SCHEMA_VERSION,
+            macrdp_version = env!("CARGO_PKG_VERSION"),
+            host = host(),
+            event = "local_takeover",
+            refused_for_secs = refused_for.as_secs(),
+        );
+    }
+}
+
+/// Audit-log a connection refused because of that.
+pub fn audit_taken_back_reject(ip: IpAddr) {
+    if audit_enabled() {
+        tracing::warn!(
+            target: "macrdp::audit",
+            schema_version = AUDIT_SCHEMA_VERSION,
+            macrdp_version = env!("CARGO_PKG_VERSION"),
+            host = host(),
+            event = "reject",
+            reason = "local_takeover",
+            src_ip = %ip,
+        );
+    }
+}
+
 /// Cap on the auth-failure `reason` length (chars). The reason is an sspi error
 /// description (error kind + a generic message like "logon denied") — never the
 /// client's NTLM response or password — but bound it as defense-in-depth against

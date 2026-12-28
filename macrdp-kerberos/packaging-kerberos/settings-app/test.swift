@@ -27,6 +27,29 @@ enum Test {
         settings.scaling = .off
         precondition(settings.value("--virtual-display-hidpi") == nil && settings.scaling == .off)
 
+        // Only the black screens differ between control and extend.
+        precondition(original.mode == .extend)
+        settings = original
+        settings.mode = .control
+        precondition(settings.mode == .control && Set(settings.lines).subtracting(original.lines) == ["--blank-mac-while-connected"])
+        settings.mode = .extend
+        precondition(settings == original)
+        settings.mode = .control
+        settings.mode = .mirror
+        precondition(settings.mode == .mirror && !settings["--blank-mac-while-connected"] && !settings.ownDisplay)
+        settings.mode = .control
+        precondition(settings.ownDisplay && settings["--main-display-while-connected"] && settings["--blank-mac-while-connected"])
+
+        settings = original
+        settings.allowedUser = "someone@EXAMPLE.COM"
+        let kerberos = settings
+        settings.usesPassword = true
+        settings.userName = " someone "
+        settings.tidy()
+        precondition(settings.value("--username") == "someone" && !Settings.sameSignIn(settings, kerberos))
+        settings.takeSignIn(of: kerberos)
+        precondition(settings == kerberos && Settings.sameSignIn(settings, kerberos))
+
         settings.bitrate = 35
         settings.authenticator = false
         precondition(settings.lines.filter { $0.hasPrefix("--bitrate") } == ["--bitrate=35"])

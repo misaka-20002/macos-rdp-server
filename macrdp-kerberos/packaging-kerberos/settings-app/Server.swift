@@ -5,6 +5,7 @@ import Foundation
 struct Stats: Decodable, Equatable {
     var connected = false
     var width = 0, height = 0, fps = 0, bitrate_bps = 0, rtt_ms = 0
+    var mac_screens_black: Bool?
 }
 
 struct Permissions: Decodable, Equatable {
@@ -27,6 +28,8 @@ struct Logon: Equatable {
         // "accepted" is not the end of it: the rest of the logon can still fail.
         let line = log.split(separator: "\n").last {
             $0.contains(" macrdp::kerberos: Kerberos logon complete") || $0.contains(" macrdp::kerberos: Kerberos logon refused")
+                || $0.contains(" macrdp::password_logon: Password logon complete")
+                || $0.contains(" macrdp::password_logon: Password logon refused")
         }
         guard let line, let account = line.components(separatedBy: "client=\"").dropFirst().first?.prefix(while: { $0 != "\"" }),
               let time = ISO8601DateFormatter().date(from: line.prefix(19) + "Z") else { return nil }
@@ -46,6 +49,60 @@ enum PlugIn: String, CaseIterable {
         case .camera: "--enable-camera-redirection"
         case .microphone: "--enable-microphone-redirection"
         }
+    }
+
+    /// Whether the app was built with them; the downloadable one isn't (make-app.sh, PASSKEYS=0).
+    static let included = FileManager.default.fileExists(
+        atPath: Paths.app.appendingPathComponent("Contents/Library/SystemExtensions").path)
+}
+
+/// A file that people sign in with. `new` is chosen but not applied yet.
+enum Secret: String, CaseIterable {
+    case keytab = "macrdp.keytab", password
+
+    var current: URL { Paths.support.appendingPathComponent(rawValue) }
+    var new: URL { Paths.support.appendingPathComponent(rawValue + ".new") }
+    var previous: URL { Paths.support.appendingPathComponent(rawValue + ".previous") }
+
+    func store(_ data: Data) -> Bool {
+        let files = FileManager.default
+        try? files.createDirectory(at: Paths.support, withIntermediateDirectories: true)
+        try? files.removeItem(at: new)
+        return files.createFile(atPath: new.path, contents: data, attributes: [.posixPermissions: 0o600])
+    }
+
+    /// The file before stays, as `previous`.
+    func swap(keepPrevious: Bool) -> Bool {
+        let files = FileManager.default
+        if !keepPrevious {
+            try? files.removeItem(at: previous)
+            if files.fileExists(atPath: current.path), (try? files.copyItem(at: current, to: previous)) == nil { return false }
+        }
+        return rename(new.path, current.path) == 0
+    }
+
+    func unswap() -> Bool {
+        if FileManager.default.fileExists(atPath: previous.path) { return rename(previous.path, current.path) == 0 }
+        return unlink(current.path) == 0 // there was none before
+    }
+}
+
+/// The newest release on GitHub. Only looked up when someone asks.
+struct Release: Decodable {
+    var tag_name: String, html_url: String
+
+    static let latest = URL(string: "https://api.github.com/repos/misaka-20002/macos-rdp-server/releases/latest")!
+
+    enum Check { case upToDate, newer(String, URL), none, failed }
+
+    static func check(installed: String) async -> Check {
+        guard let (data, response) = try? await URLSession.shared.data(from: latest),
+              let status = (response as? HTTPURLResponse)?.statusCode else { return .failed }
+        if status == 404 { return .none }
+        guard status == 200, let release = try? JSONDecoder().decode(Release.self, from: data),
+              let page = URL(string: release.html_url), page.scheme == "https", page.host == "github.com" else { return .failed }
+        let version = release.tag_name.hasPrefix("v") ? String(release.tag_name.dropFirst()) : release.tag_name
+        return version.compare(installed, options: .numeric) == .orderedDescending ? .newer(version, page) : .upToDate
     }
 }
 
@@ -78,10 +135,6 @@ enum Paths {
     static let home = FileManager.default.homeDirectoryForCurrentUser
     static let support = home.appendingPathComponent("Library/Application Support/macOS RDP Server")
     static let arguments = support.appendingPathComponent("arguments")
-    static let keytab = support.appendingPathComponent("macrdp.keytab")
-    /// Chosen, but not applied yet.
-    static let newKeytab = support.appendingPathComponent("macrdp.keytab.new")
-    static let oldKeytab = support.appendingPathComponent("macrdp.keytab.previous")
     static let certificate = support.appendingPathComponent("cert/cert.pem")
     static let login = home.appendingPathComponent("Library/LaunchAgents/\(appID).login.plist")
     static let log = home.appendingPathComponent("Library/Logs/macrdp.log")
@@ -102,6 +155,8 @@ final class Server: ObservableObject {
         var certificateEnds: String?
     }
 
+    static let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+
     enum Outcome { case started, wentBack, failed, refused(String) }
 
     @Published var status = Status()
@@ -110,6 +165,9 @@ final class Server: ObservableObject {
     @Published var busy = false
     /// A new key file is waiting to be applied.
     @Published var hasNewKeytab = false
+    /// Typed, but not applied yet.
+    @Published var newPassword = ""
+    @Published var hasPassword = false
     /// New sign-in settings go back at this time unless someone logs on with them.
     @Published var provingUntil: Date?
     /// Being installed or removed.
@@ -120,7 +178,11 @@ final class Server: ObservableObject {
         let settings = Settings(text ?? (try? String(contentsOf: Self.defaults, encoding: .utf8)) ?? "")
         saved = settings
         draft = settings
-        if let sample { status = sample } else { try? FileManager.default.removeItem(at: Paths.newKeytab) }
+        if let sample {
+            status = sample
+        } else {
+            Secret.allCases.forEach { try? FileManager.default.removeItem(at: $0.new) }
+        }
     }
 
     static let defaults = Paths.scripts.appendingPathComponent("default-arguments")
@@ -129,9 +191,11 @@ final class Server: ObservableObject {
         let settings = saved
         status = await Task.detached {
             var status = Self.look()
-            status.signIn = Self.check(settings, Paths.keytab)
+            if !settings.usesPassword { status.signIn = Self.check(settings, Secret.keytab.current) }
             return status
         }.value
+        let hasPassword = FileManager.default.fileExists(atPath: Secret.password.current.path)
+        if hasPassword != self.hasPassword { self.hasPassword = hasPassword }
     }
 
     /// Ask the server's own program, which reads the key file as the server does.
@@ -152,13 +216,9 @@ final class Server: ObservableObject {
     func choose(keytab: URL) async -> String? {
         let settings = draft
         let error = await Task.detached { () -> String? in
-            let files = FileManager.default
-            try? files.removeItem(at: Paths.newKeytab)
-            guard let key = try? Data(contentsOf: keytab),
-                  files.createFile(atPath: Paths.newKeytab.path, contents: key, attributes: [.posixPermissions: 0o600])
-            else { return keytab.path }
-            let error = Self.check(settings, Paths.newKeytab).error
-            if error != nil { try? files.removeItem(at: Paths.newKeytab) }
+            guard let key = try? Data(contentsOf: keytab), Secret.keytab.store(key) else { return keytab.path }
+            let error = Self.check(settings, Secret.keytab.new).error
+            if error != nil { try? FileManager.default.removeItem(at: Secret.keytab.new) }
             return error
         }.value
         hasNewKeytab = error == nil
@@ -168,14 +228,35 @@ final class Server: ObservableObject {
     func revert() {
         draft = saved
         hasNewKeytab = false
-        try? FileManager.default.removeItem(at: Paths.newKeytab)
+        newPassword = ""
+        try? FileManager.default.removeItem(at: Secret.keytab.new)
     }
 
-    var changed: Bool { draft != saved || hasNewKeytab }
+    var changed: Bool { draft != saved || newSecret != nil }
 
-    var signInChanged: Bool {
-        hasNewKeytab || draft.allowedUser != saved.allowedUser || draft.domainController != saved.domainController
-            || draft.otherNames != saved.otherNames
+    var signInChanged: Bool { newSecret != nil || !Settings.sameSignIn(draft, saved) }
+
+    /// The file to replace, of the way to sign in that the draft has.
+    private var newSecret: Secret? {
+        draft.usesPassword ? (newPassword.isEmpty ? nil : .password) : (hasNewKeytab ? .keytab : nil)
+    }
+
+    /// Why nobody could sign in with the draft.
+    private func signInError() async -> String? {
+        guard draft.usesPassword else {
+            let settings = draft, keytab = hasNewKeytab ? Secret.keytab.new : Secret.keytab.current
+            return await Task.detached { Self.check(settings, keytab).error }.value
+        }
+        if newPassword.isEmpty {
+            return FileManager.default.fileExists(atPath: Secret.password.current.path) ? nil
+                : L("还没有设置密码", "there is no password yet")
+        }
+        // The server counts Unicode scalars.
+        if newPassword.unicodeScalars.count < Settings.shortestPassword {
+            return L("密码至少要 \(Settings.shortestPassword) 个字符", "the password needs at least \(Settings.shortestPassword) characters")
+        }
+        if newPassword.contains(where: \.isNewline) { return L("密码不能换行", "the password can't have line breaks") }
+        return Secret.password.store(Data(newPassword.utf8)) ? nil : Secret.password.new.path
     }
 
     nonisolated static func look() -> Status {
@@ -220,25 +301,19 @@ final class Server: ObservableObject {
         busy = true
         defer { busy = false }
         draft.tidy()
-        let before = saved, signIn = signInChanged, newKeytab = hasNewKeytab
+        let before = saved, signIn = signInChanged, secret = newSecret
         // Until someone has logged on with a change, the settings to go back to are the ones before it.
-        let proven = unproven ?? Proven(signIn: saved, keytabReplaced: false)
-        if signIn {
-            let settings = draft, keytab = newKeytab ? Paths.newKeytab : Paths.keytab
-            if let error = await Task.detached(operation: { Self.check(settings, keytab).error }).value {
-                return .refused(error)
-            }
-        }
-        guard write(draft), !newKeytab || Self.swapKeytab(keepPrevious: proven.keytabReplaced) else {
+        let proven = unproven ?? Proven(signIn: saved, replaced: [])
+        if signIn, let error = await signInError() { return .refused(error) }
+        guard write(draft), secret.map({ $0.swap(keepPrevious: proven.replaced.contains($0)) }) ?? true else {
             _ = write(before)
             return .failed
         }
-        saved = draft
-        hasNewKeytab = false
+        revert(to: draft)
         if signIn {
             proving?.cancel()
             provingUntil = nil
-            unproven = Proven(signIn: proven.signIn, keytabReplaced: proven.keytabReplaced || newKeytab)
+            unproven = Proven(signIn: proven.signIn, replaced: proven.replaced.union(secret.map { [$0] } ?? []))
         }
         let started = Date()
         if await restart() {
@@ -250,11 +325,16 @@ final class Server: ObservableObject {
         return await goBack(before, signIn: signIn) ? .wentBack : .failed
     }
 
+    private func revert(to settings: Settings) {
+        saved = settings
+        revert()
+    }
+
     /// The sign-in settings that last worked, while newer ones are in use that nobody has logged on with.
     private struct Proven {
         var signIn: Settings
-        /// Its key file is macrdp.keytab.previous.
-        var keytabReplaced: Bool
+        /// Their files before are the ones ending in .previous.
+        var replaced: Set<Secret>
     }
 
     private var unproven: Proven?
@@ -282,14 +362,12 @@ final class Server: ObservableObject {
         }
     }
 
-    /// Start again with `settings`, and with `signIn` with the sign-in settings and key file that last worked.
+    /// Start again with `settings`, and with `signIn` with the sign-in settings and files that last worked.
     private func goBack(_ settings: Settings, signIn: Bool) async -> Bool {
         var settings = settings
         if signIn, let proven = unproven {
-            settings.allowedUser = proven.signIn.allowedUser
-            settings.domainController = proven.signIn.domainController
-            settings.otherNames = proven.signIn.otherNames
-            guard !proven.keytabReplaced || Self.unswapKeytab() else { return false }
+            settings.takeSignIn(of: proven.signIn)
+            guard proven.replaced.map({ $0.unswap() }).allSatisfy({ $0 }) else { return false }
             unproven = nil
         }
         guard write(settings) else { return false }
@@ -297,17 +375,6 @@ final class Server: ObservableObject {
         draft = settings
         return await restart()
     }
-
-    /// The key file before stays, as macrdp.keytab.previous.
-    private static func swapKeytab(keepPrevious: Bool) -> Bool {
-        if !keepPrevious {
-            try? FileManager.default.removeItem(at: Paths.oldKeytab)
-            try? FileManager.default.copyItem(at: Paths.keytab, to: Paths.oldKeytab)
-        }
-        return rename(Paths.newKeytab.path, Paths.keytab.path) == 0
-    }
-
-    private static func unswapKeytab() -> Bool { rename(Paths.oldKeytab.path, Paths.keytab.path) == 0 }
 
     func start() async -> Outcome {
         busy = true

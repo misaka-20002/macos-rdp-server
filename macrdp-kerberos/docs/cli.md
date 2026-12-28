@@ -231,6 +231,17 @@ MACRDP_TCP_DROP_SECS=10   # config TCP_DROP_SECS: drop an RDP connection after
                           #   Env: MACRDP_SHIELD_HELPER (path override, debug
                           #   builds only; release builds use the bundled
                           #   helper). macOS-only.
+--blank-mac-while-connected  # With --main-display-while-connected: the Mac's own
+                          #   screens are black while a client is connected.
+                          #   They stay on, with black windows over them that say
+                          #   the Mac is in use. Holding Esc for 2 seconds on the
+                          #   Mac's keyboard locks it, ends the session and refuses
+                          #   connections for 30 seconds. Needs the macrdpshield
+                          #   helper; startup fails without it. macOS-only.
+                          #   Config: BLANK_MAC_WHILE_CONNECTED=1.
+--separate-password       # The password in --password-file is for remote logons only
+                          #   and isn't checked against the Mac account. At least 12
+                          #   characters; --username names the user.
 --main-display-while-connected  # While a client is connected, the session's primary
                           #   display is the Mac's main display: the Dock, the menu
                           #   bar and new windows appear remotely, and the Mac's own

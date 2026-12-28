@@ -28,6 +28,7 @@
 //!   SHOW(1): [exclude_count:u16] then exclude_count×[display_id:u32]
 //!            → reply [status:u8][shielded_count:u16]
 //!   HIDE(3): (no payload) → reply [status:u8][shielded_count:u16=0]
+//!   NOTE(4): [note:u8] → reply as for HIDE; see [`Note`]
 //!
 //! SHOW carries an **exclude** list (the virtual display), not an include list,
 //! so the helper can re-derive "everything else" whenever the screen layout
@@ -99,6 +100,27 @@ fn encode_show(exclude_ids: &[u32]) -> Vec<u8> {
         b.extend_from_slice(&id.to_be_bytes());
     }
     b
+}
+
+/// What is written on the black windows. `--shield-primary` leaves them empty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Note {
+    /// The Mac is in use from elsewhere.
+    Banner = 1,
+    /// That, and that holding Esc takes it back.
+    HoldEscape = 2,
+    /// That, and that the Mac couldn't be locked, so Esc did nothing.
+    NotLocked = 3,
+}
+
+/// Idempotent, like [`show`].
+pub fn note(note: Note) -> Result<()> {
+    send(&[4, note as u8]).map(|_| ())
+}
+
+/// Whether the helper answered so far. `false`: spawn another.
+pub fn connected() -> bool {
+    STREAM.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
 fn encode_hide() -> Vec<u8> {

@@ -13,7 +13,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
-use ironrdp_server::{ConnectionHandler, ConnectionInfo, PostConnectionAction, ServerError};
+use ironrdp_pdu::rdp::client_info::ClientInfoFlags;
+use ironrdp_server::{
+    ConnectionHandler, ConnectionInfo, PostConnectionAction, ServerError, ServerResult,
+};
 
 use std::sync::Arc;
 
@@ -34,6 +37,11 @@ impl ConnectionHandler for ConnectionHooks {
     /// earlier one refused (put the auth guard first).
     fn on_accept(&mut self, peer: SocketAddr) -> bool {
         self.0.iter_mut().all(|h| h.on_accept(peer))
+    }
+
+    /// Stops at the first hook that refuses the connection.
+    fn on_client_info(&mut self, flags: ClientInfoFlags) -> ServerResult<()> {
+        self.0.iter_mut().try_for_each(|h| h.on_client_info(flags))
     }
 
     fn on_connection_info(&mut self, info: &ConnectionInfo) {

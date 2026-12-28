@@ -23,12 +23,21 @@ SERVER="^$(printf %s "$APP" | sed 's/[][\.*^$+?(){}|]/\\&/g')/Contents/MacOS/mac
 # The settings app writes "arguments", one per line; until then the app's defaults count.
 ARGS=(); FILE="$D/arguments"; [ -e "$FILE" ] || FILE="$APP/Contents/Resources/default-arguments"
 while IFS= read -r LINE || [ "$LINE" ]; do [ "$LINE" ] && ARGS+=("$LINE"); done < "$FILE"
+# Either a password that is only for remote logons, or the keytab. The server refuses Kerberos settings without a
+# keytab, so with a password they stay in the file but aren't passed.
+SIGN_IN=(--kerberos-keytab "$D/macrdp.keytab"); PASSED=()
+case " ${ARGS[*]-} " in
+    *" --separate-password "*)
+        SIGN_IN=(--password-file "$D/password")
+        for ARG in "${ARGS[@]}"; do case "$ARG" in --kerberos-*) ;; *) PASSED+=("$ARG") ;; esac; done ;;
+    *) PASSED=(${ARGS[@]+"${ARGS[@]}"}) ;;
+esac
 pkill -f "$SERVER"
 for ((i = 0; i < 20; i++)); do pgrep -qf "$SERVER" || break; sleep 0.5; done
 sleep 1
 open --env MACRDP_BLANK_RECOVERY=0 --env RUST_LOG="${MACRDP_LOG:-info,sspi=info,ironrdp_acceptor::connection=debug}" \
-    -a "$APP" --args --bind "$BIND" --kerberos-keytab "$D/macrdp.keytab" --cert-dir "$D/cert" --stats-endpoint \
-    ${ARGS[@]+"${ARGS[@]}"} "$@"
+    -a "$APP" --args --bind "$BIND" "${SIGN_IN[@]}" --cert-dir "$D/cert" --stats-endpoint \
+    ${PASSED[@]+"${PASSED[@]}"} "$@"
 STARTED=$?
 # Its menu bar item.
 GUI="$APP/Contents/Helpers/Settings.app"

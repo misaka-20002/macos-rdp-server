@@ -5910,7 +5910,7 @@ mod macos {
                 c
             }
             WindowsShortcut::LockScreen => {
-                std::thread::spawn(lock_screen);
+                std::thread::spawn(lock_screen_now);
                 return;
             }
             WindowsShortcut::NextInputSource => {
@@ -5938,7 +5938,7 @@ mod macos {
 
     /// Lock the screen, as Ctrl+Cmd+Q does. That shortcut itself needs a real
     /// keyboard, so this calls the private function behind it.
-    fn lock_screen() {
+    pub(super) fn lock_screen_now() {
         let path = c"/System/Library/PrivateFrameworks/login.framework/Versions/Current/login";
         let sym = unsafe {
             let handle = libc::dlopen(path.as_ptr(), libc::RTLD_LAZY);
@@ -6320,6 +6320,12 @@ mod macos {
     }
 }
 
+/// Lock the Mac's screen now, whatever its settings say about passwords.
+#[cfg(target_os = "macos")]
+pub fn lock_screen() {
+    macos::lock_screen_now();
+}
+
 /// Only explicit requests should present the system Accessibility dialog.
 /// A passive check uses the no-options API and never asks for permission.
 #[cfg(target_os = "macos")]
@@ -6334,10 +6340,23 @@ pub fn accessibility_access(prompt: bool) -> bool {
     extern "C" {
         fn AXIsProcessTrusted() -> bool;
         fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
+        fn CGPreflightPostEventAccess() -> bool;
+        fn CGRequestPostEventAccess() -> bool;
     }
 
+    // Since macOS 27.3 Accessibility is for assistive tools; programs like this
+    // one are allowed under System & App Protection Override. The calls above
+    // can say yes there while macOS drops every key and click that is posted,
+    // so ask about posting too.
+    let posting_is_separate = posting_has_its_own_permission(&macos_version());
     if !prompt {
-        return unsafe { AXIsProcessTrusted() };
+        // SAFETY: neither has arguments or preconditions.
+        return unsafe { AXIsProcessTrusted() && (!posting_is_separate || CGPreflightPostEventAccess()) };
+    }
+    // SAFETY: as above.
+    if posting_is_separate && unsafe { !CGPreflightPostEventAccess() } {
+        // This also puts the app in the list in System Settings. One dialog at a time.
+        return unsafe { CGRequestPostEventAccess() } && accessibility_access(false);
     }
 
     // kAXTrustedCheckOptionPrompt — passing true makes macOS surface the
@@ -6346,4 +6365,48 @@ pub fn accessibility_access(prompt: bool) -> bool {
     let value = CFBoolean::true_value();
     let opts = CFDictionary::from_CFType_pairs(&[(key, value)]);
     unsafe { AXIsProcessTrustedWithOptions(opts.as_concrete_TypeRef().cast()) }
+}
+
+/// "27.3.1", or empty.
+#[cfg(target_os = "macos")]
+pub fn macos_version() -> String {
+    let mut buf = [0u8; 32];
+    let mut len = buf.len();
+    // SAFETY: the buffer and its length belong together, and nothing is set.
+    let status = unsafe {
+        libc::sysctlbyname(
+            c"kern.osproductversion".as_ptr(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status != 0 {
+        return String::new();
+    }
+    String::from_utf8_lossy(&buf[..len.min(buf.len())])
+        .trim_end_matches('\0')
+        .to_owned()
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn posting_has_its_own_permission(version: &str) -> bool {
+    let mut parts = version.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+    (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) >= (27, 3)
+}
+
+#[cfg(test)]
+mod permission_tests {
+    use super::posting_has_its_own_permission as separate;
+
+    #[test]
+    fn posting_events_is_a_permission_of_its_own_since_27_3() {
+        for old in ["", "14.7.1", "26.4", "27.0", "27.2.1"] {
+            assert!(!separate(old), "{old}");
+        }
+        for new in ["27.3", "27.3.1", "27.10", "28.0"] {
+            assert!(separate(new), "{new}");
+        }
+    }
 }

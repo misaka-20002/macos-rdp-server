@@ -10,17 +10,17 @@ enum Main {
 
     static func main() {
         let arguments = CommandLine.arguments
-        if arguments.count > 2, arguments[1] == "--render" { exit(render(to: arguments[2])) }
+        if arguments.count > 2, arguments[1] == "--render" { exit(render(to: arguments[2], password: arguments.contains("--password"))) }
         NSApplication.shared.delegate = delegate
         NSApplication.shared.setActivationPolicy(.accessory)
         NSApplication.shared.run()
     }
 
     /// Draw the window with sample values into a PNG file, for checking its layout and for the documentation.
-    static func render(to path: String) -> Int32 {
+    static func render(to path: String, password: Bool) -> Int32 {
         _ = NSApplication.shared
         let sample = Server.Status(
-            pid: 1, address: "192.0.2.10:3389", stats: Stats(connected: true, width: 2880, height: 1920, fps: 60, rtt_ms: 4),
+            pid: 1, address: "192.0.2.10:3389", stats: Stats(connected: true, width: 2880, height: 1920, fps: 60, rtt_ms: 4, mac_screens_black: true),
             permissions: Permissions(pid: 1, screen: true, accessibility: true),
             plugIns: [.securityKey: .on, .camera: .on, .microphone: .waiting], startsAtLogin: true,
             signIn: SignIn(host: "mac.example.com", realm: "EXAMPLE.COM", allowed: "someone@EXAMPLE.COM", kvno: 3),
@@ -28,6 +28,9 @@ enum Main {
             certificateEnds: "Dec 24 20:37:14 2036 GMT")
         let server = Server(sample: sample)
         server.saved["--enable-camera-redirection"] = false
+        server.saved.mode = .control
+        server.saved.usesPassword = password
+        server.hasPassword = true
         server.draft = server.saved
         let view = SettingsView(server: server).environment(\.controlActiveState, .key)
         let host = NSHostingView(rootView: view)

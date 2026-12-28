@@ -51,6 +51,8 @@ pub struct SessionStats {
     pub frames_sent: AtomicU64,
     pub adaptive: AtomicBool,
     pub aac: AtomicBool,
+    /// `--blank-mac-while-connected`: the Mac's own screens are black now.
+    pub mac_screens_black: AtomicBool,
 }
 
 impl SessionStats {
@@ -77,7 +79,7 @@ impl SessionStats {
             concat!(
                 "{{\"connected\":{},\"width\":{},\"height\":{},\"bitrate_bps\":{},",
                 "\"ceiling_bps\":{},\"rtt_ms\":{},\"queue_delay_ms\":{},\"fps\":{},",
-                "\"frames_sent\":{},\"adaptive\":{},\"aac\":{}}}"
+                "\"frames_sent\":{},\"adaptive\":{},\"aac\":{},\"mac_screens_black\":{}}}"
             ),
             self.connected.load(Ordering::Relaxed),
             self.width.load(Ordering::Relaxed),
@@ -90,6 +92,7 @@ impl SessionStats {
             self.frames_sent.load(Ordering::Relaxed),
             self.adaptive.load(Ordering::Relaxed),
             self.aac.load(Ordering::Relaxed),
+            self.mac_screens_black.load(Ordering::Relaxed),
         )
     }
 }

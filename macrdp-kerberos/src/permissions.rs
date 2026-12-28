@@ -395,7 +395,7 @@ pub fn start(
     if initial.accessibility {
         tracing::info!("Accessibility permission already granted");
     } else {
-        tracing::warn!("Accessibility permission NOT granted. Open Setup Guide in macrdp Controller to enable keyboard and mouse input.");
+        tracing::warn!("Accessibility permission NOT granted. Allow this app in System Settings > Privacy & Security > Accessibility to enable keyboard and mouse input (Device Control & Data Access on macOS 27, System & App Protection Override from 27.3).");
     }
 
     // Keep requests off the RDP runtime. A system dialog can remain open

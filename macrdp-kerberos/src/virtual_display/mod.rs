@@ -2963,7 +2963,7 @@ mod stub {
             (0, 0)
         }
         pub fn ui_scale(&self) -> f64 {
-            1
+            1.0
         }
         pub fn resize(&mut self, _width: u32, _height: u32, _ui_scale: f64) -> Result<()> {
             Err(anyhow!("virtual display is macOS-only"))

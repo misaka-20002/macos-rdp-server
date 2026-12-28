@@ -28,6 +28,7 @@ mod config_bool;
 mod conn_hooks;
 #[cfg(test)]
 mod conn_test;
+mod control;
 mod cursor;
 mod display_awake;
 #[cfg(target_os = "macos")]
@@ -50,6 +51,7 @@ mod main_display;
 mod monitor_layout;
 mod multi_monitor;
 mod multitransport;
+mod password_logon;
 #[cfg(any(target_os = "macos", test))]
 mod permissions;
 mod proxy_v2;
@@ -305,6 +307,12 @@ struct Args {
     #[arg(long, conflicts_with_all = ["password", "keychain"])]
     password_file: Option<PathBuf>,
 
+    /// The password in --password-file is for remote logons only and isn't the
+    /// Mac account's, so it isn't checked against that. At least 12 characters.
+    /// --username names the user that goes with it.
+    #[arg(long, requires = "password_file", conflicts_with_all = ["password", "keychain", "skip_auth", "auto_unlock"])]
+    separate_password: bool,
+
     /// Accept only Active Directory Kerberos logons, validated with this
     /// keytab for TERMSRV/<this Mac's DNS name>. No Mac password is asked for
     /// or kept, and NTLM password logons are refused. The file must belong to
@@ -497,6 +505,15 @@ struct Args {
     /// the headless modes already do this. Config: MAIN_DISPLAY_WHILE_CONNECTED.
     #[arg(long)]
     main_display_while_connected: bool,
+
+    /// With --main-display-while-connected: the Mac's own screens are black
+    /// while a client is connected, on every monitor of the client's or one.
+    /// They stay on, with black windows over them that say the Mac is in use.
+    /// Holding Esc for 2 seconds on the Mac's keyboard locks the Mac, ends the
+    /// session and refuses connections for 30 seconds. Needs the macrdpshield
+    /// helper.
+    #[arg(long, requires = "main_display_while_connected")]
+    blank_mac_while_connected: bool,
 
     /// Lock the local macOS session when the last RDP client genuinely
     /// disconnects (opt-in; only meaningful with --detach-primary/
@@ -3054,6 +3071,9 @@ fn args_from_config_with_notes(path: &Path) -> Result<(Args, Vec<String>)> {
     if on("MAIN_DISPLAY_WHILE_CONNECTED", false) {
         argv.push("--main-display-while-connected".into());
     }
+    if on("BLANK_MAC_WHILE_CONNECTED", false) {
+        argv.push("--blank-mac-while-connected".into());
+    }
     if on("LOCK_ON_DISCONNECT", false) {
         argv.push("--lock-on-disconnect".into());
     }
@@ -3492,6 +3512,7 @@ const CONFIG_KEYS: &[&str] = &[
     "MACRDP_AUDIT_LOG_MAX_BYTES",
     "MACRDP_AUDIT_LOG_MAX_FILES",
     "MAIN_DISPLAY_WHILE_CONNECTED",
+    "BLANK_MAC_WHILE_CONNECTED",
     "MAP_CTRL_TO_CMD",
     "MAX_CLIENT_SIZE",
     "MIC_DUMP",
@@ -3885,13 +3906,17 @@ async fn async_main() -> Result<()> {
     if args.restore_windows_on_disconnect && !args.virtual_display {
         warn!("--restore-windows-on-disconnect has no effect without --virtual-display; ignoring");
     }
-    if (args.lock_on_disconnect || args.auto_unlock)
-        && !(args.detach_primary || args.capture_primary || args.shield_primary)
-    {
+    let headless_mode = args.detach_primary || args.capture_primary || args.shield_primary;
+    if args.lock_on_disconnect && !(headless_mode || args.blank_mac_while_connected) {
         warn!(
-            "--lock-on-disconnect / --auto-unlock have no effect without \
-             --detach-primary, --capture-primary or --shield-primary (they need \
-             the headless session watcher); ignoring"
+            "--lock-on-disconnect has no effect without --blank-mac-while-connected, \
+             --detach-primary, --capture-primary or --shield-primary; ignoring"
+        );
+    }
+    if args.auto_unlock && !headless_mode {
+        warn!(
+            "--auto-unlock has no effect without --detach-primary, --capture-primary or \
+             --shield-primary (it needs the headless session watcher); ignoring"
         );
     }
     if args.lock_on_disconnect {
@@ -4055,6 +4080,14 @@ async fn async_main() -> Result<()> {
                     )
                 } else if args.skip_auth {
                     break p;
+                } else if args.separate_password {
+                    match password_logon::check(&p) {
+                        Ok(()) => break p,
+                        Err(e) => {
+                            rejected = Some(p);
+                            (auth_status::Failure::WrongPassword, e)
+                        }
+                    }
                 } else {
                     if rejected.is_some() {
                         info!(user = %username, "the stored password changed — checking it again");
@@ -4351,7 +4384,28 @@ async fn async_main() -> Result<()> {
         fn no_overlay(_vd_id: u32) -> Result<()> {
             Ok(())
         }
-        if args.main_display_while_connected {
+        if args.blank_mac_while_connected {
+            #[cfg(target_os = "macos")]
+            if locate_shield_helper().is_none() {
+                return Err(anyhow!(
+                    "--blank-mac-while-connected needs the macrdpshield helper, which was not \
+                     found: without it the Mac's screens would show the session"
+                ));
+            }
+            spawn_primary_overlay_watcher(
+                "control",
+                vd_id,
+                session_tracker.clone(),
+                Arc::new(std::sync::Mutex::new(None::<control::Guard>)),
+                control::Guard::install,
+                true,
+                physical_main_id,
+                lock_activity.clone(),
+                Arc::clone(&password),
+                false,
+                Some(main_display::restore),
+            );
+        } else if args.main_display_while_connected {
             spawn_primary_overlay_watcher(
                 "windows",
                 vd_id,
@@ -4904,6 +4958,9 @@ async fn async_main() -> Result<()> {
     // - the input release, so keys, buttons and modifiers still down are
     //   released when a connection ends.
     let mut hooks: Vec<Box<dyn ironrdp_server::ConnectionHandler>> = Vec::new();
+    if args.blank_mac_while_connected {
+        hooks.push(Box::new(control::TakenBackHook));
+    }
     // Loopback is exempt from the guard only when nothing but local programs
     // can reach the server. A relay can name 127.0.0.1 as the client (HAProxy
     // does for a local tunnel's connections), so with --relay-socket a
@@ -4926,6 +4983,9 @@ async fn async_main() -> Result<()> {
     }
     if args.kerberos_keytab.is_some() {
         hooks.push(Box::new(kerberos::LogonHook));
+    }
+    if args.separate_password {
+        hooks.push(Box::new(password_logon::LogonHook(username.clone())));
     }
     hooks.push(Box::new(display_awake::AwakeHook));
     // --webauthn: the Mac learns when a client with WebAuthn comes or goes.
@@ -5035,6 +5095,7 @@ async fn async_main() -> Result<()> {
         .with_max_static_channel_message_size(MAX_STATIC_CHANNEL_MESSAGE)
         .with_max_dynamic_channel_message_size(MAX_DYNAMIC_CHANNEL_MESSAGE)
         .build();
+    control::set_disconnect(server.error_info_disconnect_handle());
     if let Some(deferred) = &deferred_setup {
         let _ = deferred
             .disconnect
@@ -5232,8 +5293,7 @@ async fn async_main() -> Result<()> {
     // alone keeps its screen hidden while the connection lives, and dropping it
     // early would show the unlocked desktop until the client reconnects.
     let tcp_drop = tcp_drop::configured(
-        args.lock_on_disconnect
-            && (args.detach_primary || args.capture_primary || args.shield_primary),
+        args.lock_on_disconnect && (headless_mode || args.blank_mac_while_connected),
     );
     if let Some(drop) = tcp_drop {
         info!(
@@ -6111,6 +6171,23 @@ mod config_tests {
         for key in BRIDGED_ON_OFF_KEYS {
             assert!(CONFIG_KEYS.contains(key), "{key} is not a known key");
         }
+    }
+
+    #[test]
+    fn a_separate_password_comes_from_a_file() {
+        let parse = |rest: &[&str]| Args::try_parse_from([&["macrdp"], rest].concat());
+        assert!(parse(&["--password-file=/p", "--separate-password"]).is_ok());
+        assert!(parse(&["--separate-password"]).is_err());
+        assert!(parse(&["--password=x", "--separate-password"]).is_err());
+        assert!(parse(&["--password-file=/p", "--separate-password", "--skip-auth"]).is_err());
+        assert!(parse(&["--password-file=/p", "--separate-password", "--auto-unlock"]).is_err());
+    }
+
+    #[test]
+    fn blacking_out_the_mac_needs_the_session_to_be_the_main_display() {
+        let parse = |rest: &[&str]| Args::try_parse_from([&["macrdp"], rest].concat());
+        assert!(parse(&["--blank-mac-while-connected"]).is_err());
+        assert!(parse(&["--blank-mac-while-connected", "--main-display-while-connected"]).is_ok());
     }
 
     #[test]

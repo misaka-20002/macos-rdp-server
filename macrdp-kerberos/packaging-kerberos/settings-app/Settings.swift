@@ -45,6 +45,7 @@ struct Settings: Equatable {
         set {
             self["--virtual-display"] = newValue
             self["--main-display-while-connected"] = newValue
+            if !newValue { self[Self.blank] = false }
             if newValue {
                 if value("--width") == nil || value("--height") == nil {
                     set("--width", "2880")
@@ -57,6 +58,53 @@ struct Settings: Equatable {
                 for name in ["--width", "--height", "--virtual-display-hidpi"] { set(name, nil) }
             }
         }
+    }
+
+    private static let blank = "--blank-mac-while-connected"
+
+    /// Control: a display of its own, and the Mac's screens are black. Extend: they stay on. Mirror: the Mac's own screen.
+    enum Mode: String, CaseIterable { case control, extend, mirror }
+
+    var mode: Mode {
+        get { !ownDisplay ? .mirror : self[Self.blank] ? .control : .extend }
+        set {
+            // Not when it is already so: that would undo changes made by hand.
+            if ownDisplay != (newValue != .mirror) { ownDisplay = newValue != .mirror }
+            if newValue == .control { self["--main-display-while-connected"] = true }
+            self[Self.blank] = newValue == .control
+        }
+    }
+
+    /// A password for remote logons only, instead of Kerberos. start.sh passes the password file or the keytab.
+    var usesPassword: Bool {
+        get { self["--separate-password"] }
+        set {
+            self["--separate-password"] = newValue
+            if !newValue { userName = "" }
+        }
+    }
+
+    /// That goes with the password; empty is the Mac user's own.
+    var userName: String {
+        get { value("--username") ?? "" }
+        set { set("--username", newValue.isEmpty ? nil : newValue) }
+    }
+
+    /// As in the server, src/password_logon.rs.
+    static let shortestPassword = 12
+
+    /// The arguments that decide who can sign in.
+    static func sameSignIn(_ a: Settings, _ b: Settings) -> Bool {
+        a.usesPassword == b.usesPassword && a.userName == b.userName && a.allowedUser == b.allowedUser
+            && a.domainController == b.domainController && a.otherNames == b.otherNames
+    }
+
+    mutating func takeSignIn(of other: Settings) {
+        usesPassword = other.usesPassword
+        userName = other.userName
+        allowedUser = other.allowedUser
+        domainController = other.domainController
+        otherNames = other.otherNames
     }
 
     /// The one account that may log on; empty is the Mac user's own.
@@ -74,6 +122,7 @@ struct Settings: Equatable {
     /// The names as the server reads them; while someone types, they stay as typed.
     mutating func tidy() {
         otherNames = otherNames.split { ",， ".contains($0) }.joined(separator: ",")
+        userName = userName.trimmingCharacters(in: .whitespaces)
     }
 
     /// Empty finds it in DNS.

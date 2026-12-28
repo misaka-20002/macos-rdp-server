@@ -25,6 +25,8 @@
 //            Reply: [status:u8=0][shielded_count:u16]
 //   HIDE(3): no payload. Tear every shield down.
 //            Reply: [status:u8=0][shielded_count:u16=0]
+//   NOTE(4): [note:u8]. What the shields say from now on (see Note); without
+//            it they are plain black. Reply: as for HIDE, with the current count.
 //
 // SHOW is phrased as an EXCLUDE list, not an include list, on purpose. An
 // include list is a snapshot: a monitor plugged in (or a display waking, or one
@@ -65,7 +67,29 @@ final class ShieldPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+/// What --blank-mac-while-connected writes on the shields, for whoever is at
+/// the Mac. The numbers are the ones in src/shield.rs.
+enum Note: UInt8 {
+    case banner = 1, holdEscape, notLocked
+
+    var text: String {
+        let chinese = Locale.preferredLanguages.first?.hasPrefix("zh") == true
+        let banner = chinese ? "这台 Mac 正在被远程使用" : "This Mac is being used remotely"
+        switch self {
+        case .banner:
+            return banner
+        case .holdEscape:
+            return banner + "\n" + (chinese ? "按住 Esc 2 秒，锁定 Mac 并断开远程连接"
+                : "Hold Esc for 2 seconds to lock it and end the remote session")
+        case .notLocked:
+            return banner + "\n" + (chinese ? "Mac 没能锁定，所以远程连接没有断开。再按住 Esc 2 秒重试"
+                : "The Mac couldn't be locked, so the remote session goes on. Hold Esc for 2 seconds to try again")
+        }
+    }
+}
+
 final class ShieldController {
+    private var note: Note?
     private var shields: [CGDirectDisplayID: ShieldPanel] = [:]
     /// Displays never to shield — the virtual display the client is watching.
     private var excluded: Set<CGDirectDisplayID> = []
@@ -79,6 +103,32 @@ final class ShieldController {
         excluded = excludeIDs
         active = true
         return applyShields()
+    }
+
+    func say(_ new: Note?) -> Int {
+        if new != note {
+            note = new
+            for (_, panel) in shields { label(panel) }
+        }
+        return shields.count
+    }
+
+    /// Dim, because it stays on for as long as the session does.
+    private func label(_ panel: ShieldPanel) {
+        guard let note, let content = panel.contentView else { return }
+        content.subviews.forEach { $0.removeFromSuperview() }
+        let text = NSTextField(wrappingLabelWithString: note.text)
+        text.alignment = .center
+        text.isSelectable = false
+        text.font = .systemFont(ofSize: 22)
+        text.textColor = NSColor(white: 0.45, alpha: 1)
+        text.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(text)
+        NSLayoutConstraint.activate([
+            text.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+            text.centerYAnchor.constraint(equalTo: content.centerYAnchor),
+            text.widthAnchor.constraint(lessThanOrEqualTo: content.widthAnchor, multiplier: 0.8),
+        ])
     }
 
     func hideAll() -> Int {
@@ -96,6 +146,7 @@ final class ShieldController {
     @discardableResult
     func applyShields() -> Int {
         guard active else { return 0 }
+        let before = Set(shields.keys)
 
         var live: [CGDirectDisplayID: NSScreen] = [:]
         for s in NSScreen.screens {
@@ -121,7 +172,10 @@ final class ShieldController {
                 logLine("shielded display \(id)")
             }
         }
-        logLine("SHOW -> \(shields.count) shield(s) up, \(excluded.count) excluded")
+        // SHOW can come once a second.
+        if Set(shields.keys) != before {
+            logLine("SHOW -> \(shields.count) shield(s) up, \(excluded.count) excluded")
+        }
         return shields.count
     }
 
@@ -149,6 +203,7 @@ final class ShieldController {
             .canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary,
         ]
         panel.setFrame(screen.frame, display: true)
+        label(panel)
         // orderFrontRegardless, never makeKey — see ShieldPanel's note.
         panel.orderFrontRegardless()
         return panel
@@ -160,6 +215,7 @@ final class ShieldController {
 enum ShieldCommand {
     case show(Set<CGDirectDisplayID>)
     case hide
+    case note(Note?)
 }
 
 final class IpcServer {
@@ -226,6 +282,9 @@ final class IpcServer {
                 reply(conn, count: emit(.show(ids)))
             case 3:  // HIDE
                 reply(conn, count: emit(.hide))
+            case 4:  // NOTE
+                guard let raw = readFull(conn, 1) else { return }
+                reply(conn, count: emit(.note(Note(rawValue: raw[0]))))
             default:
                 // Unknown opcode: the stream can't be resynced, so stop (and exit).
                 return
@@ -287,6 +346,7 @@ let server = IpcServer { cmd in
     switch cmd {
     case .show(let excluded): return controller.show(excluding: excluded)
     case .hide: return controller.hideAll()
+    case .note(let note): return controller.say(note)
     }
 }
 server.start()

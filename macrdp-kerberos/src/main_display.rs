@@ -181,16 +181,21 @@ mod imp {
         }
     }
 
-    /// Gives the main display back to the Mac after the last client left.
-    /// The session's record is kept, so a failed restore is retried by the
-    /// next disconnect, and a reconnect can re-apply it.
-    pub fn restore() {
-        let ids: Vec<u32> = SESSION
+    /// The session's displays as they were last arranged.
+    pub fn session_ids() -> Vec<u32> {
+        SESSION
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .map(|&(id, _, _)| crate::virtual_display::current_id(id))
-            .collect();
+            .collect()
+    }
+
+    /// Gives the main display back to the Mac after the last client left.
+    /// The session's record is kept, so a failed restore is retried by the
+    /// next disconnect, and a reconnect can re-apply it.
+    pub fn restore() {
+        let ids = session_ids();
         if ids.is_empty() {
             return;
         }
@@ -231,6 +236,8 @@ mod imp {
 }
 
 pub use imp::{arrange_as_main, reapply, restore, set_physical_main};
+#[cfg(target_os = "macos")]
+pub use imp::session_ids;
 
 /// The session watcher's guard (see `spawn_primary_overlay_watcher`). The
 /// arrangement is made when the session's displays are set up; installing the

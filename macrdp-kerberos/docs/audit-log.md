@@ -144,7 +144,7 @@ heuristic `outcome`:
 | `schema_version` | int | all | audit contract version (`1`); bumps only on a breaking field change |
 | `macrdp_version` | string | all | server build, e.g. `0.8.32` |
 | `host` | string | all | server hostname (a collector usually adds its own too) |
-| `event` | string | all | `accept` \| `reject` \| `auth` \| `fingerprint` \| `disconnect` |
+| `event` | string | all | `accept` \| `reject` \| `auth` \| `fingerprint` \| `disconnect` \| `local_takeover` (someone at the Mac held Esc, so it was locked and the session ended; `refused_for_secs` says how long connections are then refused, as `reject` with `reason="local_takeover"`) |
 | `src_ip` | string | all | client source IP — the primary correlation key |
 | `src_port` | int | accept, auth, fingerprint, disconnect | client source port — completes the per-connection tuple. **Absent on `reject`.** |
 | `reason` | string | reject, auth (failure only) | reject: `rate_limit` \| `lockout`. auth: sanitized sspi error text |

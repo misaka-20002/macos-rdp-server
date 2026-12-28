@@ -1,9 +1,10 @@
 # macOS RDP Server
 
-An RDP server for macOS that signs people in with Kerberos. The Mac is a service in Active Directory
+An RDP server for macOS that signs people in with Kerberos, or with a password of its own. With Kerberos, the Mac is a service in Active Directory
 (`TERMSRV/<Mac's DNS name>`): the client brings a ticket from the domain controller, and the Mac checks it
 with its keytab. No password is typed or stored for the RDP logon, and `mstsc /remoteGuard` works, so
 Windows Hello for Business sign-ins do too.
+Without Active Directory, choose "A separate password" in the settings.
 
 **Work in progress.** There are no releases yet, and settings may change.
 
@@ -35,10 +36,44 @@ It needs Xcode and a paid Apple Developer account's signing certificate, because
 provider, a driver for a virtual security key (`--security-key`, tested with Windows Hello in Safari and Edge) and a
 camera extension; `PASSKEYS=0` leaves them out.
 
+### Release
+
+`packaging-kerberos/release.sh` makes the disk image for other people's Macs, signed with a Developer ID certificate and
+notarized by Apple, with its checksum and a Homebrew cask. It is built with `PASSKEYS=0`: the security key and
+microphone drivers only have Apple's development entitlements, so they don't run on other Macs. Pushing a tag
+`v<version>` does the same on GitHub and makes a draft release; `.github/workflows/release.yml` lists the secrets that
+this needs. For `brew install`, put the cask in a repository named `homebrew-<name>`. The settings app looks for a newer
+release when asked and opens its page; it doesn't install anything.
+
+## Use
+
 `macrdp-kerberos/packaging-kerberos/start.sh` restarts the installed app. It reads the keytab and the TLS
 certificate from `~/Library/Application Support/macOS RDP Server/` (`macrdp.keytab` and `cert/`).
 `start-at-login.sh` next to it makes the app start at every login (`start-at-login.sh off` undoes it). With FileVault
 on, the disk must be unlocked after a restart before anyone can log in.
+
+macOS has to allow the app to see the screen and to use the keyboard and mouse, both under Privacy & Security in System
+Settings. The second is called Accessibility up to macOS 26, Device Control & Data Access in 27.0 to 27.2, and System &
+App Protection Override from 27.3. After an update to 27.3 it may have to be allowed again. The support for 27.3 follows
+published descriptions and hasn't been tried on it.
+
+### Control, extend or mirror
+
+- **Control** (`--blank-mac-while-connected`): the session is on displays of its own, windows move there, and the Mac's
+  screens go black with a line that says the Mac is being used remotely. Someone at the Mac takes it back by holding Esc
+  for 2 seconds: the Mac locks, the session ends, and nobody can connect for 30 seconds. If the Mac can't be locked, the
+  session goes on, so that the desktop isn't shown. Mirroring between displays has to be off. macOS hides Esc from the
+  server while a password field has the focus. The screens go black when the session starts and show the desktop, not
+  locked, when it ends normally, so lock the Mac before you disconnect if others can reach it.
+- **Extend**: the same without the black screens. This is the default.
+- **Mirror**: the session shows the Mac's own screen.
+
+### A separate password
+
+With `--separate-password`, clients sign in with a user name and password that are only for remote connections. The
+password isn't the Mac account's and doesn't unlock the Mac. It needs at least 12 characters and is in the file
+`password` next to the keytab, which only the Mac user can read. Kerberos logons don't work at the same time. After
+repeated wrong passwords from an address, that address has to wait.
 
 With `--client-display`, which `start.sh` uses, the client decides the frame rate and pointer size too. RDP
 does not carry a refresh rate, so to state one add `alternate shell:s:fps=144` to the `.rdp` file; without it
@@ -48,7 +83,7 @@ Opening the app shows its settings, which also sit in the menu bar while the ser
 described here, starting and stopping, and what macOS has yet to allow. They are saved as the server's arguments in
 `~/Library/Application Support/macOS RDP Server/arguments`, which `start.sh` reads.
 
-The keytab, the allowed account, the domain controller and more names to connect to can be changed there too. Another
+The way to sign in, the password, the keytab, the allowed account, the domain controller and more names to connect to can be changed there too. Another
 name needs a DNS record and `setspn -S TERMSRV/<name> <account>` for the account of the keytab; the keytab stays.
 New sign-in settings are checked first, and the previous ones come back unless someone signs in with the new ones
 within 10 minutes. This only works while the settings app keeps running. The keytab before stays next to the new one
@@ -63,7 +98,7 @@ is open to every program, like a real one, so check the site that the prompt on 
 
 `start.sh` also gives the session a virtual display of its own, at the client's resolution, with the largest
 scaling (up to 2x) that leaves room for 1440x900 points, on each of the client's monitors. While a
-client is connected it is the main display, with the menu bar and the Dock; the Mac's own screen stays on. With
+client is connected it is the main display, with the menu bar and the Dock. With
 `--client-display` it runs at the refresh rate of the Mac's display.
 
 It also accepts the client's drives, camera and microphone, which the client has to offer (`drivestoredirect:s:*`,
@@ -72,12 +107,13 @@ extensions inside the app, which macOS asks to allow once each. Only the server 
 security key, its driver has Apple's development entitlements, so it runs only on Macs registered in the developer
 account that signed it.
 
-**The keytab is as good as a password. Never commit it.**
+**The keytab is as good as a password. Never commit it or the password file.**
 
 ## Test
 
 ```bash
 (cd macrdp-kerberos && cargo test --bin macrdp)
+(cd macrdp-kerberos && packaging-kerberos/check-app.sh "target/macOS RDP Server.app" target/pictures) # after make-app.sh
 (cd sspi-kerberos && cargo test -p sspi --features network_client,__test-data)
 ```
 
