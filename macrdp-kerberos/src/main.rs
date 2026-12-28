@@ -20,6 +20,7 @@ mod camera;
 mod capture;
 #[cfg(target_os = "macos")]
 mod capture_multi;
+mod client_display;
 mod clipboard;
 mod clipboard_rich;
 mod command;
@@ -241,6 +242,15 @@ struct Args {
     /// keystrokes), or 15 with --no-h264. Set explicitly to override.
     #[arg(long)]
     fps: Option<u32>,
+
+    /// Let the client decide the frame rate and the pointer size. The pointer
+    /// follows the display scale the client reports. RDP has no field for a
+    /// refresh rate: a client can state one with `alternate shell:s:fps=144` in
+    /// its .rdp file, and otherwise gets as many frames as the Mac's display and
+    /// encoder allow at its resolution. --fps becomes the upper limit. Off by
+    /// default. macOS-only.
+    #[arg(long = "client-display")]
+    client_display: bool,
 
     /// Cursor size multiplier (default 1.0). At 1.0 the pointer is forwarded at
     /// its native macOS size, matching the cursor on the Mac's own screen with
@@ -4459,6 +4469,9 @@ async fn async_main() -> Result<()> {
     // ~2-frame presentation buffer, so 60fps keeps typing latency low) or 15 for
     // the legacy bitmap path (which has no such buffer and is bandwidth-heavier).
     let fps = args.fps.unwrap_or(if args.enable_h264 { 60 } else { 15 });
+    if args.client_display {
+        client_display::enable(args.fps);
+    }
 
     // Live session desktop size, shared by capture, input scaling, and the
     // H.264 pipeline. Starts at the size resolved above; when `auto_size`
@@ -4843,6 +4856,9 @@ async fn async_main() -> Result<()> {
     #[cfg(target_os = "macos")]
     hooks.push(Box::new(permission_activity));
     hooks.push(Box::new(conn_hooks::FingerprintLogHook));
+    if args.client_display {
+        hooks.push(Box::new(conn_hooks::ClientDisplayHook));
+    }
     // --relay-socket: refused relayed logons are capped across all addresses.
     let relay_limit = relay_limit::RelayLimit::from_env();
     if args.relay_socket {

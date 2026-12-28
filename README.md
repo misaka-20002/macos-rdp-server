@@ -12,7 +12,6 @@ Windows Hello for Business sign-ins do too.
 | `macrdp-kerberos` | The server and the app | [clintcan/macrdp](https://github.com/clintcan/macrdp) `125e4fb` |
 | `ironrdp-kerberos` | The RDP protocol | [clintcan/IronRDP](https://github.com/clintcan/IronRDP) `85e4fa1d`, a fork of [Devolutions/IronRDP](https://github.com/Devolutions/IronRDP) |
 | `sspi-kerberos` | CredSSP and Kerberos | [Devolutions/sspi-rs](https://github.com/Devolutions/sspi-rs) `53467da` |
-| `paused` | Unfinished work: frame rate chosen from the client's display | |
 
 The first commit is those three projects unmodified, so `git diff <first commit>` shows this project's
 changes.
@@ -29,6 +28,10 @@ It needs a code signing certificate named `macrdp Kerberos local signing` in the
 
 `macrdp-kerberos/packaging-kerberos/start.sh` restarts the installed app. It reads the keytab and the TLS
 certificate from `~/Library/Application Support/macOS RDP Server/` (`macrdp.keytab` and `cert/`).
+
+With `--client-display`, which `start.sh` uses, the client decides the frame rate and pointer size too. RDP
+does not carry a refresh rate, so to state one add `alternate shell:s:fps=144` to the `.rdp` file; without it
+the rate is what the Mac's display and encoder allow at the client's resolution.
 
 **The keytab is as good as a password. Never commit it.**
 

@@ -1407,7 +1407,7 @@ impl CaptureDisplay {
             .display_id
             .is_some_and(crate::virtual_display::is_hidpi_virtual_display);
         if !hidpi {
-            return 1.0;
+            return crate::client_display::pointer_scale();
         }
         match self.vd_hidpi {
             crate::virtual_display::HidpiPolicy::Auto(_) => {
@@ -1799,9 +1799,9 @@ impl CaptureDisplay {
         let mut updates = crate::capture_multi::MultiCaptureUpdates::start(
             &layout,
             &ids,
-            self.fps,
+            crate::client_display::frame_rate(self.fps, layout.desktop().0, layout.desktop().1),
             self.gfx.clone(),
-            self.cursor_scale,
+            self.cursor_scale * crate::client_display::pointer_scale(),
             self.flush_frames,
             self.display_suppressed.clone(),
             self.desktop_size.clone(),
@@ -1873,7 +1873,7 @@ impl CaptureDisplay {
             let mut updates = macos::ScreenCaptureUpdates::start(
                 width,
                 height,
-                self.fps,
+                crate::client_display::frame_rate(self.fps, width, height),
                 self.display_id,
                 self.cursor_scale * self.pointer_scale(width),
                 self.warp_cursor_home,

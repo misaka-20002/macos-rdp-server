@@ -103,6 +103,25 @@ impl ConnectionHandler for FingerprintLogHook {
     }
 }
 
+/// --client-display: records the client's display before the session's own
+/// display starts.
+pub struct ClientDisplayHook;
+
+impl ConnectionHandler for ClientDisplayHook {
+    fn on_connection_info(&mut self, info: &ConnectionInfo) {
+        let phone = info
+            .client_general_capabilities
+            .as_ref()
+            .is_some_and(|g| {
+                matches!(
+                    g.major_platform_type,
+                    MajorPlatformType::IOS | MajorPlatformType::ANDROID
+                )
+            });
+        crate::client_display::set_client(&info.alternate_shell, info.desktop_scale_factor, phone);
+    }
+}
+
 /// Asks the input handler to reset its per-connection state (held modifiers and
 /// buttons) once per served connection. The server calls `on_connection_info`
 /// once per connection, after validation and before the session loop, and not

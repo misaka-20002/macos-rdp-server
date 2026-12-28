@@ -2662,7 +2662,13 @@ impl Gfx {
         if extra.encoder.is_none() {
             let (w, h) = extra.dims;
             let bps = share_bps(target_bps, extra.share);
-            let mut encoder = Encoder::new(w, h, self.fps, bps, self.keyframe_secs)?;
+            let mut encoder = Encoder::new(
+                w,
+                h,
+                crate::client_display::frame_rate(self.fps, w, h),
+                bps,
+                self.keyframe_secs,
+            )?;
             let rx = encoder
                 .take_receiver()
                 .ok_or_else(|| anyhow!("EGFX: encoder receiver already taken"))?;
@@ -4106,7 +4112,7 @@ impl Gfx {
             let mut encoder = Encoder::new(
                 width,
                 height,
-                self.fps,
+                crate::client_display::frame_rate(self.fps, width, height),
                 share_bps(ctx.adaptive_target_bps, ctx.primary_share),
                 self.keyframe_secs,
             )?;
@@ -4141,7 +4147,10 @@ impl Gfx {
             s.height.store(u32::from(h), Ordering::Relaxed);
             s.ceiling_bps.store(self.bitrate_bps, Ordering::Relaxed);
             s.bitrate_bps.store(self.bitrate_bps, Ordering::Relaxed);
-            s.fps.store(self.fps, Ordering::Relaxed);
+            s.fps.store(
+                crate::client_display::frame_rate(self.fps, w, h),
+                Ordering::Relaxed,
+            );
             s.adaptive.store(self.adaptive_enabled, Ordering::Relaxed);
         }
         Ok(())
