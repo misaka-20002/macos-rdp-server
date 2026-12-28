@@ -75,6 +75,8 @@ password isn't the Mac account's and doesn't unlock the Mac. It needs at least 1
 `password` next to the keytab, which only the Mac user can read. Kerberos logons don't work at the same time. After
 repeated wrong passwords from an address, that address has to wait.
 
+### Settings
+
 With `--client-display`, which `start.sh` uses, the client decides the frame rate and pointer size too. RDP
 does not carry a refresh rate, so to state one add `alternate shell:s:fps=144` to the `.rdp` file; without it
 the rate is what the Mac's display and encoder allow at the client's resolution.
@@ -83,11 +85,12 @@ Opening the app shows its settings, which also sit in the menu bar while the ser
 described here, starting and stopping, and what macOS has yet to allow. They are saved as the server's arguments in
 `~/Library/Application Support/macOS RDP Server/arguments`, which `start.sh` reads.
 
-The way to sign in, the password, the keytab, the allowed account, the domain controller and more names to connect to can be changed there too. Another
-name needs a DNS record and `setspn -S TERMSRV/<name> <account>` for the account of the keytab; the keytab stays.
+The way to sign in, the password, the keytab, the allowed account, the domain controller and more names to connect to
+can be changed there too. Another name needs a DNS record and `setspn -S TERMSRV/<name> <account>` for the account of
+the keytab; the keytab stays.
 New sign-in settings are checked first, and the previous ones come back unless someone signs in with the new ones
-within 10 minutes. This only works while the settings app keeps running. The keytab before stays next to the new one
-as `macrdp.keytab.previous`.
+within 10 minutes. This only works while the settings app keeps running. The file before stays next to the new one
+as `macrdp.keytab.previous` or `password.previous`.
 
 Without `--kerberos-user`, the account that Platform SSO linked to the Mac user is allowed. That is the Entra user
 name; where the account in Active Directory has another name or realm, state it as `--kerberos-user user@REALM`.
