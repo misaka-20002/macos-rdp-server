@@ -1,0 +1,345 @@
+#![cfg(not(target_os = "windows"))]
+
+pub mod functions;
+
+#[cfg(not(target_os = "macos"))]
+use core::ffi::{c_long, c_ulong};
+use core::ptr::NonNull;
+use std::env;
+use std::ffi::{CStr, CString};
+
+use ffi_types::{LpCStr, LpVoid};
+use libc::{RTLD_LAZY, RTLD_LOCAL, c_void, dlclose, dlopen, dlsym};
+use winscard::{Error, ErrorKind, WinScardResult};
+
+use crate::winscard::pcsc_lite::functions::PcscLiteApiFunctionTable;
+
+/// [SCARD_IO_REQUEST Struct Reference](https://pcsclite.apdu.fr/api/structSCARD__IO__REQUEST.html)
+///
+/// Protocol Control Information (PCI).
+#[cfg_attr(not(target_os = "macos"), repr(C))]
+#[cfg_attr(target_os = "macos", repr(C, packed))]
+pub struct ScardIoRequest {
+    /// Protocol identifier.
+    pub dw_protocol: u32,
+    /// Protocol Control Inf Length.
+    pub cb_pci_length: u32,
+}
+
+/// [SCARD_READERSTATE Struct Reference](https://pcsclite.apdu.fr/api/structSCARD__READERSTATE.html)
+#[cfg_attr(not(target_os = "macos"), repr(C))]
+#[cfg_attr(target_os = "macos", repr(C, packed))]
+pub struct ScardReaderState {
+    pub sz_reader: LpCStr,
+    pub pv_user_data: LpVoid,
+    pub dw_current_state: u32,
+    pub dw_event_state: u32,
+    pub cb_atr: u32,
+    #[cfg(target_os = "macos")]
+    pub rgb_atr: [u8; 33],
+    #[cfg(not(target_os = "macos"))]
+    pub rgb_atr: [u8; 36],
+}
+
+#[cfg(not(target_os = "macos"))]
+pub type ScardStatus = c_long;
+#[cfg(target_os = "macos")]
+pub type ScardStatus = u32;
+
+#[cfg(target_os = "macos")]
+pub type Dword = u32;
+#[cfg(not(target_os = "macos"))]
+pub type Dword = c_ulong;
+
+pub type LpDword = *mut Dword;
+
+pub const SCARD_AUTOALLOCATE: Dword = Dword::MAX;
+
+/// `hContext` returned by `SCardEstablishContext()`.
+///
+/// https://pcsclite.apdu.fr/api/pcsclite_8h.html#a22530ffaff18b5d3e32260a5f1ce4abd
+#[cfg(target_os = "macos")]
+pub type ScardContext = i32;
+#[cfg(not(target_os = "macos"))]
+pub type ScardContext = c_long;
+
+/// Pointer to the [ScardContext].
+pub type LpScardContext = *mut ScardContext;
+
+/// `hCard` returned by `SCardConnect()`.
+///
+/// https://pcsclite.apdu.fr/api/pcsclite_8h.html#af328aca3e11de737ecd771bcf1f75fb5
+#[cfg(target_os = "macos")]
+pub type ScardHandle = i32;
+#[cfg(not(target_os = "macos"))]
+pub type ScardHandle = c_long;
+
+/// Pointer to the [ScardHandle].
+pub type LpScardHandle = *mut ScardHandle;
+
+// We have already defined `State` flags in the `winscard` crate but we need a separate one for the pcsc-lite because of
+// differences between Windows WinSCard API and pcsc-lite.
+//
+// https://pcsclite.apdu.fr/api/group__API.html#differences
+// > SCardStatus() returns a bit field on pcsc-lite but a enumeration on Windows.
+bitflags::bitflags! {
+    /// [SCardStatus](https://pcsclite.apdu.fr/api/group__API.html#gae49c3c894ad7ac12a5b896bde70d0382)
+    ///
+    /// Current state of this reader: is a DWORD possibly OR'd with the following values:
+    #[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+    pub struct State: Dword {
+        /// There is no card in the reader.
+        const Absent = 0x0002;
+        /// There is a card in the reader, but it has not been moved into position for use.
+        const Present = 0x0004;
+        /// There is a card in the reader in position for use. The card is not powered.
+        const Swallowed = 0x0008;
+        /// Power is being provided to the card, but the reader driver is unaware of the mode of the card.
+        const Powered = 0x0010;
+        /// The card has been reset and is awaiting PTS negotiation.
+        const Negotiable = 0x0020;
+        /// The card has been reset and specific communication protocols have been established.
+        const Specific = 0x0040;
+    }
+}
+
+impl From<State> for winscard::winscard::State {
+    fn from(value: State) -> Self {
+        #[allow(clippy::useless_conversion)]
+        let bits: u32 = value.bits().try_into().expect("Card state value should fit in u32");
+        if let Ok(state) = Self::try_from(bits) {
+            // If the pcsc-lite card state has only one bit set, then we can safely convert it to the Windows WinSCard state.
+            state
+        } else {
+            // If the pcsc-lite card state has more then one bit set, then we just return the `State::Specific` state. The Windows
+            // WinSCard usually returns this state for the working inserted smart card. We do the same for the emulated smart cards
+            // and for the system scards in the case of state uncertainty.
+            Self::Specific
+        }
+    }
+}
+
+/// Path to the `pcsc-lite` library.
+///
+/// The user can use this environment variable to customize the `pcsc-lite` library loading.
+const PCSC_LITE_LIB_PATH_ENV: &str = "PCSC_LITE_LIB_PATH";
+
+/// Windows device type for the smart card IOCTLs.
+///
+/// `#define FILE_DEVICE_SMARTCARD 0x00000031`
+const FILE_DEVICE_SMARTCARD: u32 = 0x0000_0031;
+
+/// Translates a Windows smart card control code into its `pcsc-lite` counterpart.
+///
+/// Windows encodes `SCARD_CTL_CODE(code)` as `0x00310000 | (code << 2)`, `pcsc-lite` as
+/// `0x42000000 + code`. RDP servers always send the Windows encoding.
+///
+/// Control codes that do not belong to the smart card device type are returned unchanged.
+pub fn win_scard_ctl_code_to_pcsc_lite(control_code: u32) -> u32 {
+    // `#define DEVICE_TYPE_FROM_CTL_CODE(ctrlCode) (((DWORD)(ctrlCode & 0xFFFF0000)) >> 16)`
+    if (control_code >> 16) != FILE_DEVICE_SMARTCARD {
+        return control_code;
+    }
+
+    // `#define FUNCTION_FROM_CTL_CODE(ctrlCode) ((DWORD)((ctrlCode >> 2) & 0xFFF))`
+    0x4200_0000 + ((control_code >> 2) & 0xFFF)
+}
+
+cfg_select! {
+    target_os = "macos" => {
+        /// Libraries that are tried in order when the user does not set [PCSC_LITE_LIB_PATH_ENV].
+        ///
+        /// System libraries live in the dyld shared cache and do not exist on the disk,
+        /// so we cannot check the path existence. `dlopen` resolves it.
+        const STD_LIB_CANDIDATES: [&str; 1] = ["/System/Library/Frameworks/PCSC.framework/PCSC"];
+    }
+    _ => {
+        /// Libraries that are tried in order when the user does not set [PCSC_LITE_LIB_PATH_ENV].
+        ///
+        /// The bare names go first, so the dynamic linker search (`LD_LIBRARY_PATH`, `ld.so.cache`, default and
+        /// multiarch directories) keeps the precedence. The remaining paths are not searched by default on some
+        /// distributions. Every candidate is passed to `dlopen` instead of just checking that the file exists:
+        /// an existing file may still be unloadable (e.g. a 32-bit library on a 64-bit host).
+        const STD_LIB_CANDIDATES: [&str; 3] = ["libpcsclite.so.1", "libpcsclite.so", "/usr/local/lib/libpcsclite.so.1"];
+    }
+}
+
+pub fn initialize_pcsc_lite_api() -> WinScardResult<PcscLiteApiFunctionTable> {
+    let user_selected_lib = env::var(PCSC_LITE_LIB_PATH_ENV).ok();
+    load_pcsc_lite_api(user_selected_lib.as_deref())
+}
+
+fn load_pcsc_lite_api(user_selected_lib: Option<&str>) -> WinScardResult<PcscLiteApiFunctionTable> {
+    let candidates: &[&str] = if let Some(lib_path) = user_selected_lib {
+        &[lib_path]
+    } else {
+        &STD_LIB_CANDIDATES
+    };
+
+    for &candidate in candidates {
+        let c_path = CString::new(candidate)?;
+        // SAFETY: FFI call with no outstanding preconditions.
+        let Some(handle) = NonNull::new(unsafe { dlopen(c_path.as_ptr(), RTLD_LOCAL | RTLD_LAZY) }) else {
+            debug!(pcsc_lite_path = candidate, "Failed to load pcsc-lite library candidate");
+            continue;
+        };
+        debug!(pcsc_lite_path = candidate, "Loaded pcsc-lite library");
+
+        let api = load_pcsc_lite_symbols(handle, candidate, user_selected_lib.is_some());
+        // Keep the library loaded if the table will retain pointers into it.
+        if api.is_err() {
+            // SAFETY: The handle came from dlopen and no pointers into the library escaped.
+            if unsafe { dlclose(handle.as_ptr()) } != 0 {
+                warn!(pcsc_lite_path = candidate, "Failed to close pcsc-lite library");
+            }
+        }
+        return api;
+    }
+
+    Err(Error::new(
+        ErrorKind::InternalError,
+        format!("cannot load pcsc-lite library, tried: {}", candidates.join(", ")),
+    ))
+}
+
+fn load_pcsc_lite_symbols(
+    handle: NonNull<c_void>,
+    pcsc_lite_path: &str,
+    user_selected_lib: bool,
+) -> WinScardResult<PcscLiteApiFunctionTable> {
+    let lookup_symbol = |symbol: &CStr| {
+        // SAFETY: The caller holds the open library handle and the symbol is a NUL-terminated string.
+        let pointer = unsafe { dlsym(handle.as_ptr(), symbol.as_ptr()) };
+        trace!(?symbol, ?pointer, "Looked up pcsc-lite symbol");
+        NonNull::new(pointer)
+    };
+    let require_symbol = |symbol: &CStr, fallback: Option<&CStr>| {
+        lookup_symbol(symbol)
+            .or_else(|| fallback.and_then(lookup_symbol))
+            .ok_or_else(|| {
+                let symbol = symbol.to_string_lossy();
+                Error::new(
+                    ErrorKind::InternalError,
+                    format!("pcsc-lite library does not export {symbol}: {pcsc_lite_path}"),
+                )
+            })
+    };
+
+    macro_rules! load_fn {
+        ($symbol:expr, $fallback:expr) => {{
+            let pointer = require_symbol($symbol, $fallback)?;
+            #[expect(
+                clippy::missing_transmute_annotations,
+                reason = "the table field supplies the function type"
+            )]
+            // SAFETY: The lookup returned a non-null pointer, and the PC/SC signature matches the field type.
+            unsafe {
+                std::mem::transmute::<*mut c_void, _>(pointer.as_ptr())
+            }
+        }};
+        ($symbol:literal) => {
+            load_fn!($symbol, None)
+        };
+    }
+
+    // macOS PCSC.framework exports a five-argument SCardControl and a seven-argument SCardControl132.
+    // UNTESTED: Fall back to the seven-argument pcsc-lite SCardControl only for an explicit library on macOS.
+    // If this changes, check both library variants to avoid calling the five-argument function with the wrong ABI.
+    let (control_symbol, control_fallback) = if cfg!(target_os = "macos") {
+        (c"SCardControl132", user_selected_lib.then_some(c"SCardControl"))
+    } else {
+        (c"SCardControl", None)
+    };
+
+    Ok(PcscLiteApiFunctionTable {
+        SCardEstablishContext: load_fn!(c"SCardEstablishContext"),
+        SCardReleaseContext: load_fn!(c"SCardReleaseContext"),
+        SCardConnect: load_fn!(c"SCardConnect"),
+        SCardReconnect: load_fn!(c"SCardReconnect"),
+        SCardDisconnect: load_fn!(c"SCardDisconnect"),
+        SCardBeginTransaction: load_fn!(c"SCardBeginTransaction"),
+        SCardEndTransaction: load_fn!(c"SCardEndTransaction"),
+        SCardStatus: load_fn!(c"SCardStatus"),
+        SCardGetStatusChange: load_fn!(c"SCardGetStatusChange"),
+        SCardControl: load_fn!(control_symbol, control_fallback),
+        SCardGetAttrib: load_fn!(c"SCardGetAttrib"),
+        SCardSetAttrib: load_fn!(c"SCardSetAttrib"),
+        SCardTransmit: load_fn!(c"SCardTransmit"),
+        SCardListReaders: load_fn!(c"SCardListReaders"),
+        SCardListReaderGroups: load_fn!(c"SCardListReaderGroups"),
+        SCardCancel: load_fn!(c"SCardCancel"),
+        SCardIsValidContext: load_fn!(c"SCardIsValidContext"),
+
+        g_rgSCardT0Pci: require_symbol(c"g_rgSCardT0Pci", None)?.as_ptr().cast(),
+        g_rgSCardT1Pci: require_symbol(c"g_rgSCardT1Pci", None)?.as_ptr().cast(),
+        g_rgSCardRawPci: require_symbol(c"g_rgSCardRawPci", None)?.as_ptr().cast(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::win_scard_ctl_code_to_pcsc_lite;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reader_state_array_stride_matches_pcsc_framework() {
+        // oracle: spec macOS SDK PCSC.framework/Headers/pcsclite.h §SCARD_READERSTATE_A
+        let expected = 8 /* szReader */
+            + 8 /* pvUserData */
+            + 4 /* dwCurrentState */
+            + 4 /* dwEventState */
+            + 4 /* cbAtr */
+            + 33 /* rgbAtr */;
+        assert_eq!(size_of::<super::ScardReaderState>(), expected);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn system_pcsc_loads_without_scard_free_memory() {
+        // oracle: reference macOS PCSC.framework exports
+        if let Err(error) = super::load_pcsc_lite_api(None) {
+            panic!("failed to load the system PC/SC framework: {error}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn explicit_library_missing_required_symbol_returns_error() {
+        let path = "/usr/lib/libSystem.B.dylib";
+        // oracle: reference macOS libSystem exports and the explicit PC/SC library override
+        let Err(error) = super::load_pcsc_lite_api(Some(path)) else {
+            panic!("expected an error for a library without PC/SC exports");
+        };
+        assert_eq!(error.error_kind, winscard::ErrorKind::InternalError);
+        assert!(error.description.contains("SCardEstablishContext"), "{error}");
+        assert!(error.description.contains(path), "{error}");
+    }
+
+    #[test]
+    fn get_feature_request_control_code_is_translated() {
+        // `#define CM_IOCTL_GET_FEATURE_REQUEST SCARD_CTL_CODE(3400)`
+        assert_eq!(0x4200_0D48, win_scard_ctl_code_to_pcsc_lite(0x0031_3520));
+    }
+
+    #[test]
+    fn smart_card_control_codes_are_translated() {
+        // `#define IOCTL_SMARTCARD_POWER SCARD_CTL_CODE(1)`
+        assert_eq!(0x4200_0001, win_scard_ctl_code_to_pcsc_lite(0x0031_0004));
+        // `#define IOCTL_SMARTCARD_GET_ATTRIBUTE SCARD_CTL_CODE(2)`
+        assert_eq!(0x4200_0002, win_scard_ctl_code_to_pcsc_lite(0x0031_0008));
+        // `#define IOCTL_SMARTCARD_GET_STATE SCARD_CTL_CODE(14)`
+        assert_eq!(0x4200_000E, win_scard_ctl_code_to_pcsc_lite(0x0031_0038));
+    }
+
+    #[test]
+    fn pcsc_lite_control_codes_are_passed_through() {
+        assert_eq!(0x4200_0D48, win_scard_ctl_code_to_pcsc_lite(0x4200_0D48));
+        assert_eq!(0x4200_0001, win_scard_ctl_code_to_pcsc_lite(0x4200_0001));
+    }
+
+    #[test]
+    fn non_smart_card_control_codes_are_passed_through() {
+        // `FILE_DEVICE_KEYBOARD`.
+        assert_eq!(0x000B_0004, win_scard_ctl_code_to_pcsc_lite(0x000B_0004));
+    }
+}
