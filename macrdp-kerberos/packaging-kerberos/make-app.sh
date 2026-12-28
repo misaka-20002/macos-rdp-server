@@ -31,6 +31,8 @@ mkdir -p "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources"
 sed -e "s/__VERSION__/$VERSION/g" -e "s#__BUNDLE_ID__#$ID#g" "$ROOT/packaging/Info.plist" > "$STAGE/Contents/Info.plist"
 plutil -replace CFBundleName -string "macOS RDP Server" "$STAGE/Contents/Info.plist"
 plutil -replace CFBundleDisplayName -string "macOS RDP Server" "$STAGE/Contents/Info.plist"
+plutil -replace NSLocalNetworkUsageDescription \
+    -string "macOS RDP Server exchanges remote desktop data with computers on your network." "$STAGE/Contents/Info.plist"
 cp "$ROOT/target/release/macrdp" "$STAGE/Contents/MacOS/macrdp"
 "$ROOT/packaging/make-bundle-icon.sh" "$STAGE" "$ROOT/packaging/icon.png"
 codesign --force --timestamp=none -s "$IDENTITY" "$STAGE"
