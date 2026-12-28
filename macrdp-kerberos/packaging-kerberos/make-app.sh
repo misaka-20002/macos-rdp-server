@@ -38,12 +38,16 @@ cp "$ROOT/target/release/macrdp" "$STAGE/Contents/MacOS/macrdp"
 codesign --force --timestamp=none -s "$IDENTITY" "$STAGE"
 TEAM="$(codesign -dv "$STAGE" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
 [ -n "$TEAM" ] && [ "$TEAM" != "not set" ] || { echo "the certificate has no Apple team" >&2; exit 1; }
+ENTITLEMENTS=()
 if [ "${PASSKEYS:-1}" = 1 ]; then
-    APPEX="$("$ROOT/packaging-kerberos/passkey-provider/build.sh" "$TEAM" "$ID" "$VERSION")"
+    STUB="$("$ROOT/packaging-kerberos/passkey-provider/build.sh" "$TEAM" "$ID" "$VERSION")"
     mkdir -p "$STAGE/Contents/PlugIns"
-    cp -R "$APPEX" "$STAGE/Contents/PlugIns/"
+    cp -R "$STUB/Contents/PlugIns/PasskeyProvider.appex" "$STAGE/Contents/PlugIns/"
+    cp "$STUB/Contents/embedded.provisionprofile" "$STAGE/Contents/"
+    codesign -d --entitlements "$ROOT/target/passkeys/app.entitlements" --xml "$STUB" 2>/dev/null
+    ENTITLEMENTS=(--entitlements "$ROOT/target/passkeys/app.entitlements")
 fi
-codesign --force --timestamp=none -s "$IDENTITY" \
+codesign --force --timestamp=none -s "$IDENTITY" ${ENTITLEMENTS[@]+"${ENTITLEMENTS[@]}"} \
     -r="designated => anchor apple generic and identifier \"$ID\" and certificate leaf[subject.OU] = \"$TEAM\"" "$STAGE"
 codesign --verify --deep --strict "$STAGE"
 [ "${STAGE_ONLY:-0}" = 1 ] && { echo "$STAGE"; exit 0; }
