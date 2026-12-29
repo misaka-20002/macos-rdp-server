@@ -444,6 +444,8 @@ MACRDP_TCP_DROP_SECS=10   # config TCP_DROP_SECS: drop an RDP connection after
                           #   H.264 elementary stream (~10 MiB cap) + the first few
                           #   decoded frames as PNG to $TMPDIR and logs average luma
                           #   (off by default). macOS-only.
+--remote-speaker # Opt-in. While a client takes the sound, play on a speaker
+                # of the session, not the Mac's own (docs/audio.md).
 --enable-microphone-redirection # EXPERIMENTAL, opt-in (default OFF). Microphone
                           #   redirection (MS-RDPEAI, the AUDIO_INPUT DVC): the client
                           #   redirects its MIC and macrdp presents it as a real macOS

@@ -290,6 +290,9 @@ struct SettingsView: View {
                    "While connected, the client's printers are in the Mac's print dialog. Needs an administrator of the Mac."))
                 .disabled(server.managed.contains("Printers"))
             if PlugIn.included {
+                flag("--remote-speaker", L("声音只在连接的电脑上播放", "Sound only plays on the client"),
+                     L("像 Windows 一样。连接期间 Mac 的扬声器不出声，Mac 的音量就是远程的音量。",
+                       "As with Windows. While connected the Mac's speakers are silent, and its volume is that of the session."))
                 flag("--enable-camera-redirection", L("摄像头", "Camera")).disabled(server.managed.contains("Camera"))
                 flag("--enable-microphone-redirection", L("麦克风", "Microphone")).disabled(server.managed.contains("Microphone"))
             }
@@ -309,20 +312,20 @@ struct SettingsView: View {
         } footer: {
             Text(PlugIn.included
                 ? L("磁盘、打印机、摄像头和麦克风还要在连接的电脑上勾选。", "Drives, printers, camera and microphone also have to be ticked on the client.")
-                : L("磁盘和打印机还要在连接的电脑上勾选。这个版本不带摄像头、麦克风和安全密钥，它们需要 Apple 批准。",
-                    "Drives and printers also have to be ticked on the client. This build has no camera, microphone or security key, which need Apple's approval."))
+                : L("磁盘和打印机还要在连接的电脑上勾选。这个版本不带扬声器、摄像头、麦克风和安全密钥，它们需要 Apple 批准。",
+                    "Drives and printers also have to be ticked on the client. This build has no speaker, camera, microphone or security key, which need Apple's approval."))
         }
     }
 
     private var plugIns: some View {
         Section {
             plugIn(.camera, L("摄像头", "Camera"))
-            plugIn(.microphone, L("麦克风", "Microphone"))
+            plugIn(.microphone, L("扬声器和麦克风", "Speaker and microphone"))
         } header: {
             Text(L("插件", "Plug-ins"))
         } footer: {
-            Text(L("用到时会自动安装。要移除，先在上面关掉对应的开关并应用。",
-                   "Installed when needed. To remove one, first turn its switch above off and apply."))
+            Text(L("用到时会自动安装。要移除，先在上面关掉用到它的开关并应用。",
+                   "Installed when needed. To remove one, first turn off the switches above that use it and apply."))
         }
     }
 
@@ -342,7 +345,7 @@ struct SettingsView: View {
                 Button(L("安装", "Install")) { change(plugIn, install: true) }
             } else {
                 Button(L("移除", "Remove")) { change(plugIn, install: false) }
-                    .disabled(server.saved[plugIn.flag])
+                    .disabled(plugIn.flags.contains { server.saved[$0] })
             }
         }
     }

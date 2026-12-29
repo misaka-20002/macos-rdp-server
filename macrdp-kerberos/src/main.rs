@@ -11,6 +11,8 @@
 mod aac;
 mod audin;
 mod audio;
+#[cfg(target_os = "macos")]
+mod audio_driver;
 mod audio_stale;
 mod auth;
 mod auth_guard;
@@ -29,6 +31,8 @@ mod conn_hooks;
 #[cfg(test)]
 mod conn_test;
 mod control;
+#[cfg(target_os = "macos")]
+mod core_audio;
 mod cursor;
 mod display_awake;
 #[cfg(target_os = "macos")]
@@ -66,6 +70,8 @@ mod runloop_thread;
 mod security_key;
 mod shield;
 mod side_thread;
+#[cfg(target_os = "macos")]
+mod speaker;
 mod stats;
 mod switcher_hud;
 mod system_extension;
@@ -863,6 +869,16 @@ struct Args {
     /// docs/features.md.
     #[arg(long)]
     enable_microphone_redirection: bool,
+
+    /// Opt-in (default OFF). While a client takes the sound, the Mac plays on a
+    /// speaker of the session, "Remote Audio", as Windows does: the Mac's own
+    /// speakers are silent, and the volume and mute of the Mac are those of the
+    /// session. Afterwards macOS goes back to the output from before. The speaker
+    /// is in the audio driver inside our own app (packaging-kerberos), which the
+    /// user allows once; without it the sound is taken from the screen capture and
+    /// the Mac's speakers play too. macOS-only. See docs/audio.md.
+    #[arg(long)]
+    remote_speaker: bool,
 
     /// Opt-in (default OFF). Offer RDP UDP multitransport
     /// (MS-RDPEMT over reliable RDPEUDP) to clients that advertise it, and bind a
@@ -3159,6 +3175,9 @@ fn args_from_config_with_notes(path: &Path) -> Result<(Args, Vec<String>)> {
     if on("ENABLE_CAMERA_REDIRECTION", false) {
         argv.push("--enable-camera-redirection".into());
     }
+    if on("REMOTE_SPEAKER", false) {
+        argv.push("--remote-speaker".into());
+    }
     if on("ENABLE_MICROPHONE_REDIRECTION", false) {
         argv.push("--enable-microphone-redirection".into());
     }
@@ -3522,6 +3541,7 @@ const CONFIG_KEYS: &[&str] = &[
     "ENABLE_LOSSY_AUDIO",
     "ENABLE_MAC_POINTER_MOVES",
     "ENABLE_MICROPHONE_REDIRECTION",
+    "REMOTE_SPEAKER",
     "ENABLE_PRINTER_REDIRECTION",
     "ENABLE_SMARTCARD_REDIRECTION",
     "ENABLE_UDP_MULTITRANSPORT",
@@ -4935,6 +4955,13 @@ async fn async_main() -> Result<()> {
             Box::new(clipboard::MacCliprdr::new())
         }
     };
+    // The app's audio driver has the speaker and the microphone.
+    let audio_driver = (args.remote_speaker || args.enable_microphone_redirection)
+        && system_extension::install(system_extension::Extension::Microphone);
+    let remote_speaker = args.remote_speaker && audio_driver;
+    if args.remote_speaker && !remote_speaker {
+        warn!("--remote-speaker: this program has no audio driver, so the Mac's speakers play too");
+    }
     let sound: Box<dyn ironrdp_server::SoundServerFactory> = Box::new(audio::MacRdpsnd::new(
         Some(display_suppressed.clone()),
         !args.no_mute_on_minimize,
@@ -4944,6 +4971,7 @@ async fn async_main() -> Result<()> {
         // / --capture-primary (which disable/capture the physical panel) don't
         // kill the audio stream's content source.
         capture_display_id,
+        remote_speaker,
     ));
 
     // with_hybrid advertises HYBRID | HYBRID_EX so clients run CredSSP/NLA
@@ -5001,8 +5029,7 @@ async fn async_main() -> Result<()> {
     let audin_factory: Option<Box<dyn ironrdp_server::AudinServerFactory>> =
         if args.enable_microphone_redirection {
             // Only our own app carries the driver; macrdp's feeds the Core Audio plug-in.
-            let driver = system_extension::install(system_extension::Extension::Microphone);
-            Some(Box::new(audin::MacAudin::new(driver)))
+            Some(Box::new(audin::MacAudin::new(audio_driver)))
         } else {
             None
         };

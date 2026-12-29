@@ -39,14 +39,14 @@ struct Logon: Equatable {
 
 enum ExtensionState { case on, waiting, off }
 
-/// The app's plug-ins, by the end of their bundle IDs, and the argument that makes the server use each.
+/// The app's plug-ins, by the end of their bundle IDs, and the arguments that make the server use each.
 enum PlugIn: String, CaseIterable {
     case camera, microphone
 
-    var flag: String {
+    var flags: [String] {
         switch self {
-        case .camera: "--enable-camera-redirection"
-        case .microphone: "--enable-microphone-redirection"
+        case .camera: ["--enable-camera-redirection"]
+        case .microphone: ["--enable-microphone-redirection", "--remote-speaker"]
         }
     }
 

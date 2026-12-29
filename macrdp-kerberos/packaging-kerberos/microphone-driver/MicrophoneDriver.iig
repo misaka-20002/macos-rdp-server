@@ -4,7 +4,8 @@
 #include <AudioDriverKit/IOUserAudioDriver.iig>
 #include <DriverKit/IOTimerDispatchSource.iig>
 
-/// The microphone that Core Audio sees. Always there once installed; silent unless the server feeds it.
+/// The microphone and the speaker that Core Audio sees. The microphone is always there once installed, and silent
+/// unless the server feeds it. The speaker is there while the server takes its sound.
 class MicrophoneDriver : public IOUserAudioDriver
 {
 public:
@@ -20,6 +21,12 @@ public:
     void Write(const int16_t * samples, uint32_t frames) LOCALONLY;
     /// The server is gone.
     void Clear() LOCALONLY;
+
+    /// One more, or one fewer, connection of the server that wants the speaker.
+    kern_return_t AddSpeaker() LOCALONLY;
+    void RemoveSpeaker() LOCALONLY;
+    /// Up to `frames` stereo 16-bit frames that apps played on the speaker, at its volume. Returns how many.
+    uint32_t Read(int16_t * samples, uint32_t frames) LOCALONLY;
 
 private:
     virtual void Tick(OSAction * action, uint64_t time) TYPE(IOTimerDispatchSource::TimerOccurred);

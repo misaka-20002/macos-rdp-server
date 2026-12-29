@@ -5,6 +5,9 @@
 //! `SCStreamOutputType::Audio`). SCK delivers 32-bit float PCM at the
 //! configured sample rate; we convert to 16-bit signed PCM interleaved and
 //! ship via `RdpsndServerMessage::Wave`.
+//!
+//! With `--remote-speaker` the sound comes from a speaker of our own instead
+//! (`crate::speaker`), and the tap is what remains when that isn't there.
 
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -77,6 +80,8 @@ pub struct MacRdpsnd {
     /// virtual display survives both, so audio must follow it, not
     /// `displays.first()` (which is the physical primary).
     target_display_id: Option<u32>,
+    /// Take the sound from a speaker of the server's own (`--remote-speaker`).
+    remote_speaker: bool,
 }
 
 impl MacRdpsnd {
@@ -86,6 +91,7 @@ impl MacRdpsnd {
         enable_aac: bool,
         aac_bitrate: u32,
         target_display_id: Option<u32>,
+        remote_speaker: bool,
     ) -> Self {
         Self {
             sender: Arc::new(Mutex::new(None)),
@@ -96,6 +102,7 @@ impl MacRdpsnd {
             enable_aac,
             aac_bitrate,
             target_display_id,
+            remote_speaker,
         }
     }
 }
@@ -122,6 +129,7 @@ impl SoundServerFactory for MacRdpsnd {
             mute_on_minimize: self.mute_on_minimize,
             aac_bitrate: self.aac_bitrate,
             target_display_id: self.target_display_id,
+            remote_speaker: self.remote_speaker,
         })
     }
 
@@ -193,6 +201,8 @@ struct MacRdpsndBackend {
     aac_bitrate: u32,
     /// Display the audio SCStream binds to — see [`MacRdpsnd::target_display_id`].
     target_display_id: Option<u32>,
+    /// See [`MacRdpsnd::remote_speaker`].
+    remote_speaker: bool,
 }
 
 // Note: format negotiation (server-preference selection + the client-list
@@ -243,6 +253,7 @@ impl RdpsndServerHandler for MacRdpsndBackend {
         let mute_on_minimize = self.mute_on_minimize;
         let aac_bitrate = self.aac_bitrate;
         let target_display_id = self.target_display_id;
+        let remote_speaker = self.remote_speaker;
         // Dedicated OS thread at USER_INTERACTIVE QoS for the entire
         // capture / resample / channel-send pipeline. Tokio workers ride
         // USER_INITIATED (see main.rs::boost_thread_qos) which a cargo
@@ -277,6 +288,7 @@ impl RdpsndServerHandler for MacRdpsndBackend {
                         use_aac,
                         aac_bitrate,
                         target_display_id,
+                        remote_speaker,
                     )
                     .await
                     {
@@ -375,6 +387,251 @@ async fn audio_filter(
         .build())
 }
 
+/// Where the sound goes on its way to the client, however it was taken.
+#[cfg(target_os = "macos")]
+struct Outlet {
+    sender: Sender,
+    audio_sender: AudioSender,
+    /// Sender is lazily resolved on first emit, then cached. Resolving at the
+    /// top of capture_loop instead breaks Microsoft Remote Desktop for Mac:
+    /// that client appears to call `set_sender` *after* `start()`, so an
+    /// up-front grab returns None and exits silently. The old per-emit lock
+    /// worked because SCK's first sample takes ~21 ms to arrive, leaving a
+    /// window for set_sender to populate the Mutex. Lazy-resolve here gives
+    /// the same robustness without paying for a lock on every wave.
+    s: Option<mpsc::UnboundedSender<ServerEvent>>,
+    audio_s: Option<mpsc::Sender<AudioWave>>,
+    /// Present only when the client negotiated WAVE_FORMAT_AAC_MS (`--enable-aac`
+    /// and the client advertised AAC decode).
+    aac_encoder: Option<crate::aac::AacEncoder>,
+    /// `None` with `--no-mute-on-minimize`.
+    display_suppressed: Option<crate::capture::SuppressedFlag>,
+    /// Since when the client says it is minimized (as in `capture.rs`).
+    suppressed_since: Option<std::time::Instant>,
+    started: std::time::Instant,
+    silence_gate: SilenceGate,
+    waves_emitted: u64,
+    /// Encoded bytes actually shipped per window. Logged as `wire_kbps` so the
+    /// compression is directly visible: raw PCM sits at ~1411 kbps, AAC-LC at
+    /// roughly `--aac-bitrate` (~128). The clearest in-log proof `--enable-aac`
+    /// is doing what it claims.
+    bytes_emitted: u64,
+    /// Chunks not sent because they were digital silence (see `SilenceGate`),
+    /// per rate-log window.
+    silent_skipped: u64,
+}
+
+/// Brief flaps of the minimized flag under heavy CPU/IO (e.g., mstsc backing
+/// off to drain backlog during a cargo build) must not oscillate the mute and
+/// cause stutter.
+#[cfg(target_os = "macos")]
+const SUPPRESS_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[cfg(target_os = "macos")]
+impl Outlet {
+    fn new(
+        sender: Sender,
+        audio_sender: AudioSender,
+        display_suppressed: Option<crate::capture::SuppressedFlag>,
+        use_aac: bool,
+        aac_bitrate: u32,
+    ) -> anyhow::Result<Self> {
+        use anyhow::Context as _;
+        // Built up front so a failure surfaces immediately rather than
+        // mid-stream; if the encoder can't be created the loop ends (no audio)
+        // instead of shipping raw PCM bytes the client would decode as AAC.
+        let aac_encoder = if use_aac {
+            info!(bitrate = aac_bitrate, "AAC-LC audio encoding enabled");
+            Some(
+                crate::aac::AacEncoder::new(SAMPLE_RATE, CHANNELS, aac_bitrate)
+                    .context("init AAC encoder")?,
+            )
+        } else {
+            None
+        };
+        Ok(Self {
+            sender,
+            audio_sender,
+            s: None,
+            audio_s: None,
+            aac_encoder,
+            display_suppressed,
+            suppressed_since: None,
+            started: std::time::Instant::now(),
+            silence_gate: SilenceGate::default(),
+            waves_emitted: 0,
+            bytes_emitted: 0,
+            silent_skipped: 0,
+        })
+    }
+
+    /// Mute-on-minimize gate (default-on; opt out with
+    /// `--no-mute-on-minimize`). When the client has sent
+    /// `SuppressOutput { None }` (mstsc is minimized), drop incoming
+    /// audio at the source — mstsc's audio renderer drains naturally,
+    /// and on refocus fresh waves resume in sync with the freshly
+    /// IDR'd video. Without this, audio kept flowing during minimize
+    /// accumulates in audiodg.exe's buffer (invisible to the server)
+    /// and plays out late on refocus, leaving audio drifted by however
+    /// long was spent minimized. We drain the input buffer here so it
+    /// doesn't grow unbounded across a long minimize; the cheap drain
+    /// also avoids the rubato resample + channel send below.
+    ///
+    /// **Debounced** (see `SUPPRESS_DEBOUNCE` and the matching gate
+    /// in `capture.rs`): mstsc emits transient
+    /// `SuppressOutput`→`RefreshRectangle` pairs under wire pressure
+    /// (tens of ms each), and reacting to them thrashes the mute and
+    /// causes audible stutter. Only honor the flag after it's been
+    /// steady-`true` for >= 1 s.
+    fn minimized(&mut self) -> bool {
+        if !self
+            .display_suppressed
+            .as_ref()
+            .is_some_and(|flag| flag.load())
+        {
+            self.suppressed_since = None;
+            return false;
+        }
+        self.suppressed_since
+            .get_or_insert_with(std::time::Instant::now)
+            .elapsed()
+            >= SUPPRESS_DEBOUNCE
+    }
+
+    /// Send about 20 ms of sound. `false` when the session is over.
+    fn ship(&mut self, pcm: Vec<u8>) -> bool {
+        // SCK delivers buffers even when nothing plays. Sending digital
+        // silence as PCM costs ~1.4 Mbps on an idle session, so skip
+        // it. The resampler
+        // still sees every input chunk, so the sound that follows has no
+        // seam; its timestamp is wall-clock time, and the client plays
+        // it as soon as it arrives (its queue ran empty in the gap).
+        // Ported from macrdp-v1 2e842a7, relicensed by the author.
+        // The first `SILENCE_TAIL_CHUNKS` silent chunks after a sound
+        // still go out (see there).
+        match self.silence_gate.decide(is_silent(&pcm)) {
+            GateDecision::Send => {}
+            GateDecision::Resume => debug!("audio: sound again, waves resumed"),
+            GateDecision::Pause => {
+                debug!("audio: digital silence, waves paused");
+                self.silent_skipped += 1;
+                return true;
+            }
+            GateDecision::Skip => {
+                self.silent_skipped += 1;
+                return true;
+            }
+        }
+
+        // The wave(s) to ship for this resampled chunk. PCM emits exactly
+        // one wave with the bytes as-is (`None` duration → the dispatcher
+        // derives playback time from byte length). AAC feeds the chunk to
+        // the encoder, which returns zero or more raw access units (it
+        // buffers internally to 1024-frame packets, with a one-time
+        // priming delay at stream start); each AU carries an explicit
+        // duration so the vendored audio-lag model gets a real playback
+        // time instead of dividing the compressed byte count by 176.4.
+        let waves: Vec<(Vec<u8>, Option<f64>)> = if let Some(enc) = self.aac_encoder.as_mut() {
+            let dur = crate::aac::packet_duration_ms(enc.sample_rate());
+            match enc.encode(&pcm) {
+                Ok(aus) => aus.into_iter().map(|au| (au, Some(dur))).collect(),
+                Err(e) => {
+                    warn!("AAC encode failed: {e}");
+                    Vec::new()
+                }
+            }
+        } else {
+            vec![(pcm, None)]
+        };
+
+        for (data, duration_ms) in waves {
+            self.waves_emitted += 1;
+            self.bytes_emitted += data.len() as u64;
+            let ts_ms = self.started.elapsed().as_millis() as u32;
+
+            // Lazy resolve both senders on first need. If set_sender /
+            // set_audio_sender haven't populated their Mutexes yet, retry
+            // next iteration — at 48 kHz / 960 samples this is 20 ms
+            // later.
+            if self.audio_s.is_none() {
+                self.audio_s = self.audio_sender.lock().unwrap().clone();
+            }
+            if let Some(audio_ref) = self.audio_s.as_ref() {
+                // Bounded channel: send().await applies backpressure if
+                // the server's audio arm is behind, but if we're at
+                // capacity we'd rather drop this wave at the SCK level
+                // than block the capture loop (which would back up the
+                // SCK ring buffer and lose newer audio anyway). Use
+                // try_send: on Full, log+drop; on Closed, exit.
+                match audio_ref.try_send((data, ts_ms, duration_ms)) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        debug!("audio channel full; dropping wave (server audio arm behind)");
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => return false,
+                }
+            } else {
+                // Audio sender not wired (older server build / non-macrdp
+                // host). Fall back to the unified ServerEvent channel.
+                // Note: this path can't carry an explicit duration, so AAC
+                // over it would mistime — but our vendored server always
+                // wires the audio sender, so AAC never takes this branch.
+                if self.s.is_none() {
+                    self.s = self.sender.lock().unwrap().clone();
+                }
+                let Some(s_ref) = self.s.as_ref() else {
+                    continue;
+                };
+                if s_ref
+                    .send(ServerEvent::Rdpsnd(RdpsndServerMessage::Wave(data, ts_ms)))
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Send what is played on the server's speaker until `ours` says that another
+/// connection took over. An error when the driver is gone.
+#[cfg(target_os = "macos")]
+async fn speaker_loop(
+    speaker: &crate::speaker::Speaker,
+    outlet: &mut Outlet,
+    ours: impl Fn() -> bool,
+) -> Result<(), i32> {
+    use std::time::{Duration, Instant};
+
+    /// 20 ms.
+    const CHUNK: usize = SAMPLE_RATE as usize / 50 * 4;
+    const CHUNK_TIME: Duration = Duration::from_millis(20);
+    let mut sound = Vec::new();
+    let mut last = Instant::now();
+    while ours() {
+        let before = sound.len();
+        speaker.read(&mut sound)?;
+        if sound.len() > before {
+            last = Instant::now();
+        } else if last.elapsed() >= 2 * CHUNK_TIME {
+            // The device stops when nothing plays. Then silence follows, as it
+            // does from ScreenCaptureKit: it also takes the last sound along.
+            sound.resize(sound.len().next_multiple_of(CHUNK).max(CHUNK), 0);
+            last += CHUNK_TIME;
+        }
+        for chunk in sound.chunks_exact(CHUNK) {
+            if !outlet.minimized() && !outlet.ship(chunk.to_vec()) {
+                return Ok(());
+            }
+        }
+        sound.drain(..sound.len() / CHUNK * CHUNK);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    debug!("audio: another connection took over the speaker");
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
 async fn capture_loop(
@@ -387,11 +644,33 @@ async fn capture_loop(
     use_aac: bool,
     aac_bitrate: u32,
     target_display_id: Option<u32>,
+    remote_speaker: bool,
 ) -> anyhow::Result<()> {
     use anyhow::{anyhow, Context};
     use rubato::Resampler;
     use screencapturekit::async_api::AsyncSCStream;
     use screencapturekit::prelude::{CMTime, SCStreamConfiguration, SCStreamOutputType};
+
+    let mut outlet = Outlet::new(
+        sender,
+        audio_sender,
+        display_suppressed.filter(|_| mute_on_minimize),
+        use_aac,
+        aac_bitrate,
+    )?;
+    if remote_speaker {
+        if let Some(speaker) = crate::speaker::Speaker::open() {
+            match speaker_loop(&speaker, &mut outlet, || {
+                generation.load(Ordering::SeqCst) == my_gen
+            })
+            .await
+            {
+                Ok(()) => return Ok(()),
+                Err(status) => warn!(status, "speaker: the driver stopped"),
+            }
+        }
+        warn!("audio: without the server's speaker the Mac's own ones play too");
+    }
 
     crate::AUDIO_STREAM_BUILDS.fetch_add(1, Ordering::Relaxed);
     let mut filter = audio_filter(target_display_id).await?;
@@ -423,33 +702,6 @@ async fn capture_loop(
     // Vecs per chunk (`drain(..N).collect()` did at ~46 chunks/sec).
     let mut chunk: [Vec<f32>; 2] = [vec![0.0; RESAMPLE_CHUNK], vec![0.0; RESAMPLE_CHUNK]];
 
-    // Sender is lazily resolved on first emit, then cached. Resolving at the
-    // top of capture_loop instead breaks Microsoft Remote Desktop for Mac:
-    // that client appears to call `set_sender` *after* `start()`, so an
-    // up-front grab returns None and exits silently. The old per-emit lock
-    // worked because SCK's first sample takes ~21 ms to arrive, leaving a
-    // window for set_sender to populate the Mutex. Lazy-resolve here gives
-    // the same robustness without paying for a lock on every wave.
-    let mut s: Option<mpsc::UnboundedSender<ServerEvent>> = None;
-    let mut audio_s: Option<mpsc::Sender<AudioWave>> = None;
-
-    // AAC encoder, present only when the client negotiated WAVE_FORMAT_AAC_MS
-    // (`--enable-aac` and the client advertised AAC decode). Built up front so
-    // a failure surfaces immediately rather than mid-stream; if the encoder
-    // can't be created we end the loop (no audio) instead of shipping raw PCM
-    // bytes the client would try to decode as AAC.
-    let mut aac_encoder = if use_aac {
-        Some(
-            crate::aac::AacEncoder::new(SAMPLE_RATE, CHANNELS, aac_bitrate)
-                .context("init AAC encoder")?,
-        )
-    } else {
-        None
-    };
-    if use_aac {
-        info!(bitrate = aac_bitrate, "AAC-LC audio encoding enabled");
-    }
-
     // Shallow queue: SCK's async buffer is a drop-oldest ring of this depth.
     // Each slot is ~20 ms of audio, so 2 caps capture-side staleness at ~40 ms
     // while leaving one slot of headroom against scheduler jitter. Lower would
@@ -469,21 +721,10 @@ async fn capture_loop(
         RESTART_BACKOFF_MAX_MS.min(RESTART_BACKOFF_BASE_MS << failures.saturating_sub(1).min(5))
     };
 
-    let start_instant = std::time::Instant::now();
     // Set false at the top of every (re)connect so SCK's delivered format is
     // re-logged after a restart; the first read is always dominated by that
     // assignment.
     let mut format_logged: bool;
-
-    // Per-reader debounce for the mute-on-minimize gate (mirrors
-    // `capture.rs`'s `suppressed_since`). `None` while the shared
-    // SuppressOutput flag is `false`; set to `Some(Instant::now())` the
-    // first chunk we read `true`. The gate only engages once that's
-    // been stable for `SUPPRESS_DEBOUNCE` (1 s) so brief flaps under
-    // heavy CPU/IO (e.g., mstsc backing off to drain backlog during a
-    // cargo build) don't oscillate the mute and cause stutter.
-    const SUPPRESS_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(1);
-    let mut suppressed_since: Option<std::time::Instant> = None;
 
     // SCK delivery-rate measurement. The vendor server's audio-lag model
     // takes a PCM wave's play time from its byte length at 44.1 kHz, which
@@ -501,17 +742,8 @@ async fn capture_loop(
     // (after warm-up), the resampler is producing less audio than it should.
     // If output samples match but wave count is below 46.875/sec, average
     // wave size is bigger than the server's hardcoded WAVE_MS expects.
+    // The outlet counts the waves.
     let mut output_samples: u64 = 0;
-    let mut waves_emitted: u64 = 0;
-    // Encoded bytes actually shipped per window. Logged as `wire_kbps` so the
-    // compression is directly visible: raw PCM sits at ~1411 kbps, AAC-LC at
-    // roughly `--aac-bitrate` (~128). The clearest in-log proof `--enable-aac`
-    // is doing what it claims.
-    let mut bytes_emitted: u64 = 0;
-    // Resampled chunks not sent because they were digital silence (see
-    // `SilenceGate`), per rate-log window.
-    let mut silent_skipped: u64 = 0;
-    let mut silence_gate = SilenceGate::default();
     // A stream that delivers only zeros while the Mac plays sound is stale
     // (see `audio_stale`); kept across rebuilds so the backoff holds.
     let mut stale = crate::audio_stale::StaleSilence::default();
@@ -642,7 +874,7 @@ async fn capture_loop(
                 first_audible_logged = true;
                 info!(
                     my_gen,
-                    after_ms = start_instant.elapsed().as_millis() as u64,
+                    after_ms = outlet.started.elapsed().as_millis() as u64,
                     stale_rebuilds = stale.rebuilds(),
                     "audio: first audible samples from the capture stream"
                 );
@@ -677,7 +909,7 @@ async fn capture_loop(
                 let elapsed = last_rate_log.elapsed().as_secs_f64();
                 let measured_in = samples_received as f64 / elapsed;
                 let measured_out = output_samples as f64 / elapsed;
-                let measured_waves = waves_emitted as f64 / elapsed;
+                let measured_waves = outlet.waves_emitted as f64 / elapsed;
                 let expected_in = f64::from(SCK_SAMPLE_RATE);
                 let expected_out = f64::from(SAMPLE_RATE);
                 // PCM emits one wave per resampled chunk (RESAMPLE_CHUNK input
@@ -690,20 +922,20 @@ async fn capture_loop(
                 } else {
                     expected_in / RESAMPLE_CHUNK as f64
                 };
-                let avg_wave_samples = if waves_emitted > 0 {
-                    output_samples as f64 / waves_emitted as f64
+                let avg_wave_samples = if outlet.waves_emitted > 0 {
+                    output_samples as f64 / outlet.waves_emitted as f64
                 } else {
                     0.0
                 };
                 // One PCM wave is RESAMPLE_CHUNK/48 = 20 ms of real audio. If
                 // avg_wave_samples / SAMPLE_RATE * 1000 differs from that, SCK
                 // does not deliver at the rate it reports.
-                let avg_wave_ms = if waves_emitted > 0 {
+                let avg_wave_ms = if outlet.waves_emitted > 0 {
                     avg_wave_samples / f64::from(SAMPLE_RATE) * 1000.0
                 } else {
                     0.0
                 };
-                let wire_kbps = bytes_emitted as f64 * 8.0 / elapsed / 1000.0;
+                let wire_kbps = outlet.bytes_emitted as f64 * 8.0 / elapsed / 1000.0;
                 debug!(
                     in_rate = measured_in,
                     in_expected = expected_in,
@@ -714,52 +946,25 @@ async fn capture_loop(
                     avg_wave_samples,
                     avg_wave_ms,
                     wire_kbps,
-                    silent_skipped,
+                    silent_skipped = outlet.silent_skipped,
                     codec = if use_aac { "aac" } else { "pcm" },
                     model_wave_ms = RESAMPLE_CHUNK as f64 / 48.0,
                     "audio capture rates"
                 );
                 samples_received = 0;
                 output_samples = 0;
-                waves_emitted = 0;
-                bytes_emitted = 0;
-                silent_skipped = 0;
+                outlet.waves_emitted = 0;
+                outlet.bytes_emitted = 0;
+                outlet.silent_skipped = 0;
                 last_rate_log = std::time::Instant::now();
             }
 
             while input_buf[0].len() >= RESAMPLE_CHUNK && input_buf[1].len() >= RESAMPLE_CHUNK {
-                // Mute-on-minimize gate (default-on; opt out with
-                // `--no-mute-on-minimize`). When the client has sent
-                // `SuppressOutput { None }` (mstsc is minimized), drop incoming
-                // audio at the source — mstsc's audio renderer drains naturally,
-                // and on refocus fresh waves resume in sync with the freshly
-                // IDR'd video. Without this, audio kept flowing during minimize
-                // accumulates in audiodg.exe's buffer (invisible to the server)
-                // and plays out late on refocus, leaving audio drifted by however
-                // long was spent minimized. We drain the input buffer here so it
-                // doesn't grow unbounded across a long minimize; the cheap drain
-                // also avoids the rubato resample + channel send below.
-                //
-                // **Debounced** (see `SUPPRESS_DEBOUNCE` and the matching gate
-                // in `capture.rs`): mstsc emits transient
-                // `SuppressOutput`→`RefreshRectangle` pairs under wire pressure
-                // (tens of ms each), and reacting to them thrashes the mute and
-                // causes audible stutter. Only honor the flag after it's been
-                // steady-`true` for >= 1 s.
-                if mute_on_minimize {
-                    if let Some(flag) = display_suppressed.as_ref() {
-                        if flag.load() {
-                            let started =
-                                *suppressed_since.get_or_insert_with(std::time::Instant::now);
-                            if started.elapsed() >= SUPPRESS_DEBOUNCE {
-                                input_buf[0].drain(..RESAMPLE_CHUNK);
-                                input_buf[1].drain(..RESAMPLE_CHUNK);
-                                continue;
-                            }
-                        } else {
-                            suppressed_since = None;
-                        }
-                    }
+                if outlet.minimized() {
+                    // Or the buffer grows for as long as the client is minimized.
+                    input_buf[0].drain(..RESAMPLE_CHUNK);
+                    input_buf[1].drain(..RESAMPLE_CHUNK);
+                    continue;
                 }
 
                 chunk[0].copy_from_slice(&input_buf[0][..RESAMPLE_CHUNK]);
@@ -778,95 +983,8 @@ async fn capture_loop(
                     continue;
                 }
 
-                // SCK delivers buffers even when nothing plays. Sending digital
-                // silence as PCM costs ~1.4 Mbps on an idle session, so skip
-                // it. The resampler
-                // still sees every input chunk, so the sound that follows has no
-                // seam; its timestamp is wall-clock time, and the client plays
-                // it as soon as it arrives (its queue ran empty in the gap).
-                // Ported from macrdp-v1 2e842a7, relicensed by the author.
-                // The first `SILENCE_TAIL_CHUNKS` silent chunks after a sound
-                // still go out (see there).
-                match silence_gate.decide(is_silent(&pcm)) {
-                    GateDecision::Send => {}
-                    GateDecision::Resume => debug!("audio: sound again, waves resumed"),
-                    GateDecision::Pause => {
-                        debug!("audio: digital silence, waves paused");
-                        silent_skipped += 1;
-                        continue;
-                    }
-                    GateDecision::Skip => {
-                        silent_skipped += 1;
-                        continue;
-                    }
-                }
-
-                // The wave(s) to ship for this resampled chunk. PCM emits exactly
-                // one wave with the bytes as-is (`None` duration → the dispatcher
-                // derives playback time from byte length). AAC feeds the chunk to
-                // the encoder, which returns zero or more raw access units (it
-                // buffers internally to 1024-frame packets, with a one-time
-                // priming delay at stream start); each AU carries an explicit
-                // duration so the vendored audio-lag model gets a real playback
-                // time instead of dividing the compressed byte count by 176.4.
-                let waves: Vec<(Vec<u8>, Option<f64>)> = if let Some(enc) = aac_encoder.as_mut() {
-                    let dur = crate::aac::packet_duration_ms(enc.sample_rate());
-                    match enc.encode(&pcm) {
-                        Ok(aus) => aus.into_iter().map(|au| (au, Some(dur))).collect(),
-                        Err(e) => {
-                            warn!("AAC encode failed: {e}");
-                            Vec::new()
-                        }
-                    }
-                } else {
-                    vec![(pcm, None)]
-                };
-
-                for (data, duration_ms) in waves {
-                    waves_emitted += 1;
-                    bytes_emitted += data.len() as u64;
-                    let ts_ms = start_instant.elapsed().as_millis() as u32;
-
-                    // Lazy resolve both senders on first need. If set_sender /
-                    // set_audio_sender haven't populated their Mutexes yet, retry
-                    // next iteration — at 48 kHz / 960 samples this is 20 ms
-                    // later.
-                    if audio_s.is_none() {
-                        audio_s = audio_sender.lock().unwrap().clone();
-                    }
-                    if let Some(audio_ref) = audio_s.as_ref() {
-                        // Bounded channel: send().await applies backpressure if
-                        // the server's audio arm is behind, but if we're at
-                        // capacity we'd rather drop this wave at the SCK level
-                        // than block the capture loop (which would back up the
-                        // SCK ring buffer and lose newer audio anyway). Use
-                        // try_send: on Full, log+drop; on Closed, exit.
-                        match audio_ref.try_send((data, ts_ms, duration_ms)) {
-                            Ok(()) => {}
-                            Err(mpsc::error::TrySendError::Full(_)) => {
-                                debug!(
-                                    "audio channel full; dropping wave (server audio arm behind)"
-                                );
-                            }
-                            Err(mpsc::error::TrySendError::Closed(_)) => return Ok(()),
-                        }
-                    } else {
-                        // Audio sender not wired (older server build / non-macrdp
-                        // host). Fall back to the unified ServerEvent channel.
-                        // Note: this path can't carry an explicit duration, so AAC
-                        // over it would mistime — but our vendored server always
-                        // wires the audio sender, so AAC never takes this branch.
-                        if s.is_none() {
-                            s = sender.lock().unwrap().clone();
-                        }
-                        let Some(s_ref) = s.as_ref() else { continue };
-                        if s_ref
-                            .send(ServerEvent::Rdpsnd(RdpsndServerMessage::Wave(data, ts_ms)))
-                            .is_err()
-                        {
-                            return Ok(());
-                        }
-                    }
+                if !outlet.ship(pcm) {
+                    return Ok(());
                 }
             }
         }
@@ -888,6 +1006,7 @@ async fn capture_loop(
     _use_aac: bool,
     _aac_bitrate: u32,
     _target_display_id: Option<u32>,
+    _remote_speaker: bool,
 ) -> anyhow::Result<()> {
     Ok(())
 }

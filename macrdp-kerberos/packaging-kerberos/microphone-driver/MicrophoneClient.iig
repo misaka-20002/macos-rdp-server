@@ -3,7 +3,7 @@
 #include <Availability.h>
 #include <DriverKit/IOUserClient.iig>
 
-/// The connection of "macOS RDP Server", which sends the client's sound.
+/// The connection of "macOS RDP Server", which sends the client's sound and takes the Mac's.
 class MicrophoneClient : public IOUserClient
 {
 public:

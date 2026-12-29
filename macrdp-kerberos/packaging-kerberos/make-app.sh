@@ -4,7 +4,7 @@
 # (Developer ID if there is one, else Apple Development). The signature names the bundle ID and the team, not
 # the certificate, so macOS keeps the permissions across rebuilds and across certificates of the same team.
 # STAGE_ONLY=1 builds and signs without installing. PASSKEYS=0 leaves out the passkey provider and the
-# virtual security key, touch screen, microphone and camera, which need Xcode and a paid developer account.
+# virtual security key, touch screen, speaker, microphone and camera, which need Xcode and a paid developer account.
 # Fingers then act as the mouse.
 # RELEASE=1 makes one for other Macs, which Apple can notarize: hardened runtime and secure timestamps, with
 # PASSKEYS=0, because Apple hasn't approved the drivers for distribution. release.sh does the rest.
@@ -94,8 +94,8 @@ codesign "${SIGN[@]}" --options runtime -s "$IDENTITY" "$STAGE/Contents/Resource
 cp "$ROOT/packaging-kerberos/start.sh" "$ROOT/packaging-kerberos/start-at-login.sh" \
     "$ROOT/packaging-kerberos/settings-app/default-arguments" "$STAGE/Contents/Resources/"
 if [ "${PASSKEYS:-1}" = 0 ]; then
-    MISSING='--(webauthn|security-key|enable-(camera|microphone)-redirection)'
-    [ "${VIRTUAL_HID:-0}" = 0 ] || MISSING='--enable-(camera|microphone)-redirection'
+    MISSING='--(webauthn|security-key|remote-speaker|enable-(camera|microphone)-redirection)'
+    [ "${VIRTUAL_HID:-0}" = 0 ] || MISSING='--(remote-speaker|enable-(camera|microphone)-redirection)'
     grep -vxE -e "$MISSING" \
         "$ROOT/packaging-kerberos/settings-app/default-arguments" > "$STAGE/Contents/Resources/default-arguments"
 fi

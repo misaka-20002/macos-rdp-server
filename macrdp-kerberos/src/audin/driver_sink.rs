@@ -3,97 +3,11 @@
 //! Unlike the plug-in that `shm_sink` feeds, the driver is inside the app, needs
 //! no administrator's password, and takes sound from this app only.
 
-use std::ffi::{c_char, c_void};
-use std::ptr;
-
 use ironrdp_rdpsnd::pdu::AudioFormat;
 use ironrdp_server::AudinSampleSink;
 use tracing::{info, warn};
 
-type Port = u32;
-
-#[link(name = "IOKit", kind = "framework")]
-extern "C" {
-    fn IOServiceNameMatching(name: *const c_char) -> *mut c_void;
-    fn IOServiceGetMatchingService(main_port: Port, matching: *mut c_void) -> Port;
-    fn IOServiceOpen(service: Port, task: Port, kind: u32, connection: *mut Port) -> i32;
-    fn IOServiceClose(connection: Port) -> i32;
-    fn IOObjectRelease(object: Port) -> i32;
-    fn IOConnectCallStructMethod(
-        connection: Port,
-        selector: u32,
-        input: *const c_void,
-        input_size: usize,
-        output: *mut c_void,
-        output_size: *mut usize,
-    ) -> i32;
-}
-
-extern "C" {
-    static mach_task_self_: Port;
-}
-
-/// The driver's call (see `MicrophoneClient.cpp`).
-const SOUND: u32 = 0;
-/// The most that IOKit copies in one call.
-const MAX_CALL: usize = 4096;
-
-/// A connection to the driver. The driver forgets the sound when it closes.
-struct Connection(Port);
-
-impl Connection {
-    /// `None` while the driver isn't running.
-    fn open() -> Option<Self> {
-        // SAFETY: the arguments are live objects of the declared types;
-        // `IOServiceGetMatchingService` takes over the matching dictionary.
-        unsafe {
-            let matching = IOServiceNameMatching(c"MicrophoneDriver".as_ptr());
-            let service = IOServiceGetMatchingService(0, matching);
-            if service == 0 {
-                warn!("mic feed: the microphone driver isn't running");
-                return None;
-            }
-            let mut connection = 0;
-            let status = IOServiceOpen(service, mach_task_self_, 0, &mut connection);
-            IOObjectRelease(service);
-            if status != 0 {
-                warn!(
-                    status,
-                    "mic feed: the microphone driver refused the connection"
-                );
-                return None;
-            }
-            Some(Self(connection))
-        }
-    }
-
-    fn send(&self, sound: &[u8]) -> Result<(), i32> {
-        for part in sound.chunks(MAX_CALL) {
-            // SAFETY: the connection lives until `drop`; the bytes are copied.
-            let status = unsafe {
-                IOConnectCallStructMethod(
-                    self.0,
-                    SOUND,
-                    part.as_ptr().cast(),
-                    part.len(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                )
-            };
-            if status != 0 {
-                return Err(status);
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Drop for Connection {
-    fn drop(&mut self) {
-        // SAFETY: closed once, here.
-        unsafe { IOServiceClose(self.0) };
-    }
-}
+use crate::audio_driver::Connection;
 
 /// Connects once the client has negotiated its microphone, and disconnects when
 /// the session ends.

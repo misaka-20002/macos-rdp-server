@@ -95,64 +95,7 @@ fn backoff(rebuilds: u32) -> Duration {
 /// (CoreAudio's `kAudioDevicePropertyDeviceIsRunningSomewhere`). `None` when
 /// CoreAudio can't say.
 #[cfg(target_os = "macos")]
-pub fn output_playing() -> Option<bool> {
-    use std::ffi::c_void;
-
-    #[repr(C)]
-    struct AudioObjectPropertyAddress {
-        selector: u32,
-        scope: u32,
-        element: u32,
-    }
-
-    #[link(name = "CoreAudio", kind = "framework")]
-    unsafe extern "C" {
-        fn AudioObjectGetPropertyData(
-            object_id: u32,
-            address: *const AudioObjectPropertyAddress,
-            qualifier_size: u32,
-            qualifier: *const c_void,
-            data_size: *mut u32,
-            data: *mut c_void,
-        ) -> i32;
-    }
-
-    const fn fourcc(s: &[u8; 4]) -> u32 {
-        u32::from_be_bytes(*s)
-    }
-    const SYSTEM_OBJECT: u32 = 1; // kAudioObjectSystemObject
-    const SCOPE_GLOBAL: u32 = fourcc(b"glob");
-    const ELEMENT_MAIN: u32 = 0;
-
-    fn get_u32(object: u32, selector: u32) -> Option<u32> {
-        let address = AudioObjectPropertyAddress {
-            selector,
-            scope: SCOPE_GLOBAL,
-            element: ELEMENT_MAIN,
-        };
-        let mut value: u32 = 0;
-        let mut size = std::mem::size_of::<u32>() as u32;
-        // SAFETY: `address` and `value` are live for the call, and `size` is
-        // the size of `value`; CoreAudio writes at most `size` bytes.
-        let status = unsafe {
-            AudioObjectGetPropertyData(
-                object,
-                &address,
-                0,
-                std::ptr::null(),
-                &mut size,
-                (&mut value as *mut u32).cast(),
-            )
-        };
-        (status == 0 && size as usize == std::mem::size_of::<u32>()).then_some(value)
-    }
-
-    let device = get_u32(SYSTEM_OBJECT, fourcc(b"dOut"))?; // kAudioHardwarePropertyDefaultOutputDevice
-    if device == 0 {
-        return None;
-    }
-    get_u32(device, fourcc(b"gone")).map(|running| running != 0) // kAudioDevicePropertyDeviceIsRunningSomewhere
-}
+pub use crate::core_audio::output_playing;
 
 #[cfg(not(target_os = "macos"))]
 pub fn output_playing() -> Option<bool> {

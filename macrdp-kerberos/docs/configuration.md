@@ -265,6 +265,11 @@ packaging side, see [../packaging/README.md](../packaging/README.md).
                           `MACRDP_MIC_DUMP=1`) writes the received audio to a WAV
                           file under $TMPDIR instead of feeding the device.
                           macOS-only.
+--remote-speaker          While a client takes the sound, play on a speaker of the
+                          session ("Remote Audio"), as Windows does: the Mac's own
+                          speakers are silent and its volume is the session's. Needs
+                          the audio driver of the packaging-kerberos app. Off by
+                          default. Config key: REMOTE_SPEAKER=1. See [audio.md](audio.md).
 --no-mute-on-minimize     Opt out of muting audio while the client window is
                           minimized (default ON). When the client sends the
                           standard `SuppressOutput` PDU on minimize, the server

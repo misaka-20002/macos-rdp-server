@@ -1,14 +1,19 @@
-// What the server calls (see src/audin/driver_sink.rs):
-//   0, with up to 4096 bytes  sound: stereo 16-bit frames at 44.1 kHz
+// What the server calls (see src/audio_driver.rs). All sound is stereo 16-bit frames at 44.1 kHz.
+//   0, with up to 4096 bytes  sound for the microphone
+//   1                         show the speaker, until this connection closes
+//   2, for up to 4096 bytes   sound that apps played on the speaker, none if there is no more
 #include <DriverKit/DriverKit.h>
 #include <DriverKit/OSCollections.h>
 #include "MicrophoneClient.h"
 #include "MicrophoneDriver.h"
 
 static const size_t kFrame = 2 * sizeof(int16_t);
+static const size_t kMaxBytes = 4096;
 
 struct MicrophoneClient_IVars {
     MicrophoneDriver * driver; // while the server is allowed and connected
+    bool microphone; // it fed the microphone
+    bool speaker;    // it asked for the speaker
 };
 
 bool MicrophoneClient::init()
@@ -29,7 +34,8 @@ void MicrophoneClient::free()
     super::free();
 }
 
-/// Only the server may feed the microphone: another program could speak for the person using it.
+/// Only the server may feed the microphone, or hear what the Mac plays: another program could speak for the person
+/// using it, or listen in.
 static bool isServer(MicrophoneClient * client)
 {
     OSDictionary * properties = nullptr;
@@ -66,8 +72,11 @@ kern_return_t IMPL(MicrophoneClient, Start)
 
 kern_return_t IMPL(MicrophoneClient, Stop)
 {
-    if (ivars->driver != nullptr) {
+    if (ivars->driver != nullptr && ivars->microphone) {
         ivars->driver->Clear();
+    }
+    if (ivars->driver != nullptr && ivars->speaker) {
+        ivars->driver->RemoveSpeaker();
     }
     OSSafeReleaseNULL(ivars->driver);
     return Stop(provider, SUPERDISPATCH);
@@ -80,14 +89,34 @@ kern_return_t MicrophoneClient::ExternalMethod(uint64_t selector, IOUserClientMe
     if (ivars->driver == nullptr) {
         return kIOReturnNotPermitted;
     }
-    if (selector != 0) {
+    switch (selector) {
+    case 0: {
+        OSData * sound = arguments->structureInput;
+        if (sound == nullptr || sound->getLength() % kFrame != 0) {
+            return kIOReturnBadArgument;
+        }
+        ivars->microphone = true;
+        ivars->driver->Write(static_cast<const int16_t *>(sound->getBytesNoCopy()),
+                             static_cast<uint32_t>(sound->getLength() / kFrame));
+        return kIOReturnSuccess;
+    }
+    case 1: {
+        kern_return_t result = ivars->speaker ? kIOReturnSuccess : ivars->driver->AddSpeaker();
+        ivars->speaker = result == kIOReturnSuccess;
+        return result;
+    }
+    case 2: {
+        if (!ivars->speaker) {
+            return kIOReturnNotOpen;
+        }
+        int16_t samples[kMaxBytes / sizeof(int16_t)];
+        uint64_t most = arguments->structureOutputMaximumSize;
+        most = (most < kMaxBytes ? most : kMaxBytes) / kFrame;
+        uint32_t frames = ivars->driver->Read(samples, static_cast<uint32_t>(most));
+        arguments->structureOutput = OSData::withBytes(samples, frames * kFrame);
+        return arguments->structureOutput != nullptr ? kIOReturnSuccess : kIOReturnNoMemory;
+    }
+    default:
         return kIOReturnUnsupported;
     }
-    OSData * sound = arguments->structureInput;
-    if (sound == nullptr || sound->getLength() % kFrame != 0) {
-        return kIOReturnBadArgument;
-    }
-    ivars->driver->Write(static_cast<const int16_t *>(sound->getBytesNoCopy()),
-                         static_cast<uint32_t>(sound->getLength() / kFrame));
-    return kIOReturnSuccess;
 }
