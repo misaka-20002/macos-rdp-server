@@ -10,6 +10,8 @@
 
 mod aac;
 mod alert;
+mod allowed_user;
+mod ask_dialog;
 mod audin;
 mod audio;
 #[cfg(target_os = "macos")]

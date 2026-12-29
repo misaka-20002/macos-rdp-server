@@ -1,0 +1,36 @@
+[package]
+name = "manager"
+description = "Knows who uses the Mac, and has desktops opened and locked"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+link = { path = "../link" }
+serde = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zeroize = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+core-graphics = { version = "0.24", features = ["highsierra"] }
+# For the login card.
+getrandom = "0.2"
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "ecdh"] }
+rcgen = "0.13"
+sha2 = "0.10"
+tokio = { version = "1", features = ["signal"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+der = "0.7"
+x509-cert = { version = "0.2", default-features = false, features = ["std"] }

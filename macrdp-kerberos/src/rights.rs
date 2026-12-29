@@ -7,9 +7,8 @@
 //! person whose name in Active Directory is another one. It doesn't give anyone the right.
 
 use anyhow::{bail, Context as _, Result};
-use sspi::kerberos::ClientPrincipal;
 
-use crate::kerberos::AllowedUser;
+use crate::allowed_user::AllowedUser;
 
 /// The Mac's group for people who may log on remotely.
 pub const GROUP: &str = "macrdp_remote_users";
@@ -73,12 +72,8 @@ pub trait Accounts {
     fn may_log_on(&self, account: &str) -> Result<bool>;
 }
 
-/// The Mac account of `client`, if it may log on.
-pub fn account_of(client: &ClientPrincipal, named: &Users, mac: &impl Accounts) -> Result<String> {
-    find(client.components(), client.realm(), named, mac)
-}
-
-fn find(name: &[String], realm: &str, named: &Users, mac: &impl Accounts) -> Result<String> {
+/// The Mac account of the Kerberos client `name`@`realm`, if it may log on.
+pub fn account_of(name: &[String], realm: &str, named: &Users, mac: &impl Accounts) -> Result<String> {
     let account = match named.account(name, realm) {
         Some(account) => account.to_owned(),
         None => {
@@ -197,7 +192,7 @@ mod tests {
     #[test]
     fn a_person_gets_their_own_account_if_it_has_the_right() {
         let named = Users::parse("bob.b@EXAMPLE.COM = bob\ncarol@OTHER.COM = carol\n").unwrap();
-        let account = |user: &str, realm: &str| find(&[user.to_owned()], realm, &named, &Fake);
+        let account = |user: &str, realm: &str| account_of(&[user.to_owned()], realm, &named, &Fake);
         assert_eq!(account("Alice", "EXAMPLE.COM").unwrap(), "alice");
         assert_eq!(account("bob.b", "EXAMPLE.COM").unwrap(), "bob");
         // Without the right, linked or named.

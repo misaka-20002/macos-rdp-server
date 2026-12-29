@@ -1,7 +1,11 @@
-//! A real RDP client against the whole service, with an agent that only pretends to have a desktop.
+//! Real RDP clients of two people against the whole service: the real manager and the real agents, on a Mac that is only
+//! pretended.
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+
+use agent::serve::{Desktop, Outgoing, Wanted};
 
 use ironrdp::graphics::image_processing::PixelFormat;
 use ironrdp::session::image::DecodedImage;
@@ -12,21 +16,23 @@ use ironrdp_dvc::DrdynvcClient;
 use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler as ClientHandler, Surface};
 use ironrdp_egfx::decode::{DecodedFrame, DecoderResult, H264Decoder};
 use ironrdp_tokio::{FramedWrite as _, TokioFramed};
-use ironrdp_pdu::input::fast_path::FastPathInputEvent;
-use ironrdp_pdu::input::mouse::PointerFlags;
-use ironrdp_pdu::input::MousePdu;
-use link::ToAgent;
-use tokio::net::{TcpStream, UnixListener};
+use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
+use link::control::Pin;
+use link::{FromAgent, ToAgent};
+use manager::turns::{Facts, Person, Screen, LOGIN_WINDOW};
+use tokio::net::UnixStream;
+use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::*;
 
 const PAGE: (u16, u16) = (1280, 800);
-const DESKTOP: (u16, u16) = (1600, 900);
+const HEIGHT: u16 = 900;
+const ANN: u32 = 501;
+const BOB: u32 = 502;
 
-/// What the person does.
-enum Input {
-    Mouse(FastPathInputEvent),
-    Window(u16, u16),
+/// Whose desktop it is shows in its width.
+fn width(uid: u32) -> u16 {
+    1600 + if uid == LOGIN_WINDOW { 0 } else { (uid - 500) as u16 * 16 }
 }
 
 /// What the client was told to show.
@@ -59,8 +65,8 @@ use ironrdp_egfx::pdu::{CapabilitiesV81Flags, CapabilitySet};
 struct Gray;
 
 impl H264Decoder for Gray {
-    fn decode(&mut self, _data: &[u8]) -> DecoderResult<DecodedFrame> {
-        let (width, height) = (u32::from(DESKTOP.0), u32::from(DESKTOP.1));
+    fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
+        let (width, height) = (1600 + u32::from(*data.last().unwrap()) * 16, u32::from(HEIGHT));
         Ok(DecodedFrame::new(vec![128; (width * height * 4) as usize], width, height))
     }
 }
@@ -111,7 +117,7 @@ impl rustls::client::danger::ServerCertVerifier for AnyCertificate {
     }
 }
 
-fn config() -> Config {
+fn config(name: &str) -> Config {
     use ironrdp_pdu::gcc::{ConnectionType, KeyboardType, RdpVersion};
     use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
     use ironrdp_pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
@@ -131,7 +137,7 @@ fn config() -> Config {
         desktop_size: ClientSize { width: PAGE.0, height: PAGE.1 },
         bitmap: None,
         client_build: 0,
-        client_name: "trial-test".into(),
+        client_name: name.into(),
         client_dir: String::new(),
         platform: MajorPlatformType::UNIX,
         enable_server_pointer: false,
@@ -167,12 +173,13 @@ fn config() -> Config {
 
 /// Connects, and does what the server says until the connection ends.
 async fn client(
+    name: &str,
     address: SocketAddr,
     shown: UnboundedSender<Shown>,
-    mut input: UnboundedReceiver<Input>,
+    mut input: UnboundedReceiver<FastPathInputEvent>,
 ) -> Result<()> {
     let gfx = GraphicsPipelineClient::new(Box::new(Watches(shown)), Some(Box::new(Gray)));
-    let mut connector = ClientConnector::new(config(), (Ipv4Addr::LOCALHOST, 0).into())
+    let mut connector = ClientConnector::new(config(name), (Ipv4Addr::LOCALHOST, 0).into())
         .with_static_channel(DrdynvcClient::new().with_dynamic_channel(gfx).with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new()))));
     let mut framed = TokioFramed::new(TcpStream::connect(address).await?);
     let upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector).await?;
@@ -215,13 +222,7 @@ async fn client(
                 let (action, payload) = pdu?;
                 stage.process(&mut image, action, &payload, None)?
             }
-            Some(input) = input.recv() => match input {
-                Input::Mouse(event) => stage.process_fastpath_input(&mut image, &[event])?,
-                Input::Window(width, height) => {
-                    let frame = stage.encode_resize(width.into(), height.into(), None, None).expect("a channel for it")?;
-                    vec![ActiveStageOutput::ResponseFrame(frame)]
-                }
-            },
+            Some(input) = input.recv() => stage.process_fastpath_input(&mut image, &[input])?,
         };
         for output in outputs {
             match output {
@@ -234,107 +235,284 @@ async fn client(
     }
 }
 
-/// Sends pictures while it is shown.
-async fn pretend_agent(listener: UnixListener) -> Result<()> {
-    let (mut from, mut to) = listener.accept().await?.0.into_split();
-    let hello = FromAgent::Hello { version: link::VERSION, account: "test".into() };
-    link::write(&mut to, &hello, &[]).await?;
-    let mut shown = 0;
-    loop {
-        let key = match link::read(&mut from).await?.0 {
-            ToAgent::Show { show, .. } => {
-                shown = show;
-                true
-            }
-            ToAgent::Seen if shown != 0 => false,
-            ToAgent::Hide | ToAgent::Lock => {
-                shown = 0;
-                continue;
-            }
-            _ => continue,
-        };
-        let picture = FromAgent::Picture { show: shown, width: DESKTOP.0, height: DESKTOP.1, key };
-        link::write(&mut to, &picture, &[0, 0, 0, 1, 0x65, 0]).await?;
+/// The Mac: what is on its screen, and who is logged in.
+struct World {
+    screen: u32,
+    locked: HashMap<u32, bool>,
+    /// The person whose card is in the reader, and whether it was given its PIN.
+    card: Option<(u32, bool)>,
+    /// The agents that connect next, by the socket that they connect to.
+    next: [VecDeque<u32>; 2],
+}
+
+impl World {
+    /// What is on the screen is private while someone else is connected.
+    fn open(&self) -> HashSet<u32> {
+        self.locked.iter().filter(|(_, locked)| !**locked).map(|(uid, _)| *uid).collect()
     }
 }
 
-fn certificate() -> Result<(PathBuf, TlsAcceptor)> {
-    let folder = std::env::temp_dir().join(format!("connection-test-{}", std::process::id()));
-    std::fs::create_dir_all(&folder)?;
-    let (tls, _) = tls::acceptor(&folder, "localhost")?;
-    Ok((folder, tls))
+type TheMac = Arc<Mutex<World>>;
+
+const SHORT: Duration = Duration::from_millis(80);
+
+fn later(mac: &TheMac, what: impl FnOnce(&mut World) + Send + 'static) {
+    let mac = Arc::clone(mac);
+    std::thread::spawn(move || {
+        std::thread::sleep(SHORT);
+        what(&mut mac.lock().unwrap());
+    });
 }
 
-/// What the trial on the Mac shows with mstsc: from the page to a desktop of another size and back, 20 times, in one
-/// connection.
-#[tokio::test]
-async fn a_client_changes_20_times_in_one_connection() -> Result<()> {
-    const TIMES: usize = 20;
-    let (folder, tls) = certificate()?;
-    let socket = folder.join("agent.sock");
-    let listener = UnixListener::bind(&socket)?;
-    let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
-    let seen = tokio::task::LocalSet::new()
-        .run_until(async move {
-            let events = unbounded_channel();
-            let mut server = server(port, Security::None(tls), &events.0);
-            let cycle = Cycle { times: TIMES as u32, page: Duration::from_millis(50), desktop: Duration::from_millis(250) };
-            start(vec![socket], true, Some(cycle), events);
-            tokio::task::spawn_local(async move { server.run().await });
-            tokio::task::spawn_local(pretend_agent(listener));
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            let (shown_tx, mut shown) = unbounded_channel();
-            let (input, input_rx) = unbounded_channel();
-            let mut client = tokio::task::spawn_local(client(port, shown_tx, input_rx));
-            let mut seen = Vec::new();
-            let page = Shown::Screen(PAGE.0.into(), PAGE.1.into());
-            let done = async {
-                // A page before and after each desktop, and a picture on the last one.
-                while seen.iter().filter(|s| **s == page).count() <= TIMES || seen.last() != Some(&Shown::Picture) {
-                    seen.push(shown.recv().await.expect("the client goes on"));
-                }
-                // After that, the page follows the window, and its button opens the desktop.
-                let window = (1920, 1080);
-                input.send(Input::Window(window.0, window.1)).unwrap_or_else(|_| panic!("no client"));
-                let page = Shown::Screen(window.0.into(), window.1.into());
-                while shown.recv().await.expect("the client goes on") != page {}
-                let (_, button) = page::layout(window);
-                let at = |flags| {
-                    FastPathInputEvent::MouseEvent(MousePdu {
-                        flags,
-                        number_of_wheel_rotation_units: 0,
-                        x_position: (button.x + button.w / 2) as u16,
-                        y_position: (button.y + button.h / 2) as u16,
-                    })
-                };
-                let left = PointerFlags::LEFT_BUTTON;
-                for flags in [PointerFlags::MOVE, left | PointerFlags::DOWN, left] {
-                    input.send(Input::Mouse(at(flags))).unwrap_or_else(|_| panic!("no client"));
-                }
-                let desktop = Shown::Screen(DESKTOP.0.into(), DESKTOP.1.into());
-                while shown.recv().await.expect("the client goes on") != desktop {}
-            };
-            tokio::select! {
-                () = done => {}
-                end = &mut client => panic!("the client ended: {end:?}"),
-                () = tokio::time::sleep(Duration::from_secs(20)) => panic!("it takes too long"),
-            }
-            assert!(!client.is_finished());
-            seen
+struct FakeMac(TheMac);
+struct FakeCard(TheMac);
+
+impl Drop for FakeCard {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().card = None;
+    }
+}
+
+impl manager::Card for FakeCard {
+    fn pin(&self) -> Pin {
+        Pin("123456".to_owned().into())
+    }
+    fn was_read(&self) -> bool {
+        true
+    }
+    fn was_opened(&self) -> bool {
+        self.0.lock().unwrap().card.is_some_and(|(_, opened)| opened)
+    }
+    fn refusals(&self) -> u8 {
+        0
+    }
+}
+
+impl Facts for FakeMac {
+    fn has_card(&self, _: u32) -> bool {
+        true
+    }
+    fn has_desktop(&self, _: u32) -> bool {
+        true
+    }
+}
+
+fn person(uid: u32) -> Person {
+    let account = if uid == ANN { "ann" } else { "bob" };
+    Person { uid, account: account.into(), name: account.into() }
+}
+
+#[async_trait::async_trait(?Send)]
+impl manager::Mac for FakeMac {
+    fn screen(&self) -> Option<Screen> {
+        Some(match self.0.lock().unwrap().screen {
+            LOGIN_WINDOW => Screen::LoginWindow,
+            uid => Screen::Person(person(uid)),
         })
-        .await;
-    let _ = std::fs::remove_dir_all(folder);
-    let desktops: Vec<_> = seen
-        .iter()
-        .enumerate()
-        .filter(|(_, shown)| **shown == Shown::Screen(DESKTOP.0.into(), DESKTOP.1.into()))
-        .map(|(at, _)| at)
-        .collect();
-    assert_eq!(desktops.len(), TIMES);
-    for at in desktops {
-        // Each desktop starts anew, and shows more than its first picture.
-        let next = &seen[at + 1..at + 4];
-        assert_eq!(next, [Shown::Surface(DESKTOP.0, DESKTOP.1), Shown::Picture, Shown::Picture]);
     }
-    Ok(())
+    fn person(&self, name: &[String], _: &str) -> Result<Person> {
+        match name[0].as_str() {
+            "ann" => Ok(person(ANN)),
+            "bob" => Ok(person(BOB)),
+            _ => anyhow::bail!("nobody"),
+        }
+    }
+    fn is_service(&self, _: &UnixStream) -> bool {
+        true
+    }
+    fn agent(&self, _: &UnixStream) -> Option<u32> {
+        self.0.lock().unwrap().next[0].pop_front()
+    }
+    async fn insert_card(&self, person: &Person) -> Result<Box<dyn manager::Card + Send>> {
+        self.0.lock().unwrap().card = Some((person.uid, false));
+        Ok(Box::new(FakeCard(Arc::clone(&self.0))))
+    }
+    fn start_agent(&self, _: u32) {}
+    fn end_session(&self, _: u32) {}
+}
+
+struct FakeDesktop {
+    mac: TheMac,
+    uid: u32,
+    shown: Option<(u32, Outgoing)>,
+}
+
+impl FakeDesktop {
+    fn picture(&self, key: bool) {
+        let Some((show, to)) = &self.shown else { return };
+        // What macOS captures is what is on the screen.
+        let on_screen = self.mac.lock().unwrap().screen;
+        let picture = FromAgent::Picture { show: *show, width: width(on_screen), height: HEIGHT, key };
+        let _ = to.send((picture, vec![0, 0, 0, 1, 0x65, ((width(on_screen) - 1600) / 16) as u8]));
+    }
+}
+
+impl Desktop for FakeDesktop {
+    fn show(&mut self, wanted: &Wanted, to: &Outgoing) {
+        self.shown = Some((wanted.show, to.clone()));
+        self.picture(true);
+    }
+    fn check(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn hide(&mut self) {
+        self.shown = None;
+    }
+    fn lock(&mut self) {
+        let uid = self.uid;
+        later(&self.mac, move |mac| {
+            mac.locked.insert(uid, true);
+        });
+    }
+    fn state(&self) -> (bool, bool) {
+        let mac = self.mac.lock().unwrap();
+        if self.uid == LOGIN_WINDOW { (true, true) } else { (mac.locked[&self.uid], mac.screen == self.uid) }
+    }
+    fn show_login_window(&mut self) {
+        let uid = self.uid;
+        later(&self.mac, move |mac| {
+            mac.locked.insert(uid, true);
+            mac.screen = LOGIN_WINDOW;
+        });
+    }
+    fn ask(&self, _: &str, _: Arc<AtomicBool>, answer: Box<dyn FnOnce(bool) + Send>) {
+        later(&self.mac, |_| answer(true));
+    }
+    fn type_pin(&self, _: Pin) {
+        later(&self.mac, |mac| {
+            let Some((uid, opened)) = &mut mac.card else { return };
+            *opened = true;
+            let uid = *uid;
+            if mac.screen == LOGIN_WINDOW || mac.screen == uid {
+                mac.screen = uid;
+                mac.locked.insert(uid, false);
+            }
+        });
+    }
+    fn seen(&mut self) {
+        self.picture(false);
+    }
+    fn input(&mut self, _: &ToAgent) {}
+}
+
+/// Someone who connects.
+struct Someone {
+    shown: UnboundedReceiver<Shown>,
+    keys: UnboundedSender<FastPathInputEvent>,
+    client: tokio::task::JoinHandle<Result<()>>,
+}
+
+impl Someone {
+    fn comes(name: &'static str, address: SocketAddr) -> Self {
+        let ((to, shown), (keys, pressed)) = (unbounded_channel(), unbounded_channel());
+        Self { shown, keys, client: tokio::task::spawn_local(client(name, address, to, pressed)) }
+    }
+
+    /// Presses Return on every page until the desktop is there. Nobody else's may show on the way.
+    async fn gets_to(&mut self, uid: u32, mac: &TheMac) {
+        let mut presses = tokio::time::interval(Duration::from_millis(50));
+        let end = tokio::time::sleep(Duration::from_secs(8));
+        tokio::pin!(end);
+        loop {
+            tokio::select! {
+                shown = self.shown.recv() => match shown {
+                    Some(Shown::Screen(now, _)) if now == u32::from(width(uid)) => {
+                        assert_eq!(mac.lock().unwrap().open(), HashSet::from([uid]));
+                        return;
+                    }
+                    Some(Shown::Screen(now, _)) => assert_eq!(now, u32::from(PAGE.0), "not a page"),
+                    Some(_) => {}
+                    None => panic!("the client ended: {:?}", (&mut self.client).await),
+                },
+                _ = presses.tick() => {
+                    for flags in [KeyboardFlags::empty(), KeyboardFlags::RELEASE] {
+                        let _ = self.keys.send(FastPathInputEvent::KeyboardEvent(flags, 0x1C));
+                    }
+                }
+                () = &mut end => panic!("it takes too long"),
+            }
+        }
+    }
+
+    /// Nothing but the own desktop is there until the end, which the server gives a reason for.
+    async fn is_sent_away(mut self, uid: u32) {
+        while let Some(shown) = self.shown.recv().await {
+            if let Shown::Screen(now, _) = shown {
+                assert_eq!(now, u32::from(width(uid)));
+            }
+        }
+        let end = self.client.await.unwrap().unwrap_err().to_string();
+        assert!(end.contains("session ended") && end.to_lowercase().contains("another"), "{end}");
+    }
+}
+
+/// Two people take the Mac from each other 10 times. Nobody who comes has to connect a second time, and nobody sees the
+/// other one's desktop.
+#[tokio::test]
+async fn two_people_change_ten_times() -> Result<()> {
+    if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
+        let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    }
+    let folder = std::env::temp_dir().join(format!("connection-test-{}", std::process::id()));
+    let places = Places::new(&folder);
+    std::fs::create_dir_all(places.service_folder())?;
+    let (tls, _) = tls::acceptor(&folder, "localhost")?;
+    let mac: TheMac = Arc::new(Mutex::new(World {
+        screen: LOGIN_WINDOW,
+        locked: HashMap::from([(ANN, true), (BOB, true)]),
+        card: None,
+        next: Default::default(),
+    }));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let address = listener.local_addr()?;
+    // SAFETY: it can't fail.
+    let me = unsafe { libc::geteuid() };
+    let work = async {
+        tokio::task::spawn_local(manager_runs(FakeMac(Arc::clone(&mac)), folder.clone()));
+        let agents = Arc::clone(&mac);
+        let check: peers::Check = Box::new(move |_| agents.lock().unwrap().next[1].pop_front());
+        tokio::task::spawn_local(run(listener, Security::None(tls), Places::new(&folder), me, check));
+        while !places.agents().exists() || !places.desktops().exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        for uid in [LOGIN_WINDOW, ANN, BOB] {
+            for next in &mut mac.lock().unwrap().next {
+                next.push_back(uid);
+            }
+            let (folder, desktop) = (folder.clone(), FakeDesktop { mac: Arc::clone(&mac), uid, shown: None });
+            tokio::task::spawn_local(async move {
+                agent::serve::run(&Places::new(&folder), me, me, desktop).await;
+            });
+            while mac.lock().unwrap().next.iter().any(|next| !next.is_empty()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        let mut before = Someone::comes("ann", address);
+        before.gets_to(ANN, &mac).await;
+        for change in 1..=10 {
+            let (name, uid, other) = if change % 2 == 0 { ("ann", ANN, BOB) } else { ("bob", BOB, ANN) };
+            let mut now = Someone::comes(name, address);
+            tokio::join!(now.gets_to(uid, &mac), before.is_sent_away(other));
+            before = now;
+        }
+        // The last one closes the window.
+        before.client.abort();
+        while !mac.lock().unwrap().open().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Someone without a Mac account gets one page, and leaves with Esc.
+        let nobody = Someone::comes("nobody", address);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _ = nobody.keys.send(FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x01));
+        assert!(nobody.client.await.unwrap().is_err());
+        assert!(mac.lock().unwrap().open().is_empty());
+    };
+    let work = tokio::time::timeout(Duration::from_secs(50), work);
+    let done = tokio::task::LocalSet::new().run_until(work).await;
+    let _ = std::fs::remove_dir_all(folder);
+    done.context("it takes too long")
+}
+
+async fn manager_runs(mac: FakeMac, folder: PathBuf) {
+    manager::run(mac, &Places::new(&folder)).await.unwrap();
 }

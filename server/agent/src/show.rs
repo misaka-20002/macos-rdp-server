@@ -2,10 +2,13 @@
 //! sent last, however many pictures were left out before.
 
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{anyhow, Context as _, Result};
 use core_graphics::display::CGDisplay;
+use link::control::Pin;
 use link::{FromAgent, ToAgent, IN_FLIGHT};
 use screencapturekit::cm::CMSampleBuffer;
 use screencapturekit::cv::CVPixelBuffer;
@@ -18,12 +21,12 @@ use tracing::{info, warn};
 
 use crate::client::Client;
 use crate::videotoolbox::{EncodedFrame, Encoder};
-use crate::{Desktop, Outgoing, Wanted};
+use agent::serve::{Desktop, Outgoing, Wanted};
 
 const FPS: u32 = 60;
 const BITRATE: u32 = 30_000_000;
 /// What H.264 level 5.2 and mstsc can show.
-const LARGEST: (u64, u64) = (4096, 2304);
+const LARGEST: (u16, u16) = (4096, 2304);
 
 struct Pipeline {
     encoder: Encoder,
@@ -58,6 +61,11 @@ impl Pipeline {
 struct Shown {
     stream: SCStream,
     pipeline: Arc<Mutex<Pipeline>>,
+    /// macOS stopped the capture.
+    stopped: Arc<AtomicBool>,
+    /// The display that is captured.
+    display: u32,
+    size: (u16, u16),
 }
 
 impl Drop for Shown {
@@ -90,16 +98,13 @@ fn annex_b(frame: &EncodedFrame) -> Vec<u8> {
     out
 }
 
-fn start(show: u32, size: Option<(u16, u16)>, to: &Outgoing) -> Result<(Shown, (u16, u16))> {
+fn start(show: u32, (width, height): (u16, u16), to: &Outgoing) -> Result<Shown> {
     let main = CGDisplay::main();
     let content = SCShareableContent::get().map_err(|error| anyhow!("{error:?} (is Screen Recording allowed?)"))?;
     let display = content.displays().into_iter().find(|display| display.display_id() == main.id);
     let display = display.context("no main display")?;
-    let own = main.display_mode().map_or((1920, 1080), |mode| (mode.pixel_width(), mode.pixel_height()));
-    let (width, height) = size.map_or(own, |(width, height)| (width.into(), height.into()));
     // The encoder takes even sizes only.
     let (width, height) = (width.min(LARGEST.0) & !1, height.min(LARGEST.1) & !1);
-    let (width, height) = (u16::try_from(width)?, u16::try_from(height)?);
 
     let mut encoder = Encoder::new(width, height, FPS, BITRATE, 60.0)?;
     let encoded = encoder.take_receiver().context("no output")?;
@@ -127,7 +132,12 @@ fn start(show: u32, size: Option<(u16, u16)>, to: &Outgoing) -> Result<(Shown, (
         // The encoder and `waiting` hold some.
         .with_queue_depth(8);
     let filter = SCContentFilter::create().with_display(&display).with_excluding_windows(&[]).build();
-    let failed = ErrorHandler::new(|error| warn!(?error, "macOS stopped the capture"));
+    let stopped = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stopped);
+    let failed = ErrorHandler::new(move |error| {
+        warn!(?error, "macOS stopped the capture");
+        flag.store(true, Ordering::Relaxed);
+    });
     let mut stream = SCStream::new_with_delegate(&filter, &config, failed);
     let pictures = Arc::clone(&pipeline);
     stream.add_output_handler(
@@ -142,11 +152,13 @@ fn start(show: u32, size: Option<(u16, u16)>, to: &Outgoing) -> Result<(Shown, (
         SCStreamOutputType::Screen,
     );
     stream.start_capture().map_err(|error| anyhow!("the capture doesn't start: {error:?}"))?;
-    Ok((Shown { stream, pipeline }, (width, height)))
+    Ok(Shown { stream, pipeline, stopped, display: main.id, size: (width, height) })
 }
 
 pub struct ThisDesktop {
     shown: Option<Shown>,
+    /// The capture starts on a thread of its own: macOS may take long, and a lock must not wait for that.
+    starting: Option<(Wanted, Receiver<Result<Shown>>)>,
     client: Client,
     /// Keeps the display on.
     awake: Option<Child>,
@@ -154,26 +166,61 @@ pub struct ThisDesktop {
 
 impl ThisDesktop {
     pub fn new(options: &[String]) -> Result<Self> {
-        Ok(Self { shown: None, client: Client::new(options)?, awake: None })
+        Ok(Self { shown: None, starting: None, client: Client::new(options)?, awake: None })
     }
 }
 
+/// The agent of the login window runs as root.
+fn at_login_window() -> bool {
+    // SAFETY: it can't fail.
+    unsafe { libc::geteuid() == 0 }
+}
+
 impl Desktop for ThisDesktop {
-    fn show(&mut self, wanted: &Wanted, to: &Outgoing) -> Result<()> {
-        let Wanted { show, size, keyboard, fingers } = *wanted;
+    fn show(&mut self, wanted: &Wanted, to: &Outgoing) {
         self.hide();
-        let _ = Command::new("/usr/bin/caffeinate").args(["-u", "-t", "1"]).spawn().map(|mut child| child.wait());
+        let _ = Command::new("/usr/bin/caffeinate").args(["-u", "-t", "1"]).spawn().map(|mut child| {
+            std::thread::spawn(move || child.wait());
+        });
         let me = std::process::id().to_string();
         self.awake = Command::new("/usr/bin/caffeinate").args(["-d", "-w", &me]).spawn().ok();
-        let started = std::time::Instant::now();
-        let (shown, size) = start(show, size, to)?;
-        info!(show, ?size, ms = started.elapsed().as_millis(), "showing the desktop");
-        self.shown = Some(shown);
-        self.client.start(size, keyboard, fingers);
+        let (show, size, to) = (wanted.show, wanted.size, to.clone());
+        let (done, started) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let since = std::time::Instant::now();
+            let shown = start(show, size, &to);
+            info!(show, ?size, ok = shown.is_ok(), ms = since.elapsed().as_millis(), "the capture started");
+            // If nobody wants it any more, it ends here.
+            let _ = done.send(shown);
+        });
+        self.starting = Some((*wanted, started));
+    }
+
+    fn check(&mut self) -> Result<()> {
+        if let Some((wanted, started)) = &self.starting {
+            match started.try_recv() {
+                Ok(shown) => {
+                    let wanted = *wanted;
+                    self.starting = None;
+                    let shown = shown?;
+                    self.client.start(shown.size, wanted.keyboard, wanted.fingers);
+                    self.shown = Some(shown);
+                }
+                Err(TryRecvError::Empty) => return Ok(()),
+                Err(TryRecvError::Disconnected) => {
+                    self.starting = None;
+                    anyhow::bail!("the capture didn't start");
+                }
+            }
+        }
+        let shown = self.shown.as_ref().context("nothing is shown")?;
+        anyhow::ensure!(!shown.stopped.load(Ordering::Relaxed), "macOS stopped the capture");
+        anyhow::ensure!(shown.display == CGDisplay::main().id, "another display is the main one now");
         Ok(())
     }
 
     fn hide(&mut self) {
+        self.starting = None;
         if self.shown.take().is_some() {
             self.client.stop();
             info!("the desktop isn't shown any more");
@@ -186,6 +233,9 @@ impl Desktop for ThisDesktop {
 
     fn lock(&mut self) {
         self.client.left();
+        if at_login_window() {
+            return;
+        }
         let path = c"/System/Library/PrivateFrameworks/login.framework/Versions/Current/login";
         // SAFETY: a system library that stays loaded, and a function without arguments.
         let status = unsafe {
@@ -198,9 +248,38 @@ impl Desktop for ThisDesktop {
             (!lock.is_null()).then(|| std::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn() -> i32>(lock)())
         };
         match status {
-            Some(0) => info!("locked the desktop"),
+            Some(0) => info!("asked macOS to lock the desktop"),
             _ => tracing::error!(?status, "THE DESKTOP MAY BE OPEN: macOS doesn't lock it"),
         }
+    }
+
+    fn state(&self) -> (bool, bool) {
+        if at_login_window() {
+            return (true, true);
+        }
+        (crate::virtual_display::screen_is_locked() == Some(true), crate::console::on_console())
+    }
+
+    fn show_login_window(&mut self) {
+        self.client.left();
+        std::thread::spawn(|| {
+            if !crate::console::switch_to_login_window() {
+                warn!("macOS doesn't show the login window");
+            }
+        });
+    }
+
+    fn ask(&self, name: &str, withdrawn: Arc<AtomicBool>, answer: Box<dyn FnOnce(bool) + Send>) {
+        let name = crate::ask_dialog::readable(name);
+        std::thread::spawn(move || {
+            if let Some(yes) = crate::ask_dialog::ask(&name, &withdrawn) {
+                answer(yes);
+            }
+        });
+    }
+
+    fn type_pin(&self, pin: Pin) {
+        std::thread::spawn(move || crate::type_pin::type_pin(&pin.0));
     }
 
     fn seen(&mut self) {

@@ -102,7 +102,7 @@ impl Mac for ThisMac {
     }
 
     fn account_of(&self, client: &ClientPrincipal, named: &Users) -> Result<String> {
-        crate::rights::account_of(client, named, &crate::rights::ThisMac)
+        crate::rights::account_of(client.components(), client.realm(), named, &crate::rights::ThisMac)
     }
 
     /// Its server runs as root, with root's home folder (front-door.sh).

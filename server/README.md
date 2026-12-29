@@ -1,14 +1,26 @@
 # The server for several people (trial)
 
-The first stage of [the design](../docs/main-service-design.zh.md): it only shows whether a client can change between a
-page and a desktop without connecting again. Picture, keyboard, mouse and touch screen, one client, one person. The server to use is
-still `../macrdp-kerberos`.
+The first two stages of [the design](../docs/main-service-design.zh.md): several people share the Mac, each with their own
+desktop, one at a time. Whoever comes sees a page, asks for the Mac if someone uses it, and gets to their desktop in the
+same connection. Picture, keyboard, mouse and touch screen, no other devices yet. The server to use is still
+`../macrdp-kerberos`.
 
 | Folder | What it is |
 | --- | --- |
-| `connection` | Has the clients' connections and speaks RDP. Shows a page of its own, or a desktop |
-| `agent` | One in each login session: the desktop as H.264, keyboard and mouse. Doesn't speak RDP. Keyboard, mouse and touch are macrdp's code, shared by path and by two links in `agent/src` |
+| `connection` | Has the clients' connections and speaks RDP, in an account of its own. Shows a page, or the desktop of an agent. Decides nothing |
+| `manager` | Knows who uses the Mac and decides who is next: `turns.rs`, which does nothing by itself and is tested on a simulated Mac. Runs as root, without network |
+| `agent` | One in each login session and one at the login window: the desktop as H.264, keyboard, mouse, the question to the person there, locking. Doesn't speak RDP. Shares macrdp's code by path and by two links in `agent/src` |
 | `link` | What they say to each other |
 
-`cargo test` runs on Linux too. On a Mac with the other server set up, `./trial.sh build` and `./trial.sh start --cycle 20`
-serve port 3392. When the client leaves, the desktop is locked.
+An agent sends pictures only while the manager's permit and the connection service's wish have the same number. It locks
+its desktop by itself if the manager goes away. The manager and the service take only programs of the same developer
+team, each in the account that it belongs to.
+
+`cargo test` runs on Linux too; `connection/src/tests.rs` lets two real clients take a pretended Mac from each other 10
+times. On a Mac with the front door set up:
+
+```
+./trial.sh build
+sudo ./trial.sh on --names mac.example.com     # port 3393, beside the installed server
+sudo ./trial.sh off
+```

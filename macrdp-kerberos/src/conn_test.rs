@@ -3356,7 +3356,7 @@ impl crate::turns::Mac for FakeMac {
         client: &sspi::kerberos::ClientPrincipal,
         named: &crate::rights::Users,
     ) -> anyhow::Result<String> {
-        crate::rights::account_of(client, named, self)
+        crate::rights::account_of(client.components(), client.realm(), named, self)
     }
     fn login_window(&self) -> crate::turns::Destination {
         crate::turns::Destination { uid: self.0, folder: self.1.join("login") }

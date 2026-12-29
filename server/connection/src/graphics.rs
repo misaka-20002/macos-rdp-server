@@ -15,16 +15,17 @@ use ironrdp_svc::ChannelFlags;
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{info, warn};
 
-use crate::page;
+use crate::hub::FromClient;
+use crate::page::{self, Words};
 use crate::stage::Client;
-use crate::Event;
+use crate::ToHub;
 
 /// What a client says as its queue depth if it won't confirm more pictures.
 const NO_MORE_CONFIRMATIONS: u32 = 0xFFFF_FFFF;
 
 /// Makes the graphics channel of each connection.
 pub struct Factory {
-    pub events: UnboundedSender<Event>,
+    pub events: ToHub,
     /// The size that the client asked for.
     pub size: Arc<Mutex<(u16, u16)>>,
     pub to_client: Arc<Mutex<Option<UnboundedSender<ServerEvent>>>>,
@@ -52,6 +53,7 @@ impl GfxServerFactory for Factory {
             client_size: Arc::clone(&self.size),
             size: (0, 0),
             surface: None,
+            on_page: false,
             started: Instant::now(),
         });
         Some((GfxDvcBridge::new(Arc::clone(&server)), server))
@@ -59,7 +61,7 @@ impl GfxServerFactory for Factory {
 }
 
 struct Handler {
-    events: UnboundedSender<Event>,
+    events: ToHub,
     /// Until the client is ready.
     graphics: Option<Arc<Mutex<Option<Graphics>>>>,
 }
@@ -72,12 +74,12 @@ impl GraphicsPipelineHandler for Handler {
         info!(?negotiated, "the client's graphics are ready");
         let graphics = self.graphics.as_ref().and_then(|g| g.lock().unwrap_or_else(PoisonError::into_inner).clone());
         if let Some(graphics) = graphics {
-            let _ = self.events.send(Event::Ready(graphics));
+            self.events.send(FromClient::Ready(graphics));
         }
     }
 
     fn on_frame_ack(&mut self, frame_id: u32, queue_depth: u32, _total_frames_decoded: u32) {
-        let _ = self.events.send(Event::Seen { number: frame_id, silent: queue_depth == NO_MORE_CONFIRMATIONS });
+        self.events.send(FromClient::Seen { number: frame_id, silent: queue_depth == NO_MORE_CONFIRMATIONS });
     }
 
     /// An H.264 picture that is left out breaks all that follow; [`link::IN_FLIGHT`] limits them before they are made.
@@ -93,6 +95,8 @@ pub struct Graphics {
     client_size: Arc<Mutex<(u16, u16)>>,
     size: (u16, u16),
     surface: Option<u16>,
+    /// What the surface was made for.
+    on_page: bool,
     started: Instant,
 }
 
@@ -158,31 +162,21 @@ impl Graphics {
 }
 
 impl Client for Graphics {
-    fn page(&mut self, message: &str) {
-        let size = self.client_size();
-        let (card, _) = page::layout(size);
-        self.start(size);
-        let sent = self.put(card, &page::draw(size, message));
-        info!(?size, sent, "the client shows a page");
-    }
-
-    fn mark(&self, x: u16, y: u16) {
-        const SIDE: usize = 12;
-        let place = |at: u16, whole: u16| usize::from(at).min(usize::from(whole).saturating_sub(SIDE));
-        let at = page::Rect { x: place(x, self.size.0), y: place(y, self.size.1), w: SIDE, h: SIDE };
-        self.put(at, &[0, 0, 255, 255].repeat(SIDE * SIDE));
-    }
-
-    fn resized(&mut self, size: (u16, u16)) {
-        *self.client_size.lock().unwrap_or_else(PoisonError::into_inner) = size;
-    }
-
-    fn is_button(&self, x: u16, y: u16) -> bool {
-        page::layout(self.client_size()).1.contains(x, y)
+    fn page(&mut self, size: (u16, u16), words: &Words, keyboard: u32) {
+        // From one page to the next, only the card changes.
+        if !self.on_page || self.size != size || self.surface.is_none() {
+            self.start(size);
+            self.on_page = true;
+        }
+        let (card, _) = page::layout(size, words.buttons.len());
+        if !self.put(card, &page::draw(size, words, keyboard)) {
+            warn!(?size, "the page wasn't sent");
+        }
     }
 
     fn desktop(&mut self, width: u16, height: u16) {
         self.start((width, height));
+        self.on_page = false;
     }
 
     fn picture(&mut self, h264: &[u8]) -> Option<u32> {

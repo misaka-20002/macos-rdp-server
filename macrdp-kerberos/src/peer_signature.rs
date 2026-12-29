@@ -69,29 +69,43 @@ fn satisfies(token: &[u32; 8], requirement: &str) -> bool {
     }
 }
 
+/// The identifier and the team in this program's signature.
+fn this_program() -> Option<(String, String)> {
+    // SAFETY: valid objects in, out pointers that live through each call, and constants of the framework.
+    let (info, identifier, team) = unsafe {
+        let code = owned(|out| SecCodeCopySelf(0, out))?;
+        let info =
+            owned(|out| SecCodeCopySigningInformation(code.as_CFTypeRef(), SIGNING_INFORMATION, out.cast()))?;
+        (
+            CFDictionary::<CFString, CFType>::wrap_under_get_rule(info.as_CFTypeRef().cast()),
+            CFString::wrap_under_get_rule(kSecCodeInfoIdentifier),
+            CFString::wrap_under_get_rule(kSecCodeInfoTeamIdentifier),
+        )
+    };
+    let text = |key| Some(info.find(key)?.downcast::<CFString>()?.to_string());
+    Some((text(&identifier)?, text(&team)?))
+}
+
 /// How the app's passkey provider is signed.
 pub struct Provider(String);
 
 impl Provider {
     /// `None` for a build without a team's signature, which nothing can be compared with.
     pub fn of_this_app() -> Option<Self> {
-        // SAFETY: valid objects in, out pointers that live through each call, and constants of the framework.
-        let (info, identifier, team) = unsafe {
-            let code = owned(|out| SecCodeCopySelf(0, out))?;
-            let info = owned(|out| {
-                SecCodeCopySigningInformation(code.as_CFTypeRef(), SIGNING_INFORMATION, out.cast())
-            })?;
-            (
-                CFDictionary::<CFString, CFType>::wrap_under_get_rule(info.as_CFTypeRef().cast()),
-                CFString::wrap_under_get_rule(kSecCodeInfoIdentifier),
-                CFString::wrap_under_get_rule(kSecCodeInfoTeamIdentifier),
-            )
-        };
-        let text = |key| Some(info.find(key)?.downcast::<CFString>()?.to_string());
-        let (identifier, team) = (text(&identifier)?, text(&team)?);
-        Some(Self(format!(
-            r#"anchor apple generic and certificate leaf[subject.OU] = "{team}" and identifier "{identifier}.passkeys""#
-        )))
+        let (identifier, team) = this_program()?;
+        Some(Self::of_team(&team, &format!("{identifier}.passkeys")))
+    }
+
+    /// The program `identifier` of the team that signed this one.
+    #[allow(dead_code)]
+    pub fn of_this_team(identifier: &str) -> Option<Self> {
+        Some(Self::of_team(&this_program()?.1, identifier))
+    }
+
+    fn of_team(team: &str, identifier: &str) -> Self {
+        Self(format!(
+            r#"anchor apple generic and certificate leaf[subject.OU] = "{team}" and identifier "{identifier}""#
+        ))
     }
 
     pub fn is_peer(&self, socket: &tokio::net::UnixStream) -> bool {

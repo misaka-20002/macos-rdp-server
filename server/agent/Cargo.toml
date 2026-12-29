@@ -10,6 +10,7 @@ publish.workspace = true
 anyhow = "1"
 libc = "0.2"
 link = { path = "../link" }
+serde = "1"
 tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -26,3 +27,6 @@ objc2 = "0.5"
 objc2-app-kit = { version = "0.2", features = ["NSCursor", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSGraphics", "NSGraphicsContext", "NSPasteboard", "NSPasteboardItem", "NSWorkspace", "NSRunningApplication", "libc"] }
 objc2-foundation = { version = "0.2", features = ["NSURL", "NSString", "NSBundle", "NSError", "NSDictionary", "NSNotification", "NSOperation", "block2"] }
 screencapturekit = { version = "2.1", features = ["async"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

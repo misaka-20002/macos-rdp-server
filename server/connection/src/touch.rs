@@ -7,9 +7,10 @@ use ironrdp_server::{
 use link::Finger;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::Event;
+use crate::hub::FromClient;
+use crate::ToHub;
 
-pub struct Factory(pub UnboundedSender<Event>);
+pub struct Factory(pub ToHub);
 
 impl ServerEventSender for Factory {
     fn set_sender(&mut self, _sender: UnboundedSender<ServerEvent>) {}
@@ -21,11 +22,11 @@ impl RdpeiServerFactory for Factory {
     }
 }
 
-struct Handler(UnboundedSender<Event>);
+struct Handler(ToHub);
 
 impl RdpeiHandler for Handler {
     fn cs_ready(&mut self, pdu: CsReadyPdu) {
-        let _ = self.0.send(Event::TouchScreen { fingers: pdu.max_touch_contacts });
+        self.0.send(FromClient::TouchScreen { fingers: pdu.max_touch_contacts });
     }
 
     fn touch(&mut self, pdu: TouchEventPdu) {
@@ -37,7 +38,7 @@ impl RdpeiHandler for Handler {
                 down: contact.contact_flags.contains(TouchContactFlags::INCONTACT),
                 canceled: contact.contact_flags.contains(TouchContactFlags::CANCELED),
             });
-            let _ = self.0.send(Event::Touch(fingers.collect()));
+            self.0.send(FromClient::Touch(fingers.collect()));
         }
     }
 }

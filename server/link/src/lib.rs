@@ -1,7 +1,13 @@
-//! What the connection service and the session agents say to each other, over a private Unix socket. Nothing here is
-//! about RDP: an agent doesn't know what kind of client looks at its desktop.
+//! What the parts of the server say to each other, over private Unix sockets: here the connection service and the session
+//! agents, in [`control`] the manager and both of them. Nothing here is about RDP: an agent doesn't know what kind of
+//! client looks at its desktop.
 //!
 //! A message is two lengths, a JSON value, and bytes that belong to it, such as an encoded picture.
+
+pub mod control;
+mod private_file;
+
+pub use private_file::read_private_file;
 
 use std::io;
 
@@ -10,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 /// Both sides have to have the same.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 const MAX_VALUE: usize = 64 * 1024;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -47,13 +53,11 @@ pub struct Finger {
 /// From the connection service to an agent.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ToAgent {
-    /// Send the desktop from now on, `size` pixels large, or as large as it is. `show` is new each time. `fingers` is
-    /// how many the client's touch screen takes, or 0.
-    Show { show: u32, size: Option<(u16, u16)>, keyboard: Keyboard, fingers: u16 },
+    /// Send the desktop from now on, `size` pixels large, if the manager gave the same `permit`. `show` is new each
+    /// time. `fingers` is how many the client's touch screen takes, or 0.
+    Show { show: u32, permit: u32, size: (u16, u16), keyboard: Keyboard, fingers: u16 },
     /// Send nothing more. Keys that are still down are let go.
     Hide,
-    /// The client is gone: hide and lock the desktop.
-    Lock,
     /// The client has one more of the pictures. See [`IN_FLIGHT`].
     Seen,
     /// A key by its PC scan code.
@@ -80,7 +84,7 @@ pub const IN_FLIGHT: usize = 3;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum FromAgent {
     /// The first message.
-    Hello { version: u32, account: String },
+    Hello { version: u32 },
     /// A picture in H.264 (Annex B) comes with this. The first one of each `show` is a key frame.
     Picture { show: u32, width: u16, height: u16, key: bool },
     /// The desktop can't be shown.

@@ -1,58 +1,61 @@
 //! The connection service: it has the clients' connections from beginning to end, and speaks RDP. What a client sees
 //! comes from here (a page) or from a session agent (a desktop), and can change without the client noticing more than a
-//! new picture.
+//! new picture. The manager decides what that is. This service runs in an account of its own, which can do nothing
+//! else than read the keytab.
 //!
-//! This is the trial of ../docs/main-service-design.zh.md: one client, one person who may connect, no main service.
+//! See ../docs/main-service-design.zh.md.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use clap::Parser;
+use ironrdp_acceptor::KerberosAuth;
 use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
 use ironrdp_server::{
-    ConnectionHandler, ConnectionInfo, DesktopSize, DisplayContext, DisplayUpdate, KeyboardEvent, MouseEvent, PostConnectionAction,
-    RdpServer, RdpServerDisplay, RdpServerDisplayUpdates, RdpServerInputHandler, ServerError, ServerResult,
+    ConnectionHandler, ConnectionInfo, DesktopSize, DisplayContext, DisplayUpdate, KeyboardEvent, MouseEvent, RdpServer,
+    RdpServerDisplay, RdpServerDisplayUpdates, RdpServerInputHandler, ServerResult,
 };
-use link::FromAgent;
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use link::control::Places;
+use link::read_private_file;
+use sspi::credssp::KerberosAuthorizer;
+use sspi::kerberos::ClientPrincipal;
+use sspi::KerberosServerConfig;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+use tokio::sync::{Notify, Semaphore};
 use tokio_rustls::TlsAcceptor;
-use tracing::info;
+use tracing::{info, warn};
 
-mod agents;
+#[allow(dead_code)]
+#[path = "../../../macrdp-kerberos/src/allowed_user.rs"]
+mod allowed_user;
 mod graphics;
+mod hub;
 #[allow(dead_code)]
 #[path = "../../../macrdp-kerberos/src/kerberos.rs"]
 mod kerberos;
 mod page;
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+#[path = "../../../macrdp-kerberos/src/peer_signature.rs"]
+mod peer_signature;
+mod peers;
 mod stage;
 #[cfg(test)]
 mod tests;
 mod tls;
 mod touch;
 
-use graphics::Graphics;
-use stage::{Cycle, Stage};
+use hub::{Event, FromClient, Hub, Who};
 
-pub enum Event {
-    /// The client can show pictures.
-    Ready(Graphics),
-    /// The size of its window.
-    Window((u16, u16)),
-    Left,
-    Seen { number: u32, silent: bool },
-    Key(KeyboardEvent),
-    Mouse(MouseEvent),
-    /// One connects, with this keyboard.
-    Client(link::Keyboard),
-    TouchScreen { fingers: u16 },
-    Touch(Vec<link::Finger>),
-    Agent { agent: usize, message: FromAgent, bytes: Vec<u8> },
-    AgentGone(usize),
-}
+/// How long a client may take from connecting until it can show a page.
+const LOGON_TIME: Duration = Duration::from_secs(40);
+/// Clients at the same time, at most.
+const MOST_CLIENTS: usize = 32;
 
 #[derive(Parser)]
 struct Args {
@@ -61,9 +64,6 @@ struct Args {
     /// The Mac's keytab, a file that only this account can read.
     #[arg(long)]
     keytab: PathBuf,
-    /// The one who may connect: user@REALM. By default the user of this account's Platform SSO.
-    #[arg(long)]
-    user: Option<String>,
     /// Other names that clients connect to.
     #[arg(long, value_delimiter = ',')]
     names: Vec<String>,
@@ -72,42 +72,35 @@ struct Args {
     /// Where the certificate is kept.
     #[arg(long)]
     cert_dir: PathBuf,
-    /// The socket of a session agent. More of them take turns.
-    #[arg(long = "agent", required = true)]
-    agents: Vec<PathBuf>,
-    /// Show desktops in their own size instead of the client's.
+    /// Where the manager's sockets are.
     #[arg(long)]
-    own_size: bool,
-    /// Change between the page and the desktop this many times by itself.
+    run: PathBuf,
+    /// How the agents are signed, by the same team as this.
     #[arg(long)]
-    cycle: Option<u32>,
+    agent_identifier: String,
 }
 
-/// For [`kerberos`].
-fn read_private_file(path: &std::path::Path, what: &str) -> Result<zeroize::Zeroizing<Vec<u8>>> {
-    use std::io::Read as _;
-    use std::os::unix::fs::MetadataExt as _;
-
-    use anyhow::{ensure, Context as _};
-
-    let mut file = std::fs::File::open(path).with_context(|| format!("opening {what} {}", path.display()))?;
-    let info = file.metadata()?;
-    // SAFETY: it can't fail.
-    let me = unsafe { libc::geteuid() };
-    ensure!(info.is_file() && info.uid() == me && info.mode() & 0o077 == 0, "{what}: only its owner may read it");
-    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(64 * 1024));
-    file.by_ref().take(64 * 1024).read_to_end(&mut bytes)?;
-    Ok(bytes)
+/// What a client's part of the server tells the hub.
+#[derive(Clone)]
+pub struct ToHub {
+    client: u32,
+    events: UnboundedSender<Event>,
 }
 
-struct Input(UnboundedSender<Event>);
+impl ToHub {
+    pub fn send(&self, event: FromClient) {
+        let _ = self.events.send(Event::Client(self.client, event));
+    }
+}
+
+struct Input(ToHub);
 
 impl RdpServerInputHandler for Input {
     fn keyboard(&mut self, event: KeyboardEvent) {
-        let _ = self.0.send(Event::Key(event));
+        self.0.send(FromClient::Key(event));
     }
     fn mouse(&mut self, event: MouseEvent) {
-        let _ = self.0.send(Event::Mouse(event));
+        self.0.send(FromClient::Mouse(event));
     }
 }
 
@@ -117,7 +110,7 @@ const LARGEST: DesktopSize = DesktopSize { width: 4096, height: 2304 };
 /// All pictures go through [`graphics`]; this only knows the size.
 struct Display {
     size: Arc<Mutex<(u16, u16)>>,
-    events: UnboundedSender<Event>,
+    events: ToHub,
 }
 
 #[async_trait::async_trait]
@@ -143,7 +136,7 @@ impl RdpServerDisplay for Display {
         // H.264 takes even sizes only.
         let part = |pixels: u32, most: u16| u16::try_from(pixels).unwrap_or(most).clamp(200, most) & !1;
         let size = (part(width, LARGEST.width), part(height, LARGEST.height));
-        let _ = self.events.send(Event::Window(size));
+        self.events.send(FromClient::Window(size));
     }
 }
 
@@ -162,60 +155,71 @@ impl RdpServerDisplayUpdates for Pointer {
     }
 }
 
-/// Counts the connections, which is what the trial is about.
 struct Watch {
-    events: UnboundedSender<Event>,
-    clients: u32,
+    events: ToHub,
+    ready: Arc<Notify>,
+    #[cfg(test)]
+    who: Who,
 }
 
 impl ConnectionHandler for Watch {
-    fn on_accept(&mut self, peer: SocketAddr) -> bool {
-        self.clients += 1;
-        info!(%peer, number = self.clients, "a client connects");
-        true
-    }
-
     fn on_connection_info(&mut self, info: &ConnectionInfo) {
         let mac = info
             .client_general_capabilities
             .as_ref()
             .is_some_and(|general| general.major_platform_type == MajorPlatformType::OSX);
-        let _ = self.events.send(Event::Client(link::Keyboard { layout: info.keyboard_layout, mac }));
-    }
-
-    fn on_disconnected(&mut self, peer: SocketAddr, duration: Duration, error: Option<&ServerError>) -> PostConnectionAction {
-        info!(%peer, number = self.clients, seconds = duration.as_secs(), ?error, "the client is gone");
-        let _ = self.events.send(Event::Left);
-        PostConnectionAction::Continue
+        // The tests have no Kerberos.
+        #[cfg(test)]
+        {
+            *self.who.lock().unwrap() = Some((vec![info.client_name.clone()], "TEST".into()));
+        }
+        self.events.send(FromClient::Keyboard(link::Keyboard { layout: info.keyboard_layout, mac }));
+        self.ready.notify_one();
     }
 }
 
+#[derive(Clone)]
 enum Security {
-    Kerberos(TlsAcceptor, Vec<u8>, ironrdp_acceptor::KerberosAuth),
+    Kerberos(TlsAcceptor, Vec<u8>, KerberosServerConfig),
     #[cfg(test)]
     None(TlsAcceptor),
 }
 
-/// The RDP server. It serves one client after the other.
-fn server(listen: SocketAddr, security: Security, events: &UnboundedSender<Event>) -> RdpServer {
+/// Every ticket is good for a logon. Whether that person may have a session comes after it, as on Windows, so that the
+/// client can be told.
+fn auth(config: &KerberosServerConfig, who: &Who) -> KerberosAuth {
+    let who = Arc::clone(who);
+    let authorizer = KerberosAuthorizer::new(move |client: &ClientPrincipal| {
+        let name = (client.components().to_vec(), client.realm().to_owned());
+        *who.lock().unwrap_or_else(PoisonError::into_inner) = Some(name);
+        true
+    });
+    KerberosAuth { config: config.clone(), authorizer }
+}
+
+/// The RDP server of one client.
+fn server(address: SocketAddr, security: Security, who: &Who, ready: Arc<Notify>, events: &ToHub) -> RdpServer {
     let size = Arc::new(Mutex::new((1024, 768)));
-    let builder = RdpServer::builder().with_addr(listen);
+    let builder = RdpServer::builder().with_addr(address);
     let (builder, auth) = match security {
-        Security::Kerberos(tls, public_key, auth) => (builder.with_hybrid(tls, public_key), Some(auth)),
+        Security::Kerberos(tls, public_key, config) => (builder.with_hybrid(tls, public_key), Some(auth(&config, who))),
         #[cfg(test)]
         Security::None(tls) => (builder.with_tls(tls), None),
     };
-    let graphics = graphics::Factory {
+    let graphics =
+        graphics::Factory { events: events.clone(), size: Arc::clone(&size), to_client: Arc::default() };
+    let watch = Watch {
         events: events.clone(),
-        size: Arc::clone(&size),
-        to_client: Arc::default(),
+        ready,
+        #[cfg(test)]
+        who: Arc::clone(who),
     };
     let mut server = builder
         .with_input_handler(Input(events.clone()))
         .with_display_handler(Display { size, events: events.clone() })
         .with_gfx_factory(Some(Box::new(graphics)))
         .with_rdpei_factory(Some(Box::new(touch::Factory(events.clone()))))
-        .with_connection_handler(Some(Box::new(Watch { events: events.clone(), clients: 0 })))
+        .with_connection_handler(Some(Box::new(watch)))
         .with_honor_client_desktop_size(Some(LARGEST))
         .build();
     server.set_credentials(None);
@@ -223,72 +227,109 @@ fn server(listen: SocketAddr, security: Security, events: &UnboundedSender<Event
     server
 }
 
-/// Handles everything that happens, one after the other.
-async fn direct(mut stage: Stage<Graphics>, own_size: bool, mut events: UnboundedReceiver<Event>) {
-    let mut ticks = tokio::time::interval(Duration::from_millis(100));
+/// Serves one client until it is gone.
+async fn serve(stream: TcpStream, security: Security, events: ToHub) {
+    let (Ok(peer), Ok(address)) = (stream.peer_addr(), stream.local_addr()) else { return };
+    let _ = stream.set_nodelay(true);
+    let client = events.client;
+    info!(client, %peer, "a client connects");
+    let started = tokio::time::Instant::now();
+    let (who, ready) = (Who::default(), Arc::new(Notify::new()));
+    let mut server = server(address, security, &who, Arc::clone(&ready), &events);
+    events.send(FromClient::Connects { who: Arc::clone(&who), end: server.error_info_disconnect_handle() });
+    let too_long = async {
+        if tokio::time::timeout(LOGON_TIME, ready.notified()).await.is_ok() {
+            std::future::pending::<()>().await;
+        }
+    };
+    let end = tokio::select! {
+        end = server.run_connection(stream) => end.map_err(|error| chain(&error)),
+        () = too_long => Err("it took too long to log on".into()),
+    };
+    // Without the name, the logs would tell who failed to log on only by address.
+    let who = who.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|(name, _)| name.join("/"));
+    info!(client, %peer, who, seconds = started.elapsed().as_secs(), error = end.err(), "the client is gone");
+    events.send(FromClient::Left);
+}
+
+/// The error with its causes.
+fn chain(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
+}
+
+/// Runs the service. Doesn't end.
+async fn run(clients: TcpListener, security: Security, places: Places, manager: u32, check: peers::Check) -> Result<()> {
+    let (events, received) = unbounded_channel();
+    // The manager makes the folder.
+    while !places.service_folder().is_dir() {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let agents = peers::listen(&places.desktops())?;
+    tokio::task::spawn_local(Hub::default().run(received));
+    tokio::task::spawn_local(peers::agents(agents, check, events.clone()));
+    tokio::task::spawn_local(peers::manager(places.service(), manager, events.clone()));
+    let places = Arc::new(Semaphore::new(MOST_CLIENTS));
+    let mut last = 0;
     loop {
-        let event = tokio::select! {
-            event = events.recv() => event,
-            _ = ticks.tick() => {
-                stage.tick();
+        let stream = match clients.accept().await {
+            Ok((stream, _)) => stream,
+            Err(error) => {
+                warn!(%error, "can't take a client");
+                tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             }
         };
-        match event {
-            None => return,
-            Some(Event::Ready(graphics)) => {
-                stage.set_size(graphics.client_size(), own_size);
-                stage.client_came(graphics);
-            }
-            Some(Event::Window(size)) => stage.window_changes(size),
-            Some(Event::Left) => stage.client_left(),
-            Some(Event::Seen { number, silent }) => stage.seen(number, silent),
-            Some(Event::Key(event)) => stage.key(&event),
-            Some(Event::Client(keyboard)) => stage.set_keyboard(keyboard),
-            Some(Event::TouchScreen { fingers }) => stage.set_fingers(fingers),
-            Some(Event::Touch(fingers)) => stage.touch(fingers),
-            Some(Event::Mouse(event)) => stage.mouse(&event),
-            Some(Event::Agent { agent, message, bytes }) => stage.agent_says(agent, message, &bytes),
-            Some(Event::AgentGone(agent)) => stage.agent_gone(agent),
-        }
+        let Ok(place) = Arc::clone(&places).try_acquire_owned() else {
+            warn!("too many clients; closed one");
+            continue;
+        };
+        last += 1;
+        let served = serve(stream, security.clone(), ToHub { client: last, events: events.clone() });
+        // CredSSP is not `Send`.
+        tokio::task::spawn_local(async move {
+            served.await;
+            drop(place);
+        });
     }
 }
 
-/// Starts what the server needs beside itself.
-fn start(
-    agents: Vec<PathBuf>,
-    own_size: bool,
-    cycle: Option<Cycle>,
-    (events, received): (UnboundedSender<Event>, UnboundedReceiver<Event>),
-) {
-    let mut senders = Vec::new();
-    for (agent, path) in agents.into_iter().enumerate() {
-        let (sender, messages) = unbounded_channel();
-        senders.push(sender);
-        tokio::task::spawn_local(agents::keep(agent, path, messages, events.clone()));
-    }
-    tokio::task::spawn_local(direct(Stage::new(senders, None, cycle), own_size, received));
+/// Agents run as people, or as root at the login window.
+#[cfg(target_os = "macos")]
+fn check_agents(identifier: &str) -> Result<peers::Check> {
+    let agent = peer_signature::Provider::of_this_team(identifier).context("this program isn't signed by a developer team")?;
+    Ok(Box::new(move |peer| {
+        let uid = peer.peer_cred().ok()?.uid();
+        ((uid == 0 || uid >= 500) && agent.is_peer(peer)).then_some(uid)
+    }))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn check_agents(_: &str) -> Result<peers::Check> {
+    anyhow::bail!("this only works on a Mac")
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,sspi=warn".into()))
+        .with_ansi(false)
         .with_writer(std::io::stderr)
         .init();
+    const ROOT: u32 = 0;
     let args = Args::parse();
-    let auth = kerberos::auth_from_keytab(&args.keytab, args.user.as_deref(), &args.names, args.kdc.as_deref())?;
+    let config = kerberos::server_config(&args.keytab, &args.names, args.kdc.as_deref())?;
     let name = args.names.first().map_or("macos-rdp-server", String::as_str);
     let (tls, public_key) = tls::acceptor(&args.cert_dir, name)?;
-    let cycle =
-        args.cycle.map(|times| Cycle { times, page: Duration::from_secs(3), desktop: Duration::from_secs(5) });
-    tokio::task::LocalSet::new()
-        .run_until(async move {
-            let events = unbounded_channel();
-            let mut server = server(args.listen, Security::Kerberos(tls, public_key, auth), &events.0);
-            start(args.agents, args.own_size, cycle, events);
-            info!(listen = %args.listen, "ready");
-            server.run().await.map_err(|error| anyhow::anyhow!("{error}"))
-        })
-        .await
+    let check = check_agents(&args.agent_identifier)?;
+    let clients = TcpListener::bind(args.listen).await.with_context(|| args.listen.to_string())?;
+    info!(listen = %args.listen, "ready");
+    let service = run(clients, Security::Kerberos(tls, public_key, config), Places::new(&args.run), ROOT, check);
+    tokio::task::LocalSet::new().run_until(service).await
 }

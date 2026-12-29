@@ -23,6 +23,7 @@ picky-krb = "0.13"
 rcgen = "0.13"
 rustls = "0.23"
 rustls-pemfile = "2"
+serde = "1"
 serde_json = "1"
 sspi = { version = "0.24", features = ["dns_resolver"] }
 time = "0.3"
@@ -39,6 +40,8 @@ core-graphics = { version = "0.24", features = ["highsierra"] }
 foreign-types = "0.5"
 
 [dev-dependencies]
+agent = { path = "../agent" }
+manager = { path = "../manager" }
 ironrdp = { version = "0.17", features = ["session", "graphics"] }
 ironrdp-connector = "0.12"
 ironrdp-core = "0.3"

@@ -1,7 +1,7 @@
 # The server for several people, see ../docs/main-service-design.zh.md. A trial so far: picture, keyboard and mouse.
 [workspace]
 resolver = "2"
-members = ["link", "connection", "agent"]
+members = ["link", "connection", "agent", "manager"]
 
 [workspace.package]
 version = "0.1.0"

@@ -1,0 +1,157 @@
+//! What the manager says to the connection service and the session agents, and they to it: short messages about who
+//! uses the Mac. They are written and read like those of the agents, without bytes.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// All sides have to have the same.
+pub const VERSION: u32 = 1;
+
+/// Where the parts meet: sockets in a folder that only root can write to.
+#[derive(Clone, Debug)]
+pub struct Places(pub PathBuf);
+
+impl Places {
+    pub fn new(folder: &Path) -> Self {
+        Self(folder.to_owned())
+    }
+
+    /// The manager's, for the connection service.
+    pub fn service(&self) -> PathBuf {
+        self.0.join("service.sock")
+    }
+
+    /// The manager's, for the agents.
+    pub fn agents(&self) -> PathBuf {
+        self.0.join("agents.sock")
+    }
+
+    /// Belongs to the connection service's account.
+    pub fn service_folder(&self) -> PathBuf {
+        self.0.join("connection")
+    }
+
+    /// The connection service's, for the agents.
+    pub fn desktops(&self) -> PathBuf {
+        self.service_folder().join("desktops.sock")
+    }
+}
+
+/// What a client sees instead of a desktop. The connection service has the words for it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Page {
+    /// Its desktop comes next.
+    Opening,
+    /// The Mac's login window comes next, and wants the password of the Mac account.
+    Password,
+    /// `name` uses the Mac. `declined`: they were asked, and want to go on.
+    InUse { name: String, declined: bool },
+    /// `name` is asked right now.
+    Asking { name: String },
+    /// Another person is about to get the Mac.
+    Busy { name: String },
+    /// The desktop of the last person is being locked.
+    Switching,
+    /// Nobody uses the Mac any more.
+    Available,
+    /// This person may not log on.
+    NoRight,
+    Failed(Trouble),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Trouble {
+    /// `name` uses the Mac, and their desktop can't show the question.
+    CantAsk { name: String },
+    /// Somebody else's account was opened at the login window.
+    WrongAccount,
+    TooLong,
+    CantLock,
+    NoPicture,
+}
+
+/// The buttons on the pages.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Choice {
+    Open,
+    /// Ask the person who uses the Mac.
+    Ask,
+    /// End the connection.
+    Cancel,
+}
+
+/// Why the service ends a connection.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Reason {
+    /// Another person has the Mac now, or the same one at another device.
+    TakenOver,
+    LoggedOff,
+    /// The person at the client wanted it.
+    Closed,
+    NoRight,
+}
+
+/// From the connection service to the manager.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum FromService {
+    /// The first message.
+    Hello { version: u32 },
+    /// Somebody logged on with a Kerberos ticket. `client` is a new number each time.
+    Came { client: u32, name: Vec<String>, realm: String },
+    Chose { client: u32, choice: Choice },
+    /// The agent doesn't send the desktop of this permit.
+    NoPicture { client: u32, permit: u32 },
+    Left { client: u32 },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ToService {
+    Page { client: u32, page: Page },
+    /// Show the desktop of the agent that runs as `uid`. Its agent sends it only for this `permit`.
+    Desktop { client: u32, uid: u32, permit: u32 },
+    End { client: u32, reason: Reason },
+}
+
+/// From an agent to the manager.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum FromAgent {
+    /// The first message.
+    Hello { version: u32 },
+    /// Whenever it changes. The login window counts as locked.
+    State { locked: bool, on_screen: bool },
+    /// No answer in time is a yes.
+    Answer { ask: u32, yes: bool },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ToAgent {
+    /// The desktop may be sent, for the client that has this permit too. It replaces an earlier one.
+    Permit { permit: u32 },
+    /// It may not be sent any more.
+    Withdraw,
+    Lock,
+    ShowLoginWindow,
+    /// Ask the person at the desktop whether `name` may have the Mac.
+    Ask { ask: u32, name: String },
+    StopAsking,
+    /// Type the PIN of the card in the reader.
+    TypePin { pin: Pin },
+}
+
+/// The PIN of a login card. It isn't in the log.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Pin(pub String);
+
+impl std::fmt::Debug for Pin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("(PIN)")
+    }
+}
+
+impl Drop for Pin {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}

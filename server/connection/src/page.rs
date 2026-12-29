@@ -1,7 +1,142 @@
-//! A page of this service: a card with a message and a button.
+//! The pages of this service: a card with a message and buttons. The manager says which one ([`Page`]); the words are here,
+//! in the two languages of the app.
+
+use link::control::{Choice, Page, Trouble};
 
 #[path = "../../../macrdp-kerberos/src/waiting_room/text.rs"]
 mod text;
+
+pub struct Text {
+    zh: String,
+    en: String,
+}
+
+fn l(zh: impl Into<String>, en: impl Into<String>) -> Text {
+    Text { zh: zh.into(), en: en.into() }
+}
+
+impl Text {
+    /// As the client's keyboard layout suggests.
+    fn read(&self, layout: u32) -> &str {
+        /// The primary language of every Chinese layout.
+        const CHINESE: u32 = 0x04;
+        if layout & 0x3FF == CHINESE { &self.zh } else { &self.en }
+    }
+}
+
+/// What a page says. Return chooses the first button, unless that one ends the connection, and Esc the last one.
+pub struct Words {
+    title: Text,
+    message: Text,
+    pub buttons: Vec<(Text, Choice)>,
+}
+
+/// None if the manager is away, so nobody can say anything better.
+pub fn words(page: Option<&Page>) -> Words {
+    let open = || (l("打开桌面", "Open Desktop"), Choice::Open);
+    let cancel = || (l("取消", "Cancel"), Choice::Cancel);
+    let close = || (l("关闭", "Close"), Choice::Cancel);
+    let words = |title, message, buttons| Words { title, message, buttons };
+    let Some(page) = page else {
+        return words(
+            l("服务正在启动", "The service is starting"),
+            l("请稍候。桌面会自动打开。", "Please wait. The desktop opens by itself."),
+            vec![close()],
+        );
+    };
+    match page {
+        Page::Opening => words(
+            l("正在打开您的桌面", "Opening your desktop"),
+            l("请稍候，请不要按键。", "Please wait, and don't press any keys."),
+            vec![cancel()],
+        ),
+        Page::Password => words(
+            l("这次需要输入 Mac 密码", "This time your Mac password is needed"),
+            l(
+                "第一次使用，或 Mac 重启之后，macOS 要您的 Mac 账户密码。继续后会显示登录界面，请选择您的账户并输入密码。",
+                "At the first login, and after the Mac was restarted, macOS wants the password of your Mac account. Next you \
+                 see its login window: choose your account there and enter the password.",
+            ),
+            vec![(l("继续", "Continue"), Choice::Open), cancel()],
+        ),
+        Page::InUse { name, declined: false } => words(
+            l("另一位用户正在使用这台 Mac", "Another person is using this Mac"),
+            l(
+                format!("可以请 {name} 让出。对方同意，或者 30 秒内没有回答，就会断开对方的连接。对方的程序会继续运行。"),
+                format!(
+                    "You can ask {name} for it. They are disconnected if they agree, or don't answer in 30 seconds. Their \
+                     programs go on running."
+                ),
+            ),
+            vec![(l("请对方让出", "Ask Them"), Choice::Ask), cancel()],
+        ),
+        Page::InUse { name, declined: true } => words(
+            l("对方选择继续使用", "They keep using this Mac"),
+            l(
+                format!("{name} 现在还需要这台 Mac。这一页会一直显示，对方离开后会告诉您。"),
+                format!("{name} still needs this Mac. This page stays, and tells you when they have left."),
+            ),
+            vec![(l("再问一次", "Ask Again"), Choice::Ask), cancel()],
+        ),
+        Page::Asking { name } => words(
+            l("正在询问对方", "Asking them"),
+            l(
+                format!("正在等待 {name} 回答，最多 30 秒。"),
+                format!("Waiting for {name} to answer, 30 seconds at most."),
+            ),
+            vec![cancel()],
+        ),
+        Page::Busy { name } => words(
+            l("请稍候", "Please wait"),
+            l(format!("{name} 正在打开自己的桌面。"), format!("{name} is opening their desktop.")),
+            vec![cancel()],
+        ),
+        Page::Switching => words(
+            l("请稍候", "Please wait"),
+            l("正在锁上前一位用户的桌面。", "Locking the desktop of the last person."),
+            vec![cancel()],
+        ),
+        Page::Available => words(
+            l("现在可以用了", "The Mac is free now"),
+            l("没有人在使用这台 Mac。", "Nobody is using this Mac."),
+            vec![open(), cancel()],
+        ),
+        Page::NoRight => words(
+            l("您不能使用这台 Mac", "You can't use this Mac"),
+            l(
+                "您的账户没有对应的 Mac 账户，或者没有远程登录的权限。请联系管理员。",
+                "No Mac account belongs to your account, or it may not log on remotely. Ask the administrator.",
+            ),
+            vec![close()],
+        ),
+        Page::Failed(trouble) => {
+            let message = match trouble {
+                Trouble::CantAsk { name } => l(
+                    format!("{name} 正在使用这台 Mac，但是现在无法询问对方。请稍后再试。"),
+                    format!("{name} is using this Mac and can't be asked right now. Try again later."),
+                ),
+                Trouble::WrongAccount => l(
+                    "刚才登录的不是您的 Mac 账户，所以没有打开那个桌面。",
+                    "That wasn't your Mac account, so its desktop wasn't opened.",
+                ),
+                Trouble::TooLong => l(
+                    "这台 Mac 没有在规定时间内打开桌面。可以再试一次。",
+                    "The Mac took too long to open the desktop. You can try again.",
+                ),
+                Trouble::CantLock => l(
+                    "前一位用户的桌面没能锁上，所以不能切换。请稍后再试，或联系管理员。",
+                    "The desktop of the last person can't be locked, so nobody else can have the Mac. Try again later, or ask \
+                     the administrator.",
+                ),
+                Trouble::NoPicture => l(
+                    "桌面已经打开，但是收不到画面。桌面已锁定。可以再试一次。",
+                    "The desktop was opened but sends no picture. It is locked again. You can try again.",
+                ),
+            };
+            words(l("无法打开桌面", "The desktop can't be opened"), message, vec![(l("重试", "Try Again"), Choice::Open), close()])
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rect {
@@ -43,45 +178,53 @@ impl Canvas {
 
 const CARD: [u8; 3] = [250, 250, 252];
 const INK: [u8; 3] = [28, 28, 30];
-const BUTTON: [u8; 3] = [0, 103, 192];
+const DEFAULT_BUTTON: [u8; 3] = [0, 103, 192];
+const OTHER_BUTTON: [u8; 3] = [214, 216, 222];
 
-/// Where the card and its button are on a screen of this size.
-pub fn layout((width, height): (u16, u16)) -> (Rect, Rect) {
+/// Where the card and its buttons are on a screen of this size.
+pub fn layout((width, height): (u16, u16), buttons: usize) -> (Rect, Vec<Rect>) {
     let (width, height) = (usize::from(width), usize::from(height));
     let s = scale(width, height);
     let (w, h) = ((560 * s).min(width), (280 * s).min(height));
     let card = Rect { x: (width - w) / 2, y: (height - h) / 2, w, h };
-    let (bw, bh) = ((290 * s).min(w), (34 * s).min(h));
-    let button = Rect {
-        x: (card.x + w).saturating_sub(32 * s + bw).max(card.x),
-        y: (card.y + h).saturating_sub(28 * s + bh).max(card.y),
+    // The first one is on the right, as the default button of a Mac dialog.
+    let (bw, bh, gap) = (150 * s, 34 * s, 12 * s);
+    let buttons = (0..buttons).map(|i| Rect {
+        x: (card.x + w).saturating_sub(32 * s + (i + 1) * bw + i * gap),
+        y: (card.y + h).saturating_sub(28 * s + bh),
         w: bw,
         h: bh,
-    };
-    (card, button)
+    });
+    (card, buttons.collect())
 }
 
 fn scale(width: usize, height: usize) -> usize {
     if width >= 2560 && height >= 1400 { 2 } else { 1 }
 }
 
+/// The button at this place of a screen of this size.
+pub fn button_at(size: (u16, u16), words: &Words, (x, y): (u16, u16)) -> Option<Choice> {
+    let at = layout(size, words.buttons.len()).1.iter().position(|button| button.contains(x, y))?;
+    Some(words.buttons[at].1)
+}
+
 /// The pixels of the card.
-pub fn draw(size: (u16, u16), message: &str) -> Vec<u8> {
-    let (card, button) = layout(size);
+pub fn draw(size: (u16, u16), words: &Words, keyboard: u32) -> Vec<u8> {
+    let (card, buttons) = layout(size, words.buttons.len());
     let s = scale(size.0.into(), size.1.into());
     let mut canvas = Canvas::new(card.w, card.h, CARD);
     let (left, points) = (32 * s, s as f64);
     let width = card.w.saturating_sub(2 * left);
-    let title = Rect { x: left, y: 28 * s, w: width, h: 40 * s };
-    text::draw(&mut canvas, title, "连接服务 · Connection service", 20.0 * points, true, INK, false);
-    let below = Rect { x: left, y: 76 * s, w: width, h: 120 * s };
-    let hint = "这一页来自连接服务，不是桌面。在桌面上按 Ctrl+Alt+End 回到这里。\n\
-                This page comes from the service, not from a desktop. Ctrl+Alt+End on the desktop leads back here.";
-    let message = if message.is_empty() { hint.to_owned() } else { format!("{message}\n{hint}") };
-    text::draw(&mut canvas, below, &message, 13.0 * points, false, INK, false);
-    let button = Rect { x: button.x - card.x, y: button.y - card.y, ..button };
-    canvas.fill(button, BUTTON);
-    text::draw(&mut canvas, button, "打开桌面 (Enter) · Open Desktop", 14.0 * points, false, CARD, true);
+    let title = Rect { x: left, y: 28 * s, w: width, h: 56 * s };
+    text::draw(&mut canvas, title, words.title.read(keyboard), 20.0 * points, true, INK, false);
+    let below = Rect { x: left, y: 90 * s, w: width, h: 118 * s };
+    text::draw(&mut canvas, below, words.message.read(keyboard), 14.0 * points, false, INK, false);
+    for (i, ((label, _), at)) in words.buttons.iter().zip(buttons).enumerate() {
+        let at = Rect { x: at.x.saturating_sub(card.x), y: at.y.saturating_sub(card.y), ..at };
+        let (color, ink) = if i == 0 && words.buttons.len() > 1 { (DEFAULT_BUTTON, CARD) } else { (OTHER_BUTTON, INK) };
+        canvas.fill(at, color);
+        text::draw(&mut canvas, at, label.read(keyboard), 14.0 * points, false, ink, true);
+    }
     canvas.pixels
 }
 
@@ -89,42 +232,72 @@ pub fn draw(size: (u16, u16), message: &str) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    fn pages() -> Vec<Option<Page>> {
+        let name = || "someone@EXAMPLE.COM".to_owned();
+        let trouble = [
+            Trouble::CantAsk { name: name() },
+            Trouble::WrongAccount,
+            Trouble::TooLong,
+            Trouble::CantLock,
+            Trouble::NoPicture,
+        ];
+        let mut pages = vec![
+            Page::Opening,
+            Page::Password,
+            Page::InUse { name: name(), declined: false },
+            Page::InUse { name: name(), declined: true },
+            Page::Asking { name: name() },
+            Page::Busy { name: name() },
+            Page::Switching,
+            Page::Available,
+            Page::NoRight,
+        ];
+        pages.extend(trouble.map(Page::Failed));
+        pages.into_iter().map(Some).chain([None]).collect()
+    }
+
+    /// With PAGE_PICTURES=<folder>, the pages are written there to look at.
     #[test]
-    fn the_card_fits_on_every_screen() {
-        for size in [(200, 200), (640, 480), (1920, 1080), (3840, 2160), (4096, 2304)] {
-            let (card, button) = layout(size);
-            assert!(card.x + card.w <= size.0.into() && card.y + card.h <= size.1.into(), "{size:?}");
-            assert!(button.x >= card.x && button.x + button.w <= card.x + card.w, "{size:?}");
-            assert_eq!(draw(size, "").len(), card.w * card.h * 4);
+    fn every_page_can_be_left_and_fits_on_every_screen() {
+        for (number, page) in pages().into_iter().enumerate() {
+            let words = words(page.as_ref());
+            assert_eq!(words.buttons.last().unwrap().1, Choice::Cancel, "{page:?}");
+            for size in [(200, 200), (640, 480), (1920, 1080), (3840, 2160), (4096, 2304)] {
+                let (card, _) = layout(size, words.buttons.len());
+                assert!(card.x + card.w <= size.0.into() && card.y + card.h <= size.1.into(), "{size:?}");
+                assert_eq!(draw(size, &words, 0).len(), card.w * card.h * 4);
+            }
+            let Some(folder) = std::env::var_os("PAGE_PICTURES") else { continue };
+            for keyboard in [0x804, 0x409] {
+                let (card, _) = layout((1920, 1080), words.buttons.len());
+                let mut picture = format!("P6 {} {} 255\n", card.w, card.h).into_bytes();
+                for pixel in draw((1920, 1080), &words, keyboard).chunks_exact(4) {
+                    picture.extend([pixel[2], pixel[1], pixel[0]]);
+                }
+                std::fs::write(std::path::Path::new(&folder).join(format!("{number:02}-{keyboard:x}.ppm")), picture).unwrap();
+            }
         }
     }
 
-    /// With PAGE_PICTURE=<file.ppm>, the page is written there to look at.
     #[test]
     fn a_click_counts_where_the_button_is_drawn() {
+        let words = words(Some(&Page::Available));
         for size in [(1024, 768), (1920, 1080), (2880, 1920), (3840, 2160)] {
-            let (card, button) = layout(size);
-            let pixels = draw(size, "");
-            let blue = |x: usize, y: usize| {
-                let at = (y * card.w + x) * 4;
-                pixels[at..at + 3] == [BUTTON[2], BUTTON[1], BUTTON[0]]
-            };
-            let (mut left, mut top, mut right, mut bottom) = (usize::MAX, usize::MAX, 0, 0);
-            for (x, y) in (0..card.h).flat_map(|y| (0..card.w).map(move |x| (x, y))).filter(|(x, y)| blue(*x, *y)) {
-                (left, top) = (left.min(x), top.min(y));
-                (right, bottom) = (right.max(x + 1), bottom.max(y + 1));
+            let (card, buttons) = layout(size, 2);
+            let pixels = draw(size, &words, 0);
+            for (button, [r, g, b]) in buttons.iter().zip([DEFAULT_BUTTON, OTHER_BUTTON]) {
+                let drawn = |x: usize, y: usize| {
+                    let at = ((y - card.y) * card.w + x - card.x) * 4;
+                    pixels[at..at + 3] == [b, g, r]
+                };
+                let (right, bottom) = (button.x + button.w - 1, button.y + button.h - 1);
+                assert!(drawn(button.x, button.y) && drawn(right, bottom), "{size:?}");
+                assert!(!drawn(button.x - 1, button.y) && !drawn(right, bottom + 1), "{size:?}");
             }
-            let drawn = Rect { x: card.x + left, y: card.y + top, w: right - left, h: bottom - top };
-            assert_eq!(drawn, button, "{size:?}");
-            if let (Some(file), 2880) = (std::env::var_os("PAGE_PICTURE"), size.0) {
-                let mut picture = format!("P6 {} {} 255\n", size.0, size.1).into_bytes();
-                for (y, x) in (0..usize::from(size.1)).flat_map(|y| (0..usize::from(size.0)).map(move |x| (y, x))) {
-                    let inside = x >= card.x && x < card.x + card.w && y >= card.y && y < card.y + card.h;
-                    let at = if inside { ((y - card.y) * card.w + x - card.x) * 4 } else { usize::MAX };
-                    picture.extend(if inside { [pixels[at + 2], pixels[at + 1], pixels[at]] } else { [0; 3] });
-                }
-                std::fs::write(file, picture).unwrap();
-            }
+            let middle = |i: usize| ((buttons[i].x + buttons[i].w / 2) as u16, (buttons[i].y + buttons[i].h / 2) as u16);
+            assert_eq!(button_at(size, &words, middle(0)), Some(Choice::Open));
+            assert_eq!(button_at(size, &words, middle(1)), Some(Choice::Cancel));
+            assert_eq!(button_at(size, &words, (1, 1)), None);
         }
     }
 }

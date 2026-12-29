@@ -18,56 +18,13 @@ use sspi::{CredentialsBuffers, KdcResolution, KerberosConfig, KerberosServerConf
 use tracing::{info, warn};
 use zeroize::Zeroizing;
 
+pub use crate::allowed_user::AllowedUser;
+
 /// `aes256-cts-hmac-sha1-96`, the only encryption type accepted from the keytab.
 const ENCTYPE_AES256: u16 = 18;
 const SERVICE: &str = "TERMSRV";
 /// The skew that Active Directory allows by default.
 const MAX_TIME_SKEW: Duration = Duration::from_secs(5 * 60);
-
-/// An Active Directory user principal, `user@REALM`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AllowedUser {
-    user: String,
-    realm: String,
-}
-
-impl AllowedUser {
-    pub fn parse(principal: &str) -> Result<Self> {
-        match principal.split_once('@') {
-            Some((user, realm))
-                if !user.is_empty()
-                    && !realm.is_empty()
-                    && !realm.contains('@')
-                    && !principal.contains(['/', '\\'])
-                    && !principal.contains(char::is_whitespace) =>
-            {
-                Ok(Self {
-                    user: user.to_owned(),
-                    realm: realm.to_owned(),
-                })
-            }
-            _ => bail!("{principal:?} is not of the form user@REALM"),
-        }
-    }
-
-    /// Active Directory account and realm names are not case-sensitive.
-    pub fn matches(&self, components: &[String], realm: &str) -> bool {
-        matches!(components, [user] if user.eq_ignore_ascii_case(&self.user)) && realm.eq_ignore_ascii_case(&self.realm)
-    }
-}
-
-impl AllowedUser {
-    /// Whether both name the same account.
-    pub fn is(&self, other: &Self) -> bool {
-        self.matches(std::slice::from_ref(&other.user), &other.realm)
-    }
-}
-
-impl std::fmt::Display for AllowedUser {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}@{}", self.user, self.realm)
-    }
-}
 
 /// The key of `TERMSRV/<host>` from a keytab.
 pub struct ServiceKey {
