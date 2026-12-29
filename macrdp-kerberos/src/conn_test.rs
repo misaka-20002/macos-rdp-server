@@ -3034,6 +3034,8 @@ enum Route {
     FrontDoor,
     /// The same, but another account serves the socket.
     StolenSocket,
+    /// Another person has the Mac's screen, so the front door itself serves the client.
+    WaitingRoom,
 }
 
 /// [`kerberos_logon`], with `remote_guard` as mstsc's /remoteGuard.
@@ -3164,13 +3166,18 @@ async fn kerberos_logon_with(user: &str, credssp: bool, kerberos: bool, remote_g
                 let mut source = crate::session_socket::SessionSource::bind(&socket).expect("socket");
                 // SAFETY: geteuid has no preconditions.
                 let uid = unsafe { libc::geteuid() } + u32::from(route == Route::StolenSocket);
+                let screen = (route == Route::WaitingRoom).then(|| crate::console::Screen::Person {
+                    uid: uid + 1,
+                    account: "alice-mac".to_owned(),
+                    name: "Bob".to_owned(),
+                });
                 let door = crate::front_door::serve_for_test(
                     server_io,
                     front_door,
                     tls,
                     front_door_key,
                     users,
-                    (uid, socket),
+                    FakeMac(uid, dir.clone(), screen),
                     None,
                 );
                 tokio::select! {
@@ -3197,6 +3204,12 @@ async fn the_front_door_passes_a_logged_on_client_to_its_server() -> anyhow::Res
     kerberos_logon_with("alice", true, true, false, Route::FrontDoor).await
 }
 
+/// Without a server of the account, or with its server elsewhere, the client still gets a session with a page in it.
+#[tokio::test]
+async fn a_client_that_has_to_wait_gets_a_page_from_the_front_door() -> anyhow::Result<()> {
+    kerberos_logon_with("alice", true, true, false, Route::WaitingRoom).await
+}
+
 #[tokio::test]
 async fn the_front_door_refuses_everyone_else() {
     let cases = [
@@ -3208,6 +3221,30 @@ async fn the_front_door_refuses_everyone_else() {
     for (user, credssp, kerberos, route) in cases {
         let error = kerberos_logon_with(user, credssp, kerberos, false, route).await.unwrap_err();
         assert!(!error.to_string().contains("does not end"), "{user} {credssp} {kerberos}: {error:#}");
+    }
+}
+
+/// The Mac of a front door: the user and the folder of Alice's server, and what is on the screen.
+struct FakeMac(u32, std::path::PathBuf, Option<crate::console::Screen>);
+
+#[async_trait::async_trait(?Send)]
+impl crate::turns::Mac for FakeMac {
+    fn screen(&self) -> Option<crate::console::Screen> {
+        self.2.clone()
+    }
+    fn destination(&self, account: &str) -> anyhow::Result<crate::turns::Destination> {
+        assert_eq!(account, "alice-mac");
+        Ok(crate::turns::Destination { uid: self.0, folder: self.1.clone() })
+    }
+    fn login_window(&self) -> crate::turns::Destination {
+        crate::turns::Destination { uid: self.0, folder: self.1.join("login") }
+    }
+    async fn request(
+        &self,
+        _to: &crate::turns::Destination,
+        _request: &crate::takeover::Request,
+    ) -> anyhow::Result<crate::takeover::Reply> {
+        anyhow::bail!("no server")
     }
 }
 
@@ -3247,7 +3284,7 @@ async fn the_front_door_counts_only_refused_logons() -> anyhow::Result<()> {
             server_tls_acceptor(),
             vec![0; 32],
             users.clone(),
-            (0, dir.join("none")),
+            FakeMac(0, dir.join("none"), None),
             Some(Box::new(Verdicts(sender))),
         );
         let client = async move {

@@ -62,6 +62,10 @@ fn hide_with(lock: impl Fn() -> bool, login_window: impl Fn() -> bool) -> bool {
 
 /// Hides the desktop now. Takes some seconds at most.
 pub fn hide() -> bool {
+    if !crate::console::on_console() {
+        tracing::info!("the desktop is off the Mac's screen, and getting back to it takes the password");
+        return true;
+    }
     hide_with(crate::control::lock, crate::console::switch_to_login_window)
 }
 

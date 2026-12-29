@@ -3,7 +3,7 @@
 //!
 //! It runs as root, so only it can read the keytab. It logs a client on with Kerberos, looks up the Mac account that
 //! goes with the Active Directory user, and passes the client on to the server that runs in that account
-//! ([`crate::session_socket`]). Sessions of different accounts are independent of each other.
+//! ([`crate::session_socket`]). People take turns at the Mac's screen ([`crate::turns`]).
 //!
 //! Trust goes both ways. The front door checks that the process behind an account's socket runs as that account, so
 //! nobody else can be handed the session. That server takes clients only from root, so nobody can skip the logon.
@@ -29,7 +29,8 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{info, warn};
 
 use crate::kerberos::AllowedUser;
-use crate::{auth_guard, kerberos, local_socket, proxy_v2, session_socket, tcp_drop};
+use crate::turns::{Destination, End, Mac, Person, ThisMac, Turns};
+use crate::{auth_guard, kerberos, local_socket, proxy_v2, tcp_drop, waiting_room};
 
 /// `macrdp --front-door <options>`.
 pub const ARG: &str = "--front-door";
@@ -64,6 +65,10 @@ struct Args {
     /// Directory of cert.pem and key.pem, made on the first run.
     #[arg(long)]
     cert_dir: PathBuf,
+    /// Pass clients on to desktops that aren't on the Mac's screen too, so that people can work at the same time.
+    /// Apple's license doesn't cover that for Windows PCs.
+    #[arg(long)]
+    off_screen_desktops: bool,
 }
 
 /// Which Mac account each Active Directory user gets.
@@ -103,35 +108,30 @@ impl Users {
 }
 
 /// Where the server of a Mac account takes its clients.
-#[derive(Debug)]
-struct Destination {
-    uid: u32,
-    socket: PathBuf,
-}
-
-fn destination(account: &str) -> Result<Destination> {
+pub fn destination(account: &str) -> Result<Destination> {
     let (uid, home) = local_socket::account(account)
         .with_context(|| format!("looking up the Mac account {account}"))?
         .with_context(|| format!("there is no Mac account {account}"))?;
     if uid < FIRST_PERSON_UID {
         bail!("{account} is a system account");
     }
-    Ok(Destination { uid, socket: local_socket::app_support_path_in(&home, session_socket::SOCKET_NAME) })
+    Ok(Destination { uid, folder: local_socket::app_support_path_in(&home, "") })
 }
 
-/// The same configuration for every client, with an authorizer that puts the client's Mac account in the cell.
-fn auth_for(config: &KerberosServerConfig, users: Users) -> (KerberosAuth, Arc<Mutex<Option<String>>>) {
+/// The same configuration for every client, with an authorizer that puts the client's Mac account and its name in the
+/// domain in the cell.
+fn auth_for(config: &KerberosServerConfig, users: Users) -> (KerberosAuth, Arc<Mutex<Option<(String, String)>>>) {
     let found = Arc::new(Mutex::new(None));
     let cell = Arc::clone(&found);
     let authorizer = KerberosAuthorizer::new(move |client: &ClientPrincipal| {
         let account = users.account(client).map(str::to_owned);
         let name = format!("{}@{}", client.components().join("/"), client.realm());
         match &account {
-            Some(account) => info!(client = name, account, "Kerberos logon accepted"),
-            None => warn!(client = name, "Kerberos logon refused: not in the list of users"),
+            Some(account) => info!(client = %name, account, "Kerberos logon accepted"),
+            None => warn!(client = %name, "Kerberos logon refused: not in the list of users"),
         }
         let ok = account.is_some();
-        *cell.lock().unwrap_or_else(PoisonError::into_inner) = account;
+        *cell.lock().unwrap_or_else(PoisonError::into_inner) = account.map(|account| (account, name));
         ok
     });
     (KerberosAuth { config: config.clone(), authorizer }, found)
@@ -139,12 +139,13 @@ fn auth_for(config: &KerberosServerConfig, users: Users) -> (KerberosAuth, Arc<M
 
 /// Connects to the server at `to` and gives it `client`, which came from `peer`.
 async fn hand_over<S>(client: &AdmittedClient<S>, peer: SocketAddr, local: SocketAddr, to: &Destination) -> Result<UnixStream> {
-    let mut server = UnixStream::connect(&to.socket).await.with_context(|| {
-        format!("no server takes clients at {}; is the user logged in to the Mac?", to.socket.display())
+    let socket = to.session_socket();
+    let mut server = UnixStream::connect(&socket).await.with_context(|| {
+        format!("no server takes clients at {}; is the user logged in to the Mac?", socket.display())
     })?;
     let uid = server.peer_cred().context("reading who serves the socket")?.uid();
     if uid != to.uid {
-        bail!("{} is served by user {uid}, not {}", to.socket.display(), to.uid);
+        bail!("{} is served by user {uid}, not {}", socket.display(), to.uid);
     }
     let mut first = proxy_v2::encode(peer, local);
     first.extend_from_slice(&client.replay);
@@ -152,17 +153,18 @@ async fn hand_over<S>(client: &AdmittedClient<S>, peer: SocketAddr, local: Socke
     Ok(server)
 }
 
-struct FrontDoor<F> {
+struct FrontDoor<M: Mac + 'static> {
     config: KerberosServerConfig,
     tls: TlsAcceptor,
     public_key: Vec<u8>,
     users: PathBuf,
-    destination: F,
+    turns: std::rc::Rc<Turns<M>>,
+    off_screen_desktops: bool,
     /// The login lockout and the audit log, as in a server without a front door.
     guard: Mutex<Option<Box<dyn ConnectionHandler>>>,
 }
 
-impl<F: Fn(&str) -> Result<Destination>> FrontDoor<F> {
+impl<M: Mac + 'static> FrontDoor<M> {
     fn guard<T>(&self, call: impl FnOnce(&mut dyn ConnectionHandler) -> T) -> Option<T> {
         let mut guard = self.guard.lock().unwrap_or_else(PoisonError::into_inner);
         guard.as_mut().map(|guard| call(guard.as_mut()))
@@ -173,7 +175,7 @@ impl<F: Fn(&str) -> Result<Destination>> FrontDoor<F> {
         self.guard(|guard| guard.on_accept(peer)).unwrap_or(true)
     }
 
-    async fn log_on<S>(&self, stream: S, peer: SocketAddr) -> Result<(AdmittedClient<S>, String), ServerError>
+    async fn log_on<S>(&self, stream: S, peer: SocketAddr) -> Result<(AdmittedClient<S>, (String, String)), ServerError>
     where
         S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
     {
@@ -206,7 +208,7 @@ impl<F: Fn(&str) -> Result<Destination>> FrontDoor<F> {
         let logon = self.log_on(stream, peer).await;
         drop(logging_on);
         let reason = logon.as_ref().err().map(|e| chain(e));
-        let (mut client, account) = match logon {
+        let (client, (account, name)) = match logon {
             Ok(logon) => logon,
             Err(error) => {
                 warn!(%peer, error = reason, "logon failed");
@@ -214,26 +216,100 @@ impl<F: Fn(&str) -> Result<Destination>> FrontDoor<F> {
                 return;
             }
         };
-        let server = async {
-            let to = (self.destination)(&account)?;
-            tokio::time::timeout(HAND_OVER_TIMEOUT, hand_over(&client, peer, local, &to))
-                .await
-                .context("the account's server doesn't answer")?
-        };
-        match server.await {
-            Ok(mut server) => {
-                info!(%peer, account, "passed on to the account's server");
-                client.replay = Vec::new();
-                // An error here is a connection that broke, which ends the session like any other end.
-                let end = tokio::io::copy_bidirectional(&mut client.stream, &mut server).await;
-                info!(%peer, account, seconds = started.elapsed().as_secs(), error = ?end.err(), "session ended");
-            }
-            Err(error) => {
-                warn!(%peer, account, error = format!("{error:#}"), "can't pass the client on");
-                let _ = client.stream.shutdown().await;
-            }
+        match self.turns.destination(&account) {
+            Ok(own) => self.serve_person(client, peer, local, Person { account, uid: own.uid, name }, own).await,
+            Err(error) => warn!(%peer, account, error = format!("{error:#}"), "can't pass the client on"),
         }
         self.guard(|guard| guard.on_disconnected(peer, started.elapsed(), None));
+    }
+
+    /// Serves the client of `person`, whose own server is `own`.
+    async fn serve_person<S>(
+        &self,
+        mut client: AdmittedClient<S>,
+        peer: SocketAddr,
+        local: SocketAddr,
+        person: Person,
+        own: Destination,
+    ) where
+        S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
+    {
+        let turn = if self.off_screen_desktops { None } else { self.turns.turn(&person) };
+        let to = match &turn {
+            None => Some(own),
+            Some(turn) => self.turns.server(turn, &person).await,
+        };
+        let account = &person.account;
+        let server = match &to {
+            None => None,
+            Some(to) => tokio::time::timeout(HAND_OVER_TIMEOUT, hand_over(&client, peer, local, to))
+                .await
+                .context("the server doesn't answer")
+                .and_then(|server| server)
+                .inspect_err(|error| warn!(%peer, account, error = format!("{error:#}"), "can't pass the client on"))
+                .ok(),
+        };
+        match (server, turn) {
+            (Some(mut server), turn) => {
+                info!(%peer, account, ?turn, "passed on");
+                client.replay = Vec::new();
+                let _passed = turn.as_ref().map(|turn| self.turns.passed(turn, &person));
+                let over = async {
+                    match &turn {
+                        Some(turn) => self.turns.over(turn, &person).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    // An error here is a connection that broke, which ends the session like any other end.
+                    end = tokio::io::copy_bidirectional(&mut client.stream, &mut server) => {
+                        info!(%peer, account, error = ?end.err(), "session ended");
+                    }
+                    () = over => info!(%peer, account, "session ended: the Mac's screen shows something else now"),
+                }
+            }
+            (None, None) => {
+                let _ = client.stream.shutdown().await;
+            }
+            (None, Some(turn)) => {
+                info!(%peer, account, ?turn, "the client has to wait");
+                self.wait(client, &person).await;
+            }
+        }
+    }
+
+    /// Shows the client a page until its person can have the Mac or gives up.
+    async fn wait<S>(&self, mut client: AdmittedClient<S>, person: &Person)
+    where
+        S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
+    {
+        let (mut near, far) = tokio::io::duplex(256 * 1024);
+        let (mut room, session) = waiting_room::open(self.tls.clone(), self.public_key.clone(), far);
+        let session = async {
+            let replay = std::mem::take(&mut client.replay);
+            let carry = async {
+                near.write_all(&replay).await?;
+                tokio::io::copy_bidirectional(&mut client.stream, &mut near).await
+            };
+            tokio::select! {
+                end = session => end.map_err(|e| chain(&e)),
+                end = carry => end.map(|_| ()).map_err(|e| e.to_string()),
+            }
+        };
+        tokio::pin!(session);
+        let end = tokio::select! {
+            end = &mut session => {
+                info!(account = person.account, error = end.err(), "the client left the waiting room");
+                return;
+            }
+            end = self.turns.wait(&mut room, person) => end,
+        };
+        info!(account = person.account, ?end, "waiting room closed");
+        if end == End::Leave {
+            room.close();
+            let _ = tokio::time::timeout(Duration::from_secs(5), session).await;
+        }
+        // Otherwise the connection just breaks off, which is what makes a client connect again.
     }
 }
 
@@ -266,7 +342,8 @@ async fn run(args: Args) -> Result<()> {
         tls: tls.acceptor,
         public_key: tls.spki_der,
         users: args.users,
-        destination,
+        turns: Turns::new(ThisMac),
+        off_screen_desktops: args.off_screen_desktops,
         guard: Mutex::new(auth_guard::AuthGuardHandler::from_env(args.bind.ip().is_loopback())),
     });
     info!(addr = %args.bind, "front door: accepting connections");
@@ -322,22 +399,20 @@ pub fn main(args: impl Iterator<Item = String>) -> Result<()> {
 
 /// Serves one client on `stream`, with everything that [`run`] would find on the Mac given instead.
 #[cfg(test)]
-pub async fn serve_for_test<S>(
+pub async fn serve_for_test<S, M: Mac + 'static>(
     stream: S,
     config: KerberosServerConfig,
     tls: TlsAcceptor,
     public_key: Vec<u8>,
     users: PathBuf,
-    (uid, socket): (u32, PathBuf),
+    mac: M,
     guard: Option<Box<dyn ConnectionHandler>>,
 ) where
     S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
 {
-    let destination = move |account: &str| -> Result<Destination> {
-        assert_eq!(account, "alice-mac");
-        Ok(Destination { uid, socket: socket.clone() })
-    };
-    let door = FrontDoor { config, tls, public_key, users, destination, guard: Mutex::new(guard) };
+    let turns = Turns::new(mac);
+    let door =
+        FrontDoor { config, tls, public_key, users, turns, off_screen_desktops: false, guard: Mutex::new(guard) };
     door.serve(stream, ([192, 0, 2, 7], 50123).into(), ([192, 0, 2, 1], 3389).into(), ()).await;
 }
 

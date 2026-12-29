@@ -225,7 +225,7 @@ async fn serve(
                 let mut job = read_job(&mut stream, MAX_PAUSE).await?;
                 if job.is_empty() {
                     debug!(device_id, "printer: an empty job");
-                    return Ok(());
+                    return anyhow::Ok(());
                 }
                 if format == Format::Xps {
                     job = tokio::task::spawn_blocking(move || super::pdf::to_xps(&job)).await??;

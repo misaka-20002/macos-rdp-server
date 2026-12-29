@@ -79,8 +79,10 @@ mod speaker;
 mod stats;
 mod switcher_hud;
 mod system_extension;
+mod takeover;
 mod tcp_drop;
 mod touch;
+mod turns;
 #[cfg(any(target_os = "macos", test))]
 mod ui_language;
 mod usb_redirect;
@@ -90,6 +92,7 @@ mod virtual_display;
 #[cfg(target_os = "macos")]
 mod peer_signature;
 mod virtual_hid;
+mod waiting_room;
 mod webauthn;
 
 /// Manual A/V resync hotkey (Ctrl+Alt+Shift+R — handled in `input.rs`). Set true
@@ -4147,6 +4150,7 @@ async fn async_main() -> Result<()> {
     // Off the Mac's screen the session has other displays and other input (console.rs), and a virtual display made
     // now would go to the person on the screen. A new process gets what fits; the client connects again by itself.
     if health::can_start_app_again() {
+        console::restarts_after_a_move_from(on_console);
         let on_move = shutdown.clone();
         tokio::spawn(async move {
             console::moved(on_console).await;
@@ -5136,7 +5140,8 @@ async fn async_main() -> Result<()> {
     if args.blank_mac_while_connected {
         hooks.push(Box::new(control::TakenBackHook));
     }
-    if args.session_socket {
+    // At the login window there is no desktop to lock.
+    if args.session_socket && !health::runs_as_root() {
         hooks.push(Box::new(session_lock::SessionLockHook::default()));
     }
     // Loopback is exempt from the guard only when nothing but local programs
@@ -5469,7 +5474,9 @@ async fn async_main() -> Result<()> {
         .then(|| {
             let path = local_socket::app_support_path(session_socket::SOCKET_NAME)
                 .context("--session-socket: no home directory for the socket")?;
-            session_socket::SessionSource::bind(&path)
+            let source = session_socket::SessionSource::bind(&path)?;
+            takeover::serve(&path.with_file_name(takeover::SOCKET_NAME), takeover::ThisDesktop)?;
+            anyhow::Ok(source)
         })
         .transpose()?;
     if session_source.is_none() {

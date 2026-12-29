@@ -8,7 +8,25 @@
 //! captured on the display that macOS gave it.
 
 #[cfg(target_os = "macos")]
-pub use macos::{event_tap, on_console, switch_to_login_window};
+pub use macos::{event_tap, on_console, screen, switch_to_login_window};
+
+/// Whose desktop the Mac's own screen shows.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Screen {
+    LoginWindow,
+    Person {
+        uid: u32,
+        /// The Mac account's short name.
+        account: String,
+        /// The name that people know them by.
+        name: String,
+    },
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn screen() -> Option<Screen> {
+    None
+}
 
 #[cfg(not(target_os = "macos"))]
 pub fn on_console() -> bool {
@@ -18,6 +36,19 @@ pub fn on_console() -> bool {
 #[cfg(not(target_os = "macos"))]
 pub fn switch_to_login_window() -> bool {
     false
+}
+
+/// Where this session was when the server started, if the server starts again after a move ([`moved`]).
+static STARTED_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+pub fn restarts_after_a_move_from(on_console: bool) {
+    let _ = STARTED_ON.set(on_console);
+}
+
+/// Whether the server is about to start again because its session moved. A client that came now would be dropped, and
+/// the desktop locked behind it.
+pub fn moving() -> bool {
+    STARTED_ON.get().is_some_and(|started| *started != on_console())
 }
 
 /// Waits until this session has been on the Mac's screen, or off it, for some seconds while it was the other way
@@ -57,11 +88,15 @@ mod macos {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
-    use core_foundation::base::{CFType, TCFType};
+    use core_foundation::array::CFArray;
+    use core_foundation::base::{CFAllocatorRef, CFType, CFTypeRef, TCFType};
     use core_foundation::boolean::CFBoolean;
     use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
-    use core_foundation::string::CFString;
+    use core_foundation::number::CFNumber;
+    use core_foundation::string::{CFString, CFStringRef};
     use core_graphics::event::CGEventTapLocation;
+
+    use super::Screen;
 
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
@@ -111,6 +146,69 @@ mod macos {
         }
     }
 
+    /// What is on the screen, asked from outside every login session (the front door is a system daemon). None if
+    /// macOS doesn't say.
+    pub fn screen() -> Option<Screen> {
+        #[link(name = "IOKit", kind = "framework")]
+        extern "C" {
+            fn IORegistryGetRootEntry(main_port: u32) -> u32;
+            fn IORegistryEntryCreateCFProperty(
+                entry: u32,
+                key: CFStringRef,
+                allocator: CFAllocatorRef,
+                options: u32,
+            ) -> CFTypeRef;
+            fn IOObjectRelease(object: u32) -> i32;
+        }
+        /// macOS keeps the user IDs below this for itself.
+        const FIRST_PERSON: i64 = 500;
+
+        // SAFETY: a port of 0 is the default one. The property is null or an object that the caller owns, and the
+        // entry is released once.
+        let users: CFType = unsafe {
+            let root = IORegistryGetRootEntry(0);
+            if root == 0 {
+                return None;
+            }
+            let key = CFString::from_static_string("IOConsoleUsers");
+            let users = IORegistryEntryCreateCFProperty(root, key.as_concrete_TypeRef(), std::ptr::null(), 0);
+            IOObjectRelease(root);
+            if users.is_null() {
+                return None;
+            }
+            TCFType::wrap_under_create_rule(users)
+        };
+        let users = users.downcast_into::<CFArray>()?;
+        for user in &users {
+            // SAFETY: the array holds objects of CoreFoundation, alive as long as it is.
+            let user: CFType = unsafe { TCFType::wrap_under_get_rule(*user) };
+            let Some(user) = user.downcast_into::<CFDictionary>() else { continue };
+            let get = |key: &'static str| {
+                let key = CFString::from_static_string(key);
+                user.find(key.as_CFTypeRef())
+                    // SAFETY: as above, with the dictionary.
+                    .map(|value| unsafe { CFType::wrap_under_get_rule(*value) })
+            };
+            let flag = |key| get(key).and_then(|value| value.downcast::<CFBoolean>()).map(bool::from);
+            let text = |key| get(key).and_then(|value| value.downcast::<CFString>()).map(|text| text.to_string());
+            // While someone is logging in, the screen still belongs to the login window.
+            if flag("kCGSSessionOnConsoleKey") != Some(true) || flag("kCGSessionLoginDoneKey") == Some(false) {
+                continue;
+            }
+            let uid = get("kCGSSessionUserIDKey").and_then(|uid| uid.downcast::<CFNumber>()?.to_i64());
+            let (Some(uid), Some(account)) = (uid, text("kCGSSessionUserNameKey")) else { continue };
+            if uid >= FIRST_PERSON {
+                let name = text("kCGSessionLongUserNameKey").filter(|name| !name.is_empty());
+                return Some(Screen::Person {
+                    uid: uid.try_into().ok()?,
+                    name: name.unwrap_or_else(|| account.clone()),
+                    account,
+                });
+            }
+        }
+        Some(Screen::LoginWindow)
+    }
+
     /// Show the Mac's login window, as "Login Window..." in the user menu does. This desktop goes on behind it.
     /// True once it is off the screen.
     pub fn switch_to_login_window() -> bool {
@@ -140,6 +238,7 @@ mod macos {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), false));
         true
     }
 }

@@ -1,24 +1,48 @@
 # Several users on one Mac
 
-**Unfinished.** The front door below works in tests on Linux. It hasn't been tried on a Mac.
+**Unfinished.** Everything below works in tests on Linux, and its parts were tried one by one on a Mac. The whole
+hasn't been tried on a Mac yet.
 
-Each person has an Active Directory account and a Mac account. A client connects to the Mac's one address, and the
-Active Directory account that it logs on with decides whose desktop it gets.
+Each person has an Active Directory account and a Mac account. They use the Mac one at a time, as on Windows 10 and
+11. A client connects to the Mac's one address, and the Active Directory account that it logs on with decides whose
+desktop it gets.
 
 ```
-client ── TLS, Kerberos ──> macrdp --front-door ── session.sock ──> macrdp --session-socket
-                            (root, port 3389)                       (one in each Mac account)
+client ── TLS, Kerberos ──> macrdp --front-door ──┬── session.sock ──> macrdp --session-socket, one in each account
+                            (root, port 3389)     └── session.sock ──> the same at the Mac's login window (root)
 ```
 
 - **The front door** runs as root, and is the only one that reads the keytab. It logs the client on, looks up the
   Mac account, and passes the connection on. The login lockout and the audit log work there as they do without it.
 - **Each account's server** runs in that person's login session and doesn't listen on the network. It takes clients
-  from `~/Library/Application Support/macrdp/session.sock`, and only from root or the account itself.
+  from `~/Library/Application Support/macrdp/session.sock`, and only from root or the account itself. Next to it is
+  `control.sock`, where the front door asks it to give up the screen or to lock the desktop.
+- **The server at the login window** is started by launchd whenever the Mac shows its login window.
+
+## What a client gets
+
+| The Mac's screen shows | The client gets |
+|---|---|
+| its person's desktop | that desktop |
+| the login window | the login window; after the login, the desktop |
+| another person's locked desktop | the login window |
+| another person's desktop in use | a page that says so. If the person continues, the other one is asked |
+
+- The person at the desktop has 30 seconds to answer. No answer is a yes, as on Windows. Return keeps the desktop,
+  so nobody gives it away by typing.
+- After a yes the Mac goes to its login window. The other person's connection ends, and their programs go on running.
+- After each of these steps the client's connection breaks off once and the client connects again by itself, because
+  a connection can't move from one server to another. The Remote Desktop client of Windows does that. One that
+  doesn't has to be connected again by hand.
+- Nothing but a person at the login window can open a desktop, so people type the password of their Mac account there.
 
 ## Privacy
 
 - When a session ends, for whatever reason, that person's desktop is locked, and their programs go on running. This
   can't be turned off. If macOS doesn't lock, the Mac goes to its login window instead.
+- A desktop behind the login window opens only with its account's password, so it isn't locked as well. If the Mac
+  can't switch to its login window, the desktop is locked and the other person is refused.
+- A desktop that someone opened at the login window from a client is locked if no client comes for it in a minute.
 - After a dropped connection the client also comes back to the lock screen. Unlocking takes the Mac account's password.
 - If the server itself crashes or is killed, nothing locks the desktop.
 - While a session runs, the Mac's own screen shows it, unless **Black screens** (`--blank-mac-while-connected`) is on.
@@ -26,11 +50,12 @@ client ── TLS, Kerberos ──> macrdp --front-door ── session.sock ─�
 ## At the Mac's login window
 
 Tried on macOS 27: a server that launchd starts there (`LimitLoadToSessionType` `LoginWindow`) runs as root, has the
-permissions already given to the app, and shows the login window to a client, who can click and type in it. It needs
-`--no-clipboard`, because there is no clipboard before login.
+permissions already given to the app, and shows the login window to a client, who can click and type in it. It has no
+clipboard, files or devices of the client.
 
-- macOS asks there once whether the server may record the screen. Choose **Allow**. Only a device management profile
-  can answer that beforehand.
+- macOS asks there whether the server may record the screen. Do that once yourself after turning the front door on:
+  choose **Login Window…** in the user menu, connect, and click **Allow**. Only a device management profile
+  (`forceBypassScreenCaptureAlert`) can answer it beforehand. Whether macOS asks again later is to be seen.
 - Questions that macOS asks for programs of the people logged in, such as access to the local network, show up there
   too, and whoever is at the login window can answer them.
 - Some programs misbehave while their desktop is off the screen. Logitech G HUB kept taking the keyboard focus there;
@@ -54,7 +79,8 @@ sudo "/Applications/macOS RDP Server.app/Contents/Resources/front-door.sh" on <k
 ```
 
 This copies the app, the keytab and the list to a folder that only root can read, starts the front door on port 3389,
-and starts the server in every account at login. In accounts that are logged in already, run `start.sh`.
+and starts the server in every account at login and at the login window. In accounts that are logged in already, run
+`start.sh`.
 
 After an update of the app, or to change the list, run the copy of the script in that folder. Unlike the one in
 /Applications, only root could have changed it, and it takes only an app of the same developer team as before:
@@ -67,12 +93,21 @@ An app without a developer certificate needs `ANY_TEAM=1` after `sudo`. `front-d
 
 ## Limits
 
-- The person must be logged in to the Mac already. A client whose account has no server running is disconnected after
-  the logon.
-- Tried on macOS 27: a desktop that isn't on the Mac's own screen can be captured and gets the client's clicks, while
-  another person uses the desktop on the screen. The keyboard, clipboard and sound there are still to be tried.
-- Such a desktop has one display, with the size that macOS gave it. It can't get a virtual display of its own, because
-  macOS gives that to the desktop on the screen.
+- After a restart, a Mac with FileVault doesn't start any server before someone types a password at the Mac itself.
+- Kerberos only, and no UDP.
+- It can't be used together with the managed setting `AllowedUser`, which allows one person.
+
+## Desktops off the Mac's screen
+
+macOS can also run a desktop that isn't on the Mac's own screen. `--off-screen-desktops`, after the two files of
+`front-door.sh on`, passes clients on to those too, so that people work at the same time, and nobody is asked. Apple's
+license for macOS doesn't cover that for Windows PCs, and it is an experiment:
+
+- The person must be logged in to the Mac already. Another client is disconnected after the logon.
+- Tried on macOS 27: such a desktop can be captured and gets the client's clicks. The keyboard, clipboard and sound
+  there are still to be tried.
+- It has one display, with the size that macOS gave it. It can't get a virtual display of its own, because macOS gives
+  that to the desktop on the screen.
 - Touch acts as the mouse there. A virtual touch screen is tied to a display by the display's UUID, and macOS gave such
   a desktop a display with the same UUID as the one on the screen. In a test the fingers landed on the desktop on the
   screen. Whether it works with different UUIDs is to be tested (`--virtual-display-serial` for the server on the
@@ -81,5 +116,3 @@ An app without a developer certificate needs `ANY_TEAM=1` after `sudo`. `front-d
   there. The client connects again.
 - One session at a time has the "Remote Audio" speaker and the microphone. The sound of a second one is captured
   instead, which may include what other people's programs play.
-- Kerberos only, and no UDP.
-- It can't be used together with the managed setting `AllowedUser`, which allows one person.

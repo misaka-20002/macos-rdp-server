@@ -249,11 +249,15 @@ fn start_script(exe: &Path) -> Option<PathBuf> {
     script.is_file().then_some(script)
 }
 
+/// At the Mac's login window the server runs as root.
+pub fn runs_as_root() -> bool {
+    // SAFETY: takes nothing and cannot fail.
+    unsafe { libc::geteuid() == 0 }
+}
+
 /// Whether [`start_app_again`] does something.
 pub fn can_start_app_again() -> bool {
-    // SAFETY: takes nothing and cannot fail.
-    let root = unsafe { libc::geteuid() } == 0;
-    !root && std::env::current_exe().is_ok_and(|exe| start_script(&exe).is_some())
+    !runs_as_root() && std::env::current_exe().is_ok_and(|exe| start_script(&exe).is_some())
 }
 
 /// The value of `--bind` in the server's arguments.

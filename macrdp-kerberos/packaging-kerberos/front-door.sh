@@ -2,7 +2,8 @@
 # Share this Mac between several people, each with a Mac account of their own (docs/several-users.md). Run with sudo.
 #   front-door.sh on <keytab> <list of users> [--kerberos-names a,b] [--kerberos-kdc host]
 #   front-door.sh off
-# "on" installs the front door on port 3389, which runs as root, and starts the server in every account at login.
+# "on" installs the front door on port 3389, which runs as root, and starts the server in every account at login. A
+# server at the Mac's login window lets clients log in there.
 # Run it again after an update of the app, or to change the list. "off" removes all of that; people's own settings stay.
 # After the first time, run the copy that only root can change:
 #   sudo bash "/Library/Application Support/macOS RDP Server/front-door/front-door.sh" on ...
@@ -16,7 +17,9 @@ ID="$(plutil -extract CFBundleIdentifier raw "$APP/Contents/Info.plist")"
 D='/Library/Application Support/macOS RDP Server/front-door'
 DAEMON="/Library/LaunchDaemons/$ID.front-door.plist"
 AGENT="/Library/LaunchAgents/$ID.server.plist"
-usage() { sed -n '2,11s/^# //p' "$0" >&2; exit 2; }
+LOGIN="/Library/LaunchAgents/$ID.login-window.plist"
+LOGIN_LOGS='/Library/Logs/macOS RDP Server'
+usage() { sed -n '2,12s/^# //p' "$0" >&2; exit 2; }
 [ "$(id -u)" = 0 ] || { echo "run this with sudo" >&2; exit 1; }
 
 stop() {
@@ -26,10 +29,14 @@ stop() {
     echo "the front door doesn't stop" >&2
     exit 1
 }
+# launchd ends the server at the login window with the login window. This is for one that is there right now.
+stop_login() { pkill -U 0 -f "^$D/macrdp.app/Contents/MacOS/macrdp --session-socket" || true; }
 
 case "${1:-}" in
 off)
     stop
+    rm -f "$LOGIN"
+    stop_login
     rm -rf "$DAEMON" "$AGENT" "$D"
     echo "removed; run start.sh in an account to let clients connect to it directly again"
     exit 0 ;;
@@ -72,6 +79,7 @@ mv -f "$D/front-door.new" "$D/front-door.sh"
 [ "$KEYTAB" -ef "$D/keytab" ] || install -m 600 -o root -g wheel "$KEYTAB" "$D/keytab"
 [ "$USERS" -ef "$D/users" ] || install -m 600 -o root -g wheel "$USERS" "$D/users"
 stop
+stop_login
 rm -rf "$D/macrdp.app"
 mv "$NEW" "$D/macrdp.app"
 
@@ -96,8 +104,30 @@ plutil -insert EnvironmentVariables -dictionary "$AGENT"
 plutil -insert EnvironmentVariables.FOR_ALL -string 1 "$AGENT"
 plutil -insert RunAtLoad -bool true "$AGENT"
 plutil -insert LimitLoadToSessionType -string Aqua "$AGENT"
-chown root:wheel "$DAEMON" "$AGENT"
-chmod 644 "$DAEMON" "$AGENT"
+
+# At the login window. It runs as root, so it gets nothing that isn't needed there: no clipboard, files or devices.
+mkdir -p "$LOGIN_LOGS"
+plutil -create xml1 "$LOGIN"
+plutil -insert Label -string "$ID.login-window" "$LOGIN"
+plutil -insert ProgramArguments -array "$LOGIN"
+for ARG in "$D/macrdp.app/Contents/MacOS/macrdp" --session-socket --no-clipboard --bind 127.0.0.1:3389 \
+    --cert-dir "$D/login-cert" --log-dir "$LOGIN_LOGS" --bitrate=20 --client-display --capture-nv12 \
+    --virtual-display --width=1920 --height=1080 --virtual-display-hidpi=fit --main-display-while-connected; do
+    plutil -insert ProgramArguments -string "$ARG" -append "$LOGIN"
+done
+plutil -insert EnvironmentVariables -dictionary "$LOGIN"
+# The front door looks for the server's sockets there (src/turns.rs).
+plutil -insert EnvironmentVariables.HOME -string /var/root "$LOGIN"
+plutil -insert EnvironmentVariables.MACRDP_BLANK_RECOVERY -string 0 "$LOGIN"
+plutil -insert RunAtLoad -bool true "$LOGIN"
+plutil -insert KeepAlive -bool true "$LOGIN"
+plutil -insert LimitLoadToSessionType -string LoginWindow "$LOGIN"
+
+chown root:wheel "$DAEMON" "$AGENT" "$LOGIN"
+chmod 644 "$DAEMON" "$AGENT" "$LOGIN"
 launchctl bootstrap system "$DAEMON"
 echo "The front door is on. It starts the server in each account at the next login; in accounts that are logged in"
 echo "now, run start.sh. Log: /Library/Logs/macrdp-front-door.log"
+echo
+echo "One more step, so that nobody else is asked: choose Login Window... in this Mac's user menu, connect once with"
+echo "Remote Desktop, and click Allow when macOS asks whether the server may record the screen."

@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use ironrdp_pdu::rdp::client_info::ClientInfoFlags;
 use ironrdp_server::{
-    ConnectionHandler, ErrorInfoDisconnectHandle, ServerError, ServerErrorExt as _, ServerResult,
+    ConnectionHandler, ErrorInfo, ErrorInfoDisconnectHandle, ServerError, ServerErrorExt as _, ServerResult,
 };
 
 /// How long Esc has to be held.
@@ -43,6 +43,13 @@ static REFUSE_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
 /// What ends the session when the Mac is taken back. Set once the server exists.
 pub fn set_disconnect(handle: ErrorInfoDisconnectHandle) {
     let _ = DISCONNECT.set(handle);
+}
+
+/// Ends the session, if there is one, and tells the client why. False if that isn't possible.
+pub fn disconnect(reason: ErrorInfo) -> bool {
+    DISCONNECT
+        .get()
+        .is_some_and(|handle| handle.disconnect(reason).is_ok())
 }
 
 /// `--lock-on-disconnect` with black screens.
@@ -181,7 +188,7 @@ mod macos {
     };
     use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
 
-    use super::{Hold, ACTIVE, DISCONNECT, LOCK_TIMEOUT, REFUSE, REFUSE_UNTIL};
+    use super::{Hold, ACTIVE, LOCK_TIMEOUT, REFUSE, REFUSE_UNTIL};
     use crate::shield::{self, Note};
     use crate::virtual_display;
 
@@ -428,13 +435,9 @@ mod macos {
             Some(Instant::now() + REFUSE);
         crate::auth_guard::audit_taken_back(REFUSE);
         // A deliberate end: clients don't reconnect by themselves after it.
-        let ended = DISCONNECT.get().is_some_and(|handle| {
-            handle
-                .disconnect(ErrorInfo::ProtocolIndependentCode(
-                    ProtocolIndependentCode::RpcInitiatedDisconnect,
-                ))
-                .is_ok()
-        });
+        let ended = super::disconnect(ErrorInfo::ProtocolIndependentCode(
+            ProtocolIndependentCode::RpcInitiatedDisconnect,
+        ));
         if !ended {
             tracing::error!("the Mac is locked, but the session couldn't be ended");
         }
