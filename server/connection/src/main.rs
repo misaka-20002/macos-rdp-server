@@ -52,9 +52,9 @@ struct Args {
     /// The Mac's keytab, a file that only this account can read.
     #[arg(long)]
     keytab: PathBuf,
-    /// The one who may connect: user@REALM.
+    /// The one who may connect: user@REALM. By default the user of this account's Platform SSO.
     #[arg(long)]
-    user: String,
+    user: Option<String>,
     /// Other names that clients connect to.
     #[arg(long, value_delimiter = ',')]
     names: Vec<String>,
@@ -243,7 +243,7 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let args = Args::parse();
-    let auth = kerberos::auth_from_keytab(&args.keytab, Some(&args.user), &args.names, args.kdc.as_deref())?;
+    let auth = kerberos::auth_from_keytab(&args.keytab, args.user.as_deref(), &args.names, args.kdc.as_deref())?;
     let name = args.names.first().map_or("macos-rdp-server", String::as_str);
     let (tls, public_key) = tls::acceptor(&args.cert_dir, name)?;
     let cycle =

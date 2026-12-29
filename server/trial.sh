@@ -59,8 +59,7 @@ start() {
     address="$(ipconfig getifaddr "$(route -n get default | awk '/interface:/{print $2}')"):3392"
     user="$(setting --kerberos-user)" names="$(setting --kerberos-names)" kdc="$(setting --kerberos-kdc)"
     arguments=(--listen "$address" --keytab "$SETTINGS/macrdp.keytab" --cert-dir "$SETTINGS/trial-cert" --agent "$SOCKET")
-    [ -n "$user" ] || { echo "the installed server's settings name no Kerberos user" >&2; exit 1; }
-    arguments+=(--user "$user")
+    [ -z "$user" ] || arguments+=(--user "$user")
     [ -z "$names" ] || arguments+=(--names "$names")
     [ -z "$kdc" ] || arguments+=(--kdc "$kdc")
     stop
