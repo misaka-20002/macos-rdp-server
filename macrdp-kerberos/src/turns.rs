@@ -45,6 +45,8 @@ const DESKTOP_TIME: Duration = Duration::from_secs(16);
 const START_AFTER: Duration = Duration::from_secs(6);
 /// How long someone who can't be asked yet is waited for.
 const ASK_TIME: Duration = Duration::from_secs(20);
+/// How long the change to the login window may take while the client sees nothing.
+const SWITCH_TIME: Duration = Duration::from_secs(8);
 /// How long macOS may take to end a login session.
 const END_TIME: Duration = Duration::from_secs(20);
 
@@ -433,6 +435,37 @@ impl<M: Mac + 'static> Turns<M> {
         }
     }
 
+    /// Shows the login window for `person` if nobody has to be asked, because the desktop on the screen is locked. For a
+    /// client that isn't passed on yet.
+    pub async fn take_locked(&self, person: &Person) {
+        let Some(Turn::Other { account, .. }) = self.turn(person) else { return };
+        let Ok(server) = self.mac.destination(&account) else { return };
+        if self.in_use(&server).await != Some(false) {
+            return;
+        }
+        info!(account, by = person.name, "another person wants the Mac's screen, which is locked");
+        let id = self.reserve(person, Some(Instant::now() + SWITCH_TIME * 2));
+        let switched = async {
+            // Its server asks if the desktop was unlocked just now. That is for the waiting room, so it is withdrawn.
+            let answer = self.mac.request(&server, &Request::TakeOver { name: person.name.clone() }).await;
+            while matches!(answer, Ok(Reply::Hidden)) {
+                if self.server(&Turn::LoginWindow, person).await.is_some()
+                    && self.turn(person) == Some(Turn::LoginWindow)
+                {
+                    return true;
+                }
+                sleep(POLL / 2).await;
+            }
+            false
+        };
+        if !timeout(SWITCH_TIME, switched).await.unwrap_or(false) {
+            warn!(account, "the login window isn't there yet");
+            if self.turn(person) != Some(Turn::LoginWindow) {
+                self.release(id);
+            }
+        }
+    }
+
     /// The client of `person` is passed on for `turn`.
     pub fn passed(self: &Rc<Self>, turn: &Turn, person: &Person) -> Passed<M> {
         self.start(turn, person, false)
@@ -740,10 +773,14 @@ impl<M: Mac + 'static> Turns<M> {
         }
         room.show(Page {
             title: l("请稍候", "Please wait"),
-            message: l(
-                format!("正在等待 {name} 回答，最多 {seconds} 秒。"),
-                format!("Waiting for {name} to answer, {seconds} seconds at most."),
-            ),
+            message: if in_use {
+                l(
+                    format!("正在等待 {name} 回答，最多 {seconds} 秒。"),
+                    format!("Waiting for {name} to answer, {seconds} seconds at most."),
+                )
+            } else {
+                l("正在切换到登录界面。", "Switching to the login window.")
+            },
             buttons: vec![l("取消", "Cancel")],
         });
         info!(account, by = person.name, "another person wants the Mac's screen");
@@ -1026,6 +1063,26 @@ mod tests {
         let (end, titles) = bob_waits(&Turns::new(mac), &[]).await;
         assert_eq!(end, End::Reconnect);
         assert!(!titles.contains(&"Another person is using this Mac".to_owned()), "{titles:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_locked_desktop_makes_way_before_the_client_sees_anything() {
+        for locked in [true, false] {
+            let mac = mac();
+            mac.0.locked.set(locked);
+            let turns = Turns::new(mac.clone());
+            turns.take_locked(&bob()).await;
+            assert_eq!(turns.turn(&bob()) == Some(Turn::LoginWindow), locked);
+            assert_eq!(mac.0.requests.borrow().len(), usize::from(locked));
+        }
+        // It doesn't work out: the waiting room goes on.
+        let mac = mac();
+        mac.0.locked.set(true);
+        mac.0.answer.set(None);
+        let turns = Turns::new(mac);
+        timeout(Duration::from_secs(10), turns.take_locked(&bob())).await.unwrap();
+        assert!(matches!(turns.turn(&bob()), Some(Turn::Other { .. })));
+        assert!(turns.state.borrow().login.is_none());
     }
 
     #[tokio::test(start_paused = true)]

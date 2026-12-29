@@ -228,6 +228,12 @@ impl<M: Mac + 'static> FrontDoor<M> {
             let _ = client.stream.shutdown().await;
             return;
         }
+        if !self.off_screen_desktops {
+            tokio::select! {
+                () = self.turns.take_locked(&person) => {}
+                () = hung_up(&mut client) => return,
+            }
+        }
         let mut turn = if self.off_screen_desktops { None } else { self.turns.turn(&person) };
         // With a card, the client is passed on once, to the desktop. It waits as for a server that is slow to answer.
         let mut login = None;

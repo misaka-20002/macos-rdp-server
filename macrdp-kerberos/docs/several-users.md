@@ -25,7 +25,7 @@ client ── TLS, Kerberos ──> macrdp --front-door ──┬── session.
 |---|---|
 | its person's desktop | that desktop |
 | the login window | the login window; after the login, the desktop. With a [login card](login-card.md), only the desktop |
-| another person's locked desktop | the login window |
+| another person's locked desktop | the same as at the login window. Nobody is asked, and no page shows |
 | another person's desktop in use | a page that says so. If the person continues, the other one is asked |
 
 - The person at the desktop has 30 seconds to answer. No answer is a yes, as on Windows. Return keeps the desktop,
