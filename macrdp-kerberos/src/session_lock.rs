@@ -69,6 +69,16 @@ pub fn hide() -> bool {
     hide_with(crate::control::lock, crate::console::switch_to_login_window)
 }
 
+/// The front door says that the client is gone. The thread that serves clients notices by itself, unless it is stuck.
+pub fn client_gone() -> bool {
+    let session = desktop().session;
+    let hidden = hide();
+    if hidden {
+        desktop().hidden(session);
+    }
+    hidden
+}
+
 /// Locks the desktop at the end of every connection that showed it.
 #[derive(Default)]
 pub struct SessionLockHook(Option<u64>);

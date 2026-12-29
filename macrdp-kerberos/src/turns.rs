@@ -207,6 +207,8 @@ pub struct Passed<M: Mac + 'static> {
     login: Option<u64>,
     /// At the desktop of this person.
     desktop: Option<Session>,
+    /// Its client isn't passed on yet.
+    ahead: bool,
     /// How long a desktop that was opened at the login window waits for the client.
     claim_time: Duration,
     /// Ends when the login card is out of the reader, or wasn't needed.
@@ -231,8 +233,12 @@ impl<M: Mac + 'static> Drop for Passed<M> {
     fn drop(&mut self) {
         let ended = Instant::now();
         if let Some(session) = &self.desktop {
-            if let Some(clients) = self.turns.state.borrow_mut().connected.get_mut(&session.uid) {
+            let left = self.turns.state.borrow_mut().connected.get_mut(&session.uid).is_some_and(|clients| {
                 *clients -= 1;
+                *clients == 0
+            });
+            if left && !self.ahead {
+                tokio::task::spawn_local(Rc::clone(&self.turns).lock_left(session.clone(), ended));
             }
         }
         let Some(id) = self.login else {
@@ -342,6 +348,24 @@ impl<M: Mac + 'static> Turns<M> {
         }
         warn!(uid, account = shown.account, "this login stopped before the desktop: ending its session");
         self.end(&shown, true).await
+    }
+
+    /// The last client of a desktop is gone since `ended`. Its server locks the desktop by itself, unless the thread that
+    /// serves clients is stuck, so it is told as well.
+    async fn lock_left(self: Rc<Self>, session: Session, ended: Instant) {
+        let Ok(server) = self.mac.destination(&session.account) else { return };
+        for _ in 0..5 {
+            sleep(POLL).await;
+            let there = matches!(self.mac.screen(), Some(Screen::Person { uid, .. }) if uid == session.uid);
+            if !there || self.state.borrow().served.get(&session.uid).is_some_and(|at| *at > ended) {
+                return;
+            }
+            let answer = timeout(Duration::from_secs(10), self.mac.request(&server, &Request::ClientGone)).await;
+            if matches!(answer, Ok(Ok(Reply::Hidden))) {
+                return;
+            }
+        }
+        warn!(account = session.account, "the desktop isn't locked after its client left");
     }
 
     /// The last client of a desktop is gone since `ended`. If the login never got to the desktop, nothing locks it.
@@ -483,7 +507,7 @@ impl<M: Mac + 'static> Turns<M> {
         // Not a part of the session: a login ends that, and the card has to stay a little longer.
         let (turns, turn, person, there) = (Rc::clone(self), turn.clone(), person.clone(), Rc::downgrade(&client));
         let card = tokio::task::spawn_local(async move { unlock::open(&turns.mac, &turn, &person, ahead, there).await });
-        Passed { turns: Rc::clone(self), login, desktop, claim_time: CLAIM_TIME, card, unlocks: None, _client: client }
+        Passed { turns: Rc::clone(self), login, desktop, ahead, claim_time: CLAIM_TIME, card, unlocks: None, _client: client }
     }
 
     /// Starts to log `person` in at the login window with their card, or to unlock their desktop, for a client that
@@ -744,7 +768,7 @@ impl<M: Mac + 'static> Turns<M> {
                 in_use = self.in_use(&self.mac.login_window()).await;
             }
         }
-        let (Some(server), Some(in_use)) = (server, in_use) else {
+        let (Some(server), Some(mut in_use)) = (server, in_use) else {
             warn!(account, "can't ask the person at the Mac: the account's server doesn't answer");
             let message = l(
                 format!("{name} 正在使用这台 Mac，而且现在无法询问对方。请稍后再试。"),
@@ -768,6 +792,8 @@ impl<M: Mac + 'static> Turns<M> {
             tokio::select! {
                 () = self.changes(person, turn) => return None,
                 button = room.chosen() => if button != 0 { return Some(End::Leave) },
+                // They left meanwhile, so nobody has to be asked.
+                () = self.until_locked(&server) => in_use = false,
                 () = sleep(Duration::from_secs(120)) => return Some(End::Leave),
             }
         }
@@ -807,6 +833,10 @@ impl<M: Mac + 'static> Turns<M> {
             }
         }
         self.release(id);
+        // Their server ended while it asked, and locked the desktop.
+        if answer.is_err() && timeout(Duration::from_secs(10), self.until_locked(&server)).await.is_ok() {
+            return None;
+        }
         let message = match answer {
             Ok(Reply::Declined) => l(
                 format!("{name} 选择继续使用这台 Mac。请稍后再试。"),
@@ -818,6 +848,12 @@ impl<M: Mac + 'static> Turns<M> {
             ),
         };
         self.notice(room, message).await
+    }
+
+    async fn until_locked(&self, server: &Destination) {
+        while self.in_use(server).await != Some(false) {
+            sleep(POLL).await;
+        }
     }
 
     /// The last page. It goes away by itself, so that nobody's client stays connected to it.
@@ -975,6 +1011,11 @@ mod tests {
                 }
                 return Ok(Reply::Failed);
             }
+            if *request == Request::ClientGone {
+                anyhow::ensure!(self.0.desktop.get(), "macOS doesn't lock that");
+                self.0.locked.set(true);
+                return Ok(Reply::Hidden);
+            }
             self.0.requests.borrow_mut().push((to.uid, request.clone()));
             sleep(Duration::from_millis(100)).await;
             let Some(answer) = self.0.answer.get() else { std::future::pending().await };
@@ -1063,6 +1104,40 @@ mod tests {
         let (end, titles) = bob_waits(&Turns::new(mac), &[]).await;
         assert_eq!(end, End::Reconnect);
         assert!(!titles.contains(&"Another person is using this Mac".to_owned()), "{titles:?}");
+    }
+
+    /// Alice's server doesn't notice that her client is gone.
+    #[tokio::test(start_paused = true)]
+    async fn a_desktop_is_locked_when_its_client_leaves() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let mac = mac();
+                let turns = Turns::new(mac.clone());
+                let session = turns.passed(&Turn::Own, &alice());
+                sleep(Duration::from_secs(60)).await;
+                let leaves = async {
+                    sleep(Duration::from_secs(5)).await;
+                    assert!(!mac.0.locked.get());
+                    drop(session);
+                    sleep(Duration::from_secs(1)).await;
+                    assert!(mac.0.locked.get());
+                };
+                // Bob sees the page and doesn't choose anything. It goes on by itself then.
+                let ((end, titles), ()) = tokio::join!(bob_waits(&turns, &[]), leaves);
+                assert_eq!(titles[0], "Another person is using this Mac");
+                assert_eq!(end, End::Reconnect);
+                // A client that comes back at once keeps its desktop.
+                *mac.0.screen.borrow_mut() = person(501, "alice");
+                mac.0.locked.set(false);
+                let first = turns.passed(&Turn::Own, &alice());
+                sleep(Duration::from_secs(1)).await;
+                drop(first);
+                sleep(POLL / 2).await;
+                let _second = turns.passed(&Turn::Own, &alice());
+                sleep(Duration::from_secs(60)).await;
+                assert!(!mac.0.locked.get());
+            })
+            .await;
     }
 
     #[tokio::test(start_paused = true)]

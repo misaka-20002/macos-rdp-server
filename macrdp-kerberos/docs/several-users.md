@@ -54,7 +54,8 @@ client ── TLS, Kerberos ──> macrdp --front-door ──┬── session.
 ## Privacy
 
 - When a session ends, for whatever reason, that person's desktop is locked, and their programs go on running. This
-  can't be turned off. If macOS doesn't lock, the Mac goes to its login window instead.
+  can't be turned off. If macOS doesn't lock, the Mac goes to its login window instead. The front door also asks for the lock, in
+  case the account's server is stuck.
 - A desktop behind the login window opens only with its account's password, so it isn't locked as well. If the Mac
   can't switch to its login window, the desktop is locked and the other person is refused.
 - A desktop that someone opened at the login window from a client is locked if no client comes for it in a minute, or

@@ -33,6 +33,8 @@ pub enum Request {
     TakeOver { name: String },
     /// Lock the desktop, unless a client has it.
     Lock,
+    /// The client that was passed on is gone. Lock the desktop, even if the server hasn't noticed yet.
+    ClientGone,
     /// Whether the client is at a locked desktop, or at the login window.
     Locked,
     /// Type the PIN of the card in the reader there.
@@ -115,6 +117,10 @@ pub trait Desktop: Send + Sync + 'static {
     fn ask(&self, name: &str, withdrawn: &AtomicBool) -> Option<bool>;
     fn show_login_window(&self) -> bool;
     fn lock(&self) -> bool;
+    /// Locks the desktop of a client that is gone.
+    fn client_gone(&self) -> bool {
+        self.lock()
+    }
     /// Types the PIN and Return.
     fn type_pin(&self, pin: &str) -> bool;
     /// Tells this desktop's client that another person took over.
@@ -127,6 +133,10 @@ fn answer(desktop: &impl Desktop, request: &Request, withdrawn: &AtomicBool) -> 
         Request::Ping => Reply::Ready { in_use: !desktop.locked() },
         Request::Lock if desktop.has_client() => Reply::Failed,
         Request::Lock => match desktop.locked() || !desktop.on_screen() || desktop.lock() {
+            true => Reply::Hidden,
+            false => Reply::Failed,
+        },
+        Request::ClientGone => match desktop.locked() || !desktop.on_screen() || desktop.client_gone() {
             true => Reply::Hidden,
             false => Reply::Failed,
         },
@@ -252,7 +262,8 @@ async fn serve_one(stream: UnixStream, desktop: Arc<impl Desktop>, one_at_a_time
     let mut stream = BufReader::new(stream);
     let request: Request = tokio::time::timeout(READ_TIMEOUT, read_line(&mut stream)).await.context("no request")??;
     let _turn = match request {
-        Request::Ping | Request::Locked => None,
+        // A question that is open must not hold up the lock.
+        Request::Ping | Request::Locked | Request::ClientGone => None,
         _ => Some(one_at_a_time.lock().await),
     };
     if let Request::Unlock { ahead: true, .. } = request {
@@ -326,6 +337,10 @@ impl Desktop for ThisDesktop {
 
     fn lock(&self) -> bool {
         crate::session_lock::hide()
+    }
+
+    fn client_gone(&self) -> bool {
+        crate::session_lock::client_gone()
     }
 
     fn type_pin(&self, pin: &str) -> bool {
@@ -436,7 +451,9 @@ mod dialog {
                 break Some(response & RESPONSE_MASK == ALTERNATE);
             }
             let gone = withdrawn.load(Ordering::Relaxed);
-            if gone || Instant::now() >= deadline {
+            // Behind the lock screen nobody can answer.
+            let locked = crate::virtual_display::screen_is_locked() == Some(true);
+            if gone || locked || Instant::now() >= deadline {
                 // SAFETY: as above.
                 unsafe { CFUserNotificationCancel(alert) };
                 break (!gone).then_some(true);
