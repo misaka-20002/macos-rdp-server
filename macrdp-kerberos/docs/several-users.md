@@ -40,8 +40,8 @@ command again after an update of the app or to change the list. `front-door.sh o
 
 - The person must be logged in to the Mac already. A client whose account has no server running is disconnected after
   the logon.
-- Tried on macOS 27: a desktop that isn't on the Mac's own screen can be captured. Whether it can be controlled is
-  still being tested. Several people can work at the same time only if it can.
+- Tried on macOS 27: a desktop that isn't on the Mac's own screen can be captured and gets the client's clicks, while
+  another person uses the desktop on the screen. The keyboard, clipboard and sound there are still to be tried.
 - Such a desktop has one display, with the size that macOS gave it. It can't get a virtual display of its own or a
   virtual touch screen (touch acts as the mouse), because macOS gives those to the desktop on the screen.
 - Kerberos only, and no UDP.
