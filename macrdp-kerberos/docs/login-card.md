@@ -12,10 +12,11 @@ supports without another driver, in the virtual reader of [smart-card redirectio
    desktop. If the PIN didn't arrive whole, it is typed once more.
 4. The card goes out after some seconds.
 
-If something fails, within about 15 seconds the client is at the login window or the lock screen as before, and the password works.
+If something fails, within about 15 seconds the client is at the login window or the lock screen as before, and the
+password works.
 
-**State:** on macOS 27.3.1 it unlocks a desktop in about 3.5 seconds, and logs in at the login window in about 4. Keeping the client waiting
-until then is new and not tried on a Mac yet.
+**State:** on macOS 27.3.1 it unlocks a desktop in about 3.5 seconds. From the login window, the Remote Desktop client of
+Windows shows the desktop about 10 seconds after it connects, without connecting again.
 
 ## Turning it on
 
