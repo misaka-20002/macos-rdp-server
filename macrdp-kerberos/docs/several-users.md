@@ -40,7 +40,9 @@ command again after an update of the app or to change the list. `front-door.sh o
 
 - The person must be logged in to the Mac already. A client whose account has no server running is disconnected after
   the logon.
-- Whether macOS lets a server capture and control a session that isn't on the Mac's own screen is still to be tested.
-  Several people can work at the same time only if it does.
+- Tried on macOS 27: a desktop that isn't on the Mac's own screen can be captured. Whether it can be controlled is
+  still being tested. Several people can work at the same time only if it can.
+- Such a desktop has one display, with the size that macOS gave it. It can't get a virtual display of its own or a
+  virtual touch screen (touch acts as the mouse), because macOS gives those to the desktop on the screen.
 - Kerberos only, and no UDP.
 - It can't be used together with the managed setting `AllowedUser`, which allows one person.

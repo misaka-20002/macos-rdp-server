@@ -105,11 +105,15 @@ mod macos {
     unsafe impl Sync for Device {}
 
     impl Device {
-        /// `received` gets the reports that macOS sends to the device. `None` when macOS refuses.
+        /// `received` gets the reports that macOS sends to the device. `None` when macOS refuses,
+        /// and off the Mac's screen, where the device would act on another person's desktop.
         pub fn new(
             description: &Description<'_>,
             received: impl Fn(&[u8]) + Send + 'static,
         ) -> Option<Self> {
+            if !crate::console::on_console() {
+                return None;
+            }
             let number = |n: i32| CFNumber::from(n).as_CFType();
             let string = |s: &str| CFString::new(s).as_CFType();
             let descriptor = CFData::from_buffer(description.report_descriptor).as_CFType();
@@ -169,6 +173,9 @@ mod macos {
         }
 
         pub fn send(&self, report: &[u8]) {
+            if !crate::console::on_console() {
+                return;
+            }
             // SAFETY: the device lives until `drop`, and copies the report.
             let status = unsafe {
                 IOHIDUserDeviceHandleReportWithTimeStamp(

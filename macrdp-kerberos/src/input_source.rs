@@ -32,7 +32,7 @@ mod macos {
     use core_foundation::dictionary::CFDictionary;
     use core_foundation::runloop::{kCFRunLoopDefaultMode, CFRunLoop};
     use core_foundation::string::{CFString, CFStringRef};
-    use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation, CGEventType};
+    use core_graphics::event::{CGEvent, CGEventFlags, CGEventType};
     use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 
     use crate::keyboard_layout::tis_lock;
@@ -113,7 +113,7 @@ mod macos {
                 if modifier {
                     ev.set_type(CGEventType::FlagsChanged);
                 }
-                ev.post(CGEventTapLocation::HID);
+                ev.post(crate::console::event_tap());
             }
         };
         let ctrl = CGEventFlags::CGEventFlagControl;

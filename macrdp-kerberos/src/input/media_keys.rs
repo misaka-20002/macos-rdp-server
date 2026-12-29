@@ -44,7 +44,6 @@ pub(crate) fn post(key: u8, down: bool) {
 
     const SYSTEM_DEFINED: usize = 14; // NSEventTypeSystemDefined
     const AUX_CONTROL_BUTTONS: i16 = 8; // NX_SUBTYPE_AUX_CONTROL_BUTTONS
-    const HID_TAP: u32 = 0; // kCGHIDEventTap
     let state: usize = if down { 0xA00 } else { 0xB00 };
     // SAFETY: the arguments have the types that the methods take. Both objects
     // belong to the caller's autorelease pool, which outlives this call.
@@ -66,7 +65,7 @@ pub(crate) fn post(key: u8, down: bool) {
         }
         let event: *mut CGEvent = msg_send![event, CGEvent];
         if !event.is_null() {
-            CGEventPost(HID_TAP, event);
+            CGEventPost(crate::console::event_tap() as u32, event);
         }
     }
 }

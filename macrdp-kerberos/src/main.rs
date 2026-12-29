@@ -30,6 +30,7 @@ mod config_bool;
 mod conn_hooks;
 #[cfg(test)]
 mod conn_test;
+mod console;
 mod control;
 #[cfg(target_os = "macos")]
 mod core_audio;
@@ -2120,7 +2121,7 @@ fn alert_auto_unlock_gave_up() {}
 ///    make the field accept a submit.
 #[cfg(target_os = "macos")]
 fn attempt_auto_unlock(password: &str) -> AutoUnlockOutcome {
-    use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation, CGEventType};
+    use core_graphics::event::{CGEvent, CGEventFlags, CGEventType};
     use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 
     // `CGEventSourceFlagsState` isn't wrapped by the `core-graphics` crate,
@@ -2237,7 +2238,7 @@ fn attempt_auto_unlock(password: &str) -> AutoUnlockOutcome {
             if let Ok(ev) = CGEvent::new_keyboard_event(src.clone(), VK_SHIFT, true) {
                 ev.set_flags(flags);
                 ev.set_type(CGEventType::FlagsChanged);
-                ev.post(CGEventTapLocation::HID);
+                ev.post(crate::console::event_tap());
             }
         }
     };
@@ -2252,10 +2253,10 @@ fn attempt_auto_unlock(password: &str) -> AutoUnlockOutcome {
     const VK_DELETE: u16 = 0x33;
     for _ in 0..(plan.len() + 4).min(64) {
         if let Ok(down) = CGEvent::new_keyboard_event(source.clone(), VK_DELETE, true) {
-            down.post(CGEventTapLocation::HID);
+            down.post(crate::console::event_tap());
         }
         if let Ok(up) = CGEvent::new_keyboard_event(source.clone(), VK_DELETE, false) {
-            up.post(CGEventTapLocation::HID);
+            up.post(crate::console::event_tap());
         }
         std::thread::sleep(std::time::Duration::from_millis(8));
     }
@@ -2293,11 +2294,11 @@ fn attempt_auto_unlock(password: &str) -> AutoUnlockOutcome {
         let flags = flags_for(shift, option);
         if let Ok(down) = CGEvent::new_keyboard_event(source.clone(), *vk, true) {
             down.set_flags(flags);
-            down.post(CGEventTapLocation::HID);
+            down.post(crate::console::event_tap());
         }
         if let Ok(up) = CGEvent::new_keyboard_event(source.clone(), *vk, false) {
             up.set_flags(flags);
-            up.post(CGEventTapLocation::HID);
+            up.post(crate::console::event_tap());
         }
         // Inter-key gap so the field processes each keystroke in order and
         // two identical adjacent characters aren't coalesced into one.
@@ -2351,10 +2352,10 @@ fn attempt_auto_unlock(password: &str) -> AutoUnlockOutcome {
             return AutoUnlockOutcome::BudgetExhausted;
         }
         if let Ok(down) = CGEvent::new_keyboard_event(source.clone(), VK_RETURN, true) {
-            down.post(CGEventTapLocation::HID);
+            down.post(crate::console::event_tap());
         }
         if let Ok(up) = CGEvent::new_keyboard_event(source.clone(), VK_RETURN, false) {
-            up.post(CGEventTapLocation::HID);
+            up.post(crate::console::event_tap());
         }
         let deadline = std::time::Instant::now() + RETURN_ATTEMPT_BUDGET;
         loop {
@@ -3709,6 +3710,28 @@ fn config_value(raw: &str) -> String {
     raw.to_string()
 }
 
+/// Off the Mac's screen a session has one display, which macOS gave it. A new virtual display would
+/// go to the desktop on the screen, so the options that need one are dropped (`console.rs`).
+fn use_own_display(args: &mut Args) {
+    info!("this session isn't on the Mac's screen: using the display that macOS gave it");
+    args.hidpi |= args.virtual_display_hidpi.take().is_some();
+    if std::mem::take(&mut args.virtual_display) {
+        (args.width, args.height) = (None, None);
+    }
+    for option in [
+        &mut args.multi_monitor,
+        &mut args.make_primary,
+        &mut args.detach_primary,
+        &mut args.capture_primary,
+        &mut args.shield_primary,
+        &mut args.restore_windows_on_disconnect,
+        &mut args.main_display_while_connected,
+        &mut args.blank_mac_while_connected,
+    ] {
+        *option = false;
+    }
+}
+
 /// Warnings for deprecated flags in `argv` (`--flag` or `--flag=value`).
 fn deprecated_flag_notes(argv: &[String], deprecated: &[(&str, &str)]) -> Vec<String> {
     let mut notes = Vec::new();
@@ -3899,6 +3922,9 @@ async fn async_main() -> Result<()> {
         }
     }
 
+    if !console::on_console() {
+        use_own_display(&mut args);
+    }
     if args.multi_monitor {
         let conflict = if !args.virtual_display {
             Some("needs --virtual-display")
@@ -5572,6 +5598,28 @@ mod lock_on_disconnect_tests {
         let args = super::Args::try_parse_from(["macrdp", "--lock-on-disconnect"]);
         assert!(args.is_ok());
         assert!(args.unwrap().lock_on_disconnect);
+    }
+}
+
+#[cfg(test)]
+mod own_display_tests {
+    use clap::Parser;
+
+    #[test]
+    fn off_the_screen_nothing_that_needs_a_virtual_display_is_left() {
+        let mut args = super::Args::try_parse_from([
+            "macrdp",
+            "--virtual-display",
+            "--width=1920",
+            "--height=1080",
+            "--virtual-display-hidpi=fit",
+            "--main-display-while-connected",
+        ])
+        .unwrap();
+        super::use_own_display(&mut args);
+        assert!(!args.virtual_display && !args.main_display_while_connected);
+        assert!(args.hidpi && args.virtual_display_hidpi.is_none());
+        assert_eq!((args.width, args.height), (None, None));
     }
 }
 
