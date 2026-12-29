@@ -15,6 +15,10 @@ use crate::audio_driver::Connection;
 /// See `createSpeaker` in `MicrophoneDriver.cpp`.
 const UID: &str = "macrdp-speaker";
 
+/// `kIOReturnUnsupported`, what a driver from before the speaker answers. macOS
+/// keeps an updated driver's old version running while Core Audio uses it.
+const UNSUPPORTED: i32 = 0xE000_02C7_u32 as i32;
+
 pub struct Speaker(Connection);
 
 impl Speaker {
@@ -23,7 +27,11 @@ impl Speaker {
     pub fn open() -> Option<Self> {
         let connection = Connection::open()?;
         if let Err(status) = connection.show_speaker() {
-            warn!(status, "speaker: the driver doesn't show it");
+            if status == UNSUPPORTED {
+                warn!("speaker: macOS still runs an older audio driver; restart this Mac");
+            } else {
+                warn!(status, "speaker: the driver doesn't show it");
+            }
             return None;
         }
         let end = Instant::now() + Duration::from_secs(3);

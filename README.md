@@ -134,7 +134,7 @@ Sound is as in a Windows session (`--remote-speaker`): while a client takes it, 
 Audio". The Mac's own speakers are silent, and the Mac's volume and mute are those of the session. Afterwards macOS goes back
 to the output from before. An app that is set to a certain output device keeps it, and isn't heard on the client. The
 speaker is in the microphone's driver, so without that, as in the downloadable app, the client gets the sound and the Mac's
-speakers play too.
+speakers play too. After an update of the driver macOS can keep the old one running until the Mac restarts.
 
 With `--enable-printer-redirection` ("Printers" in the settings) the client's printers are in the Mac's print dialog
 while it is connected (`redirectprinters:i:1` in the `.rdp` file). It is off by default, and the Mac user has to be an
