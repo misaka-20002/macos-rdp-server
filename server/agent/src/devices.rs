@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use ironrdp_cliprdr::backend::{CliprdrBackend, CliprdrBackendFactory as _};
 use ironrdp_server::{ServerEvent, ServerEventSender as _};
 use link::clipboard::Message;
+use link::drive::Refusal;
 use link::FromAgent;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::{channel, unbounded_channel};
@@ -16,6 +17,7 @@ use agent::serve::Outgoing;
 
 use crate::audio::Tap;
 use crate::clipboard::MacCliprdr;
+use crate::drives::Drives;
 
 /// Something that goes wrong in one device must not end the others.
 fn alone<T>(what: &str, work: impl FnOnce() -> T) -> Option<T> {
@@ -96,14 +98,17 @@ impl Clipboard {
 pub struct Devices {
     clipboard: Option<Clipboard>,
     sound: Option<Tap>,
+    drives: Option<Drives>,
 }
 
 impl Devices {
-    /// The login window has no clipboard.
+    /// The login window has no clipboard and no drives.
     pub fn new(login_window: bool) -> Self {
         let clipboard = if login_window { None } else { alone("clipboard", Clipboard::new) };
         let clipboard = clipboard.and_then(|made| made.inspect_err(|error| warn!(%error, "no clipboard")).ok());
-        Self { clipboard, sound: None }
+        let drives = if login_window { None } else { alone("drives", Drives::new) };
+        let drives = drives.and_then(|made| made.inspect_err(|error| warn!(%error, "no drives")).ok());
+        Self { clipboard, sound: None, drives }
     }
 
     pub fn clipboard(&mut self, message: Message, bytes: Vec<u8>, permit: u32, to: &Outgoing) {
@@ -116,6 +121,26 @@ impl Devices {
     fn clipboard_fails(&mut self) {
         // Its threads may hang, and dropping them waits.
         std::mem::forget(self.clipboard.take());
+    }
+
+    /// `list` says which ones the client has.
+    pub fn drives(&mut self, list: &[u8], permit: u32, to: &Outgoing) {
+        let Some(drives) = &mut self.drives else { return };
+        let Ok(list) = serde_json::from_slice(list) else { return };
+        if alone("drives", || drives.client_has(list, permit, to)).is_none() {
+            self.drives_fail();
+        }
+    }
+
+    pub fn worked(&mut self, ask: u32, refused: Option<Refusal>, bytes: Vec<u8>) {
+        if let Some(drives) = &self.drives {
+            drives.answer(ask, refused.map_or(Ok(bytes), Err));
+        }
+    }
+
+    fn drives_fail(&mut self) {
+        // As above.
+        std::mem::forget(self.drives.take());
     }
 
     /// The Mac's sound goes to the client from now on. `display` is the one that is shown.
@@ -138,6 +163,11 @@ impl Devices {
     /// The desktop isn't shown any more.
     pub fn client_goes(&mut self) {
         self.sound = None;
+        if let Some(drives) = &mut self.drives {
+            if alone("drives", || drives.client_goes()).is_none() {
+                self.drives_fail();
+            }
+        }
         let Some(clipboard) = &mut self.clipboard else { return };
         if alone("clipboard", || clipboard.client_goes()).is_none() {
             self.clipboard_fails();

@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use ironrdp_server::{DirEntry as RdpEntry, RdpdrHandle, RdpdrStatus};
+use super::{nfs_status, DirEntry as RdpEntry, RdpdrHandle};
 use nfsserve::nfs::{
     fattr3, fileid3, filename3, ftype3, nfs_fh3, nfspath3, nfsstat3, nfsstring, nfstime3, sattr3,
     set_size3,
@@ -302,8 +302,7 @@ fn join_remote(dir: &str, name: &str) -> String {
 /// thing ("you don't have permission") instead of a generic I/O error. These are
 /// routine client-side outcomes, so they log at debug, not warn.
 fn nfs_err(context: &str, e: &anyhow::Error) -> nfsstat3 {
-    let status = e.downcast_ref::<RdpdrStatus>().map(|s| s.status);
-    let mapped = super::ntstatus_to_nfsstat3(status);
+    let mapped = nfs_status(e);
     debug!(error = %e, "rdpdr nfs: {context}");
     mapped
 }

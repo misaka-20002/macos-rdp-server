@@ -71,12 +71,20 @@ pub(crate) fn ntstatus_to_nfsstat3(status: Option<NtStatus>) -> nfsstat3 {
     }
 }
 
+/// For the drives' volumes: the closest NFS status of an error from a [`RdpdrHandle`].
+#[cfg(target_os = "macos")]
+fn nfs_status(error: &anyhow::Error) -> nfsstat3 {
+    ntstatus_to_nfsstat3(error.downcast_ref::<RdpdrStatus>().map(|s| s.status))
+}
+
 #[cfg(target_os = "macos")]
 use std::collections::HashMap;
 
 #[cfg(target_os = "macos")]
 use ironrdp_rdpdr::pdu::efs::DeviceType;
 use ironrdp_rdpdr::pdu::efs::NtStatus;
+#[cfg(target_os = "macos")]
+use ironrdp_server::{DirEntry, RdpdrStatus};
 use ironrdp_server::{
     AnnouncedDevice, RdpdrBackendFactory, RdpdrDriveServerFactory, RdpdrHandle, RdpdrServerHandler,
     ServerEvent, ServerEventSender,

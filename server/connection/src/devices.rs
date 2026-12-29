@@ -5,12 +5,14 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use ironrdp_server::{AudioWave, ServerEvent};
+use ironrdp_server::{AudioWave, RdpdrHandle, ServerEvent};
 use link::clipboard::Message;
+use link::drive::Drive;
 use link::{FromAgent, ToAgent};
 use tokio::sync::mpsc::{Sender, UnboundedSender};
 
 use crate::clipboard::Clipboard;
+use crate::drives::Drives;
 use crate::sound::Sound;
 
 /// The way to an agent, with the bytes that belong to a message.
@@ -23,6 +25,7 @@ pub enum Event {
     HasSound(Sender<AudioWave>),
     /// Is set while the client's window is minimized.
     Minimized(Arc<AtomicBool>),
+    HasDrives(RdpdrHandle, Vec<Drive>),
 }
 
 #[derive(Default)]
@@ -31,6 +34,7 @@ pub struct Devices {
     desktop: Option<Agent>,
     clipboard: Clipboard,
     sound: Sound,
+    drives: Drives,
 }
 
 impl Devices {
@@ -40,6 +44,7 @@ impl Devices {
             Event::Clipboard(message, bytes) => self.clipboard.client_says(message, bytes, self.desktop.as_ref()),
             Event::HasSound(client) => self.sound.opens(client, self.desktop.as_ref()),
             Event::Minimized(minimized) => self.sound.minimized = Some(minimized),
+            Event::HasDrives(client, drives) => self.drives.opens(client, drives, self.desktop.as_ref()),
         }
     }
 
@@ -48,6 +53,7 @@ impl Devices {
         if self.desktop.is_none() {
             self.clipboard.desktop_comes(agent);
             self.sound.desktop_comes(agent);
+            self.drives.desktop_comes(agent);
             self.desktop = Some(agent.clone());
         }
     }
@@ -60,12 +66,13 @@ impl Devices {
 
     /// From the desktop that has them.
     pub fn desktop_says(&mut self, message: &FromAgent, bytes: &[u8]) {
-        if self.desktop.is_none() {
-            return;
-        }
+        let Some(desktop) = &self.desktop else { return };
         match message {
             FromAgent::Clipboard { message, .. } => self.clipboard.desktop_says(message.clone(), bytes.to_vec()),
             FromAgent::Sound { .. } => self.sound.plays(bytes),
+            FromAgent::Work { ask, drive, work, .. } => {
+                self.drives.desktop_asks(*ask, *drive, work.clone(), bytes.to_vec(), desktop);
+            }
             _ => {}
         }
     }

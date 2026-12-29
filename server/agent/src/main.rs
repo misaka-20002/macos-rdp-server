@@ -68,6 +68,8 @@ mod cursor;
 #[cfg(target_os = "macos")]
 mod devices;
 #[cfg(target_os = "macos")]
+mod drives;
+#[cfg(target_os = "macos")]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/file_promise.rs"]
 mod file_promise;

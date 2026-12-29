@@ -222,7 +222,9 @@ impl<C: Client> Stage<C> {
                 warn!(uid, reason, "the desktop can't be shown");
                 return Some(desktop.permit);
             }
-            FromAgent::Sound { permit } | FromAgent::Clipboard { permit, .. } if permit == desktop.permit => {
+            FromAgent::Sound { permit } | FromAgent::Clipboard { permit, .. } | FromAgent::Work { permit, .. }
+                if permit == desktop.permit =>
+            {
                 self.devices.borrow_mut().desktop_says(message, bytes);
             }
             // Of a desktop that the client may not see any more.

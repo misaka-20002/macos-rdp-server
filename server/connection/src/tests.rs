@@ -18,12 +18,17 @@ use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_dvc::DrdynvcClient;
 use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler as ClientHandler, Surface};
 use ironrdp_egfx::decode::{DecodedFrame, DecoderResult, H264Decoder};
+use ironrdp_pdu::PduResult;
+use ironrdp_rdpdr::pdu::efs::{self, CreateOptions, DeviceIoResponse, NtStatus, ServerDriveIoRequest};
+use ironrdp_rdpdr::pdu::{esc, RdpdrPdu};
+use ironrdp_rdpdr::{Rdpdr, RdpdrBackend};
 use ironrdp_rdpsnd::client::{Rdpsnd, RdpsndClientHandler};
 use ironrdp_rdpsnd::pdu::{AudioFormat, PitchPdu, VolumePdu, WaveFormat};
 use ironrdp_tokio::{FramedWrite as _, TokioFramed};
 use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
 use link::clipboard::{Format, Message};
 use link::control::Pin;
+use link::drive::{Drive, Work};
 use link::{FromAgent, ToAgent};
 use manager::turns::{Facts, Person, Screen, LOGIN_WINDOW};
 use tokio::net::UnixStream;
@@ -50,6 +55,51 @@ enum Shown {
     /// Whose desktop it was pasted or came from.
     Pasted(u8),
     Heard(u8),
+    /// The desktop made this folder in the client's drive.
+    Folder(String),
+}
+
+/// The client's drive. Every file in it has the client's name in it.
+#[derive(Debug)]
+struct Holds(UnboundedSender<Shown>, String);
+
+ironrdp_core::impl_as_any!(Holds);
+
+impl RdpdrBackend for Holds {
+    fn handle_server_device_announce_response(&mut self, _: efs::ServerDeviceAnnounceResponse) -> PduResult<()> {
+        Ok(())
+    }
+    fn handle_scard_call(
+        &mut self,
+        _: efs::DeviceControlRequest<esc::ScardIoCtlCode>,
+        _: esc::ScardCall,
+    ) -> PduResult<Vec<ironrdp_svc::SvcMessage>> {
+        unreachable!("no smart card here")
+    }
+    fn handle_drive_io_request(&mut self, request: ServerDriveIoRequest) -> PduResult<Vec<ironrdp_svc::SvcMessage>> {
+        let reply = |request| DeviceIoResponse::new(request, NtStatus::SUCCESS);
+        let answer = match request {
+            ServerDriveIoRequest::ServerCreateDriveRequest(create) => {
+                if create.create_options.contains(CreateOptions::FILE_DIRECTORY_FILE) {
+                    let _ = self.0.send(Shown::Folder(create.path));
+                }
+                RdpdrPdu::DeviceCreateResponse(efs::DeviceCreateResponse {
+                    device_io_reply: reply(create.device_io_request),
+                    file_id: 1,
+                    information: efs::Information::FILE_OPENED,
+                })
+            }
+            ServerDriveIoRequest::DeviceReadRequest(read) => RdpdrPdu::DeviceReadResponse(efs::DeviceReadResponse {
+                device_io_reply: reply(read.device_io_request),
+                read_data: self.1.clone().into_bytes(),
+            }),
+            ServerDriveIoRequest::DeviceCloseRequest(close) => {
+                RdpdrPdu::DeviceCloseResponse(efs::DeviceCloseResponse { device_io_response: reply(close.device_io_request) })
+            }
+            other => panic!("not asked for: {other:?}"),
+        };
+        Ok(vec![answer.into()])
+    }
 }
 
 #[derive(Debug)]
@@ -217,11 +267,14 @@ async fn client(
         let _ = to.send((message, bytes));
     })));
     let pasted = shown.clone();
+    let drive = Rdpdr::new(Box::new(Holds(shown.clone(), name.into())), name.into())
+        .with_drives(Some(vec![(7, name.into())]));
     let gfx = GraphicsPipelineClient::new(Box::new(Watches(shown)), Some(Box::new(Gray)));
     let mut connector = ClientConnector::new(config(name), (Ipv4Addr::LOCALHOST, 0).into())
         .with_static_channel(DrdynvcClient::new().with_dynamic_channel(gfx).with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new()))))
         .with_static_channel(channel)
-        .with_static_channel(sound);
+        .with_static_channel(sound)
+        .with_static_channel(drive);
     let mut framed = TokioFramed::new(TcpStream::connect(address).await?);
     let upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector).await?;
     let mut tls = rustls::ClientConfig::builder()
@@ -476,7 +529,20 @@ impl Desktop for FakeDesktop {
                 };
                 (FromAgent::Clipboard { permit, message }, bytes)
             }
-            _ => panic!("not a device"),
+            // It reads a file of its own person, and makes a folder then.
+            ToAgent::Drives => {
+                let name = person(self.uid).name;
+                assert_eq!(serde_json::from_slice::<Vec<Drive>>(&bytes).unwrap(), [Drive { id: 7, name }]);
+                let work = Work::Read { file: "\\file".into(), position: 0, length: 100 };
+                (FromAgent::Work { permit, ask: 0, drive: 7, work }, vec![])
+            }
+            ToAgent::Worked { ask: 0, refused: None } => {
+                assert_eq!(bytes, person(self.uid).name.as_bytes());
+                let work = Work::CreateFolder { folder: format!("\\{}", self.uid) };
+                (FromAgent::Work { permit, ask: 1, drive: 7, work }, vec![])
+            }
+            ToAgent::Worked { ask: 1, refused: None } => return,
+            other => panic!("not expected: {other:?}"),
         };
         let _ = to.send((answer, bytes));
     }
@@ -495,14 +561,14 @@ impl Someone {
         Self { shown, keys, client: tokio::task::spawn_local(client(name, address, to, pressed)) }
     }
 
-    /// Presses Return on every page until the desktop is there, with its clipboard and its sound. Nobody else's may show
+    /// Presses Return on every page until the desktop is there, with its clipboard, sound and drive. Nobody else's may show
     /// on the way.
     async fn gets_to(&mut self, uid: u32, mac: &TheMac) {
         let mut presses = tokio::time::interval(Duration::from_millis(50));
         let end = tokio::time::sleep(Duration::from_secs(8));
         tokio::pin!(end);
-        let (mut there, mut pasted, mut heard) = (false, false, false);
-        while !(there && pasted && heard) {
+        let (mut there, mut pasted, mut heard, mut made) = (false, false, false, false);
+        while !(there && pasted && heard && made) {
             tokio::select! {
                 shown = self.shown.recv() => match shown {
                     Some(Shown::Screen(now, _)) if now == u32::from(width(uid)) => {
@@ -516,6 +582,10 @@ impl Someone {
                     Some(Shown::Heard(from)) => {
                         assert_eq!(u32::from(from) + 500, uid);
                         heard = true;
+                    }
+                    Some(Shown::Folder(from)) => {
+                        assert_eq!(from, format!("\\{uid}"));
+                        made = true;
                     }
                     Some(Shown::Screen(now, _)) => assert_eq!(now, u32::from(PAGE.0), "not a page"),
                     Some(_) => {}
@@ -537,6 +607,7 @@ impl Someone {
             match shown {
                 Shown::Screen(now, _) => assert_eq!(now, u32::from(width(uid))),
                 Shown::Pasted(from) | Shown::Heard(from) => assert_eq!(u32::from(from) + 500, uid),
+                Shown::Folder(from) => assert_eq!(from, format!("\\{uid}")),
                 Shown::Surface(..) | Shown::Picture => {}
             }
         }
