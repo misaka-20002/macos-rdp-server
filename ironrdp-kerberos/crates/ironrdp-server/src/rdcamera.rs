@@ -42,6 +42,7 @@ use ironrdp_pdu::PduResult;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+use crate::optional::optional;
 use crate::{DynamicChannelFactory, ServerEvent, ServerEventSender};
 
 /// The MS-RDPECAM enumeration dynamic virtual channel name (MS-RDPECAM 1.5).
@@ -326,11 +327,14 @@ impl RdCameraChannelFactory {
 
 impl DynamicChannelFactory for RdCameraChannelFactory {
     fn attach(&self, channels: DrdynvcServer) -> DrdynvcServer {
-        let processor = self
-            .factory
-            .lock()
-            .expect("camera factory lock poisoned")
-            .build_processor();
+        let Some(processor) = optional("camera", || {
+            self.factory
+                .lock()
+                .expect("camera factory lock poisoned")
+                .build_processor()
+        }) else {
+            return channels;
+        };
         let factory = Arc::clone(&self.factory);
         let sink_source: SampleSinkSource = Arc::new(move || {
             factory

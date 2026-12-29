@@ -1294,7 +1294,12 @@ impl RdpdrDriveChannelFactory {
 
 impl StaticChannelFactory for RdpdrDriveChannelFactory {
     fn attach(&self, acceptor: &mut Acceptor) {
-        acceptor.attach_static_channel(build_rdpdr_drive(self.factory.as_ref(), self.sender.clone()));
+        let server = crate::optional::optional("drives", || {
+            build_rdpdr_drive(self.factory.as_ref(), self.sender.clone())
+        });
+        if let Some(server) = server {
+            acceptor.attach_static_channel(server);
+        }
     }
 }
 

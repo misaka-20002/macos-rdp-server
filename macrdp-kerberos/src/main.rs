@@ -127,7 +127,7 @@ use der::Decode;
 use ironrdp_pdu::rdp::capability_sets::{
     BitmapCodecs, Codec, CodecProperty, NsCodec, RemoteFxContainer,
 };
-use ironrdp_server::{Credentials, RdpServer};
+use ironrdp_server::{optional, Credentials, RdpServer};
 use rcgen::CertifiedKey;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::ServerConfig;
@@ -4984,42 +4984,54 @@ async fn async_main() -> Result<()> {
     )?
     .with_active_monitors(active_monitors.clone());
     let release_handle = input_handler.release_handle();
+    // Each optional feature starts inside `optional`: one that fails is off, and the rest goes on.
     let touch_factory = args.touch.then(|| {
-        Box::new(touch::Touch(input_handler.touch_input()))
-            as Box<dyn ironrdp_server::RdpeiServerFactory>
+        optional("touch", || {
+            Box::new(touch::Touch(input_handler.touch_input()))
+                as Box<dyn ironrdp_server::RdpeiServerFactory>
+        })
     });
+    let touch_factory = touch_factory.flatten();
     // Not made at all with --no-clipboard: the Mac's login window has no clipboard to open.
-    let cliprdr = (!args.no_clipboard).then(|| -> Box<dyn ironrdp_server::CliprdrServerFactory> {
-        #[cfg(target_os = "macos")]
-        {
-            Box::new(clipboard::MacCliprdr::new(
-                !args.no_lazy_paste,
-                !args.no_rich_clipboard,
-            ))
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            Box::new(clipboard::MacCliprdr::new())
-        }
+    let cliprdr = (!args.no_clipboard).then(|| {
+        optional("clipboard", || -> Box<dyn ironrdp_server::CliprdrServerFactory> {
+            #[cfg(target_os = "macos")]
+            {
+                Box::new(clipboard::MacCliprdr::new(
+                    !args.no_lazy_paste,
+                    !args.no_rich_clipboard,
+                ))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Box::new(clipboard::MacCliprdr::new())
+            }
+        })
     });
+    let cliprdr = cliprdr.flatten();
     // The app's audio driver has the speaker and the microphone.
     let audio_driver = (args.remote_speaker || args.enable_microphone_redirection)
-        && system_extension::install(system_extension::Extension::Microphone);
+        && optional("audio driver", || {
+            system_extension::install(system_extension::Extension::Microphone)
+        })
+        .unwrap_or(false);
     let remote_speaker = args.remote_speaker && audio_driver;
     if args.remote_speaker && !remote_speaker {
         warn!("--remote-speaker: this program has no audio driver, so the Mac's speakers play too");
     }
-    let sound: Box<dyn ironrdp_server::SoundServerFactory> = Box::new(audio::MacRdpsnd::new(
-        Some(display_suppressed.clone()),
-        !args.no_mute_on_minimize,
-        args.enable_aac,
-        args.aac_bitrate,
-        // Bind audio to the same display the video captures so --detach-primary
-        // / --capture-primary (which disable/capture the physical panel) don't
-        // kill the audio stream's content source.
-        capture_display_id,
-        remote_speaker,
-    ));
+    let sound = optional("sound", || -> Box<dyn ironrdp_server::SoundServerFactory> {
+        Box::new(audio::MacRdpsnd::new(
+            Some(display_suppressed.clone()),
+            !args.no_mute_on_minimize,
+            args.enable_aac,
+            args.aac_bitrate,
+            // Bind audio to the same display the video captures so --detach-primary
+            // / --capture-primary (which disable/capture the physical panel) don't
+            // kill the audio stream's content source.
+            capture_display_id,
+            remote_speaker,
+        ))
+    });
 
     // with_hybrid advertises HYBRID | HYBRID_EX so clients run CredSSP/NLA
     // over TLS. ironrdp_acceptor's accept_credssp reads our set_credentials
@@ -5034,52 +5046,60 @@ async fn async_main() -> Result<()> {
     // Mac browse/read the client's redirected drive; smart-card redirection
     // (--enable-smartcard-redirection) lets macOS apps use the client's reader.
     // Printers too. All ride the one RDPDR channel, so attach the factory if any is on.
-    let rdpdr_factory: Option<Box<dyn ironrdp_server::RdpdrDriveServerFactory>> =
-        if args.enable_drive_redirection
-            || args.enable_smartcard_redirection
-            || args.enable_printer_redirection
-        {
-            Some(Box::new(rdpdr::MacRdpdr::new(
-                args.enable_drive_redirection,
-                args.enable_smartcard_redirection,
-                args.enable_printer_redirection,
-            )))
-        } else {
-            None
-        };
+    let rdpdr_factory = (args.enable_drive_redirection
+        || args.enable_smartcard_redirection
+        || args.enable_printer_redirection)
+        .then(|| {
+            optional("drives, smart cards and printers", || {
+                Box::new(rdpdr::MacRdpdr::new(
+                    args.enable_drive_redirection,
+                    args.enable_smartcard_redirection,
+                    args.enable_printer_redirection,
+                )) as Box<dyn ironrdp_server::RdpdrDriveServerFactory>
+            })
+        })
+        .flatten();
 
     // Server-direction USB redirection (--enable-usb-redirection, opt-in). Phase
     // 3.0 installs the observe-only URBDRC DVC processor (capability exchange +
     // device-announce logging). Ships inert when the flag is off.
-    let usb_factory: Option<Box<dyn ironrdp_server::UrbdrcServerFactory>> =
-        if args.enable_usb_redirection {
-            Some(Box::new(usb_redirect::MacUsb::new()))
-        } else {
-            None
-        };
+    let usb_factory = args
+        .enable_usb_redirection
+        .then(|| {
+            optional("USB devices", || {
+                Box::new(usb_redirect::MacUsb::new())
+                    as Box<dyn ironrdp_server::UrbdrcServerFactory>
+            })
+        })
+        .flatten();
 
     // Camera redirection (--enable-camera-redirection, opt-in) — Phase 0 protocol
     // gate. Installs the MS-RDPECAM enumeration processor that advertises
     // RDCamera_Device_Enumerator and logs the client's camera announcement. Ships
     // inert when the flag is off.
-    let camera_factory: Option<Box<dyn ironrdp_server::RdCameraServerFactory>> =
-        if args.enable_camera_redirection {
-            // Only our own app carries the extension; with macrdp's it is the controller's.
-            system_extension::install(system_extension::Extension::Camera);
-            Some(Box::new(camera::MacCamera::new()))
-        } else {
-            None
-        };
+    let camera_factory = args
+        .enable_camera_redirection
+        .then(|| {
+            optional("camera", || {
+                // Only our own app carries the extension; with macrdp's it is the controller's.
+                system_extension::install(system_extension::Extension::Camera);
+                Box::new(camera::MacCamera::new()) as Box<dyn ironrdp_server::RdCameraServerFactory>
+            })
+        })
+        .flatten();
 
     // MS-RDPEAI microphone / audio-input redirection (Phase-0 gate). The AUDIO_INPUT
     // DVC is advertised only when the flag is set; inert (byte-identical) when off.
-    let audin_factory: Option<Box<dyn ironrdp_server::AudinServerFactory>> =
-        if args.enable_microphone_redirection {
+    let audin_factory = args
+        .enable_microphone_redirection
+        .then(|| {
             // Only our own app carries the driver; macrdp's feeds the Core Audio plug-in.
-            Some(Box::new(audin::MacAudin::new(audio_driver)))
-        } else {
-            None
-        };
+            optional("microphone", || {
+                Box::new(audin::MacAudin::new(audio_driver))
+                    as Box<dyn ironrdp_server::AudinServerFactory>
+            })
+        })
+        .flatten();
 
     // The server's connection-lifecycle hooks, run in this order (the first
     // rejection stops the rest seeing the connection):
@@ -5129,7 +5149,10 @@ async fn async_main() -> Result<()> {
     }
     hooks.push(Box::new(display_awake::AwakeHook));
     // --webauthn: the Mac learns when a client with WebAuthn comes or goes.
-    let webauthn_bridge = args.webauthn.then(webauthn::Bridge::new);
+    let webauthn_bridge = args
+        .webauthn
+        .then(|| optional("WebAuthn", webauthn::Bridge::new))
+        .flatten();
     if let Some(bridge) = &webauthn_bridge {
         hooks.push(Box::new(webauthn::WebAuthnHook(bridge.clone())));
     }
@@ -5217,7 +5240,7 @@ async fn async_main() -> Result<()> {
         .with_input_handler(input_handler)
         .with_display_handler(display)
         .with_cliprdr_factory(cliprdr)
-        .with_sound_factory(Some(sound))
+        .with_sound_factory(sound)
         .with_rdpdr_drive_factory(rdpdr_factory)
         .with_urbdrc_factory(usb_factory)
         .with_camera_factory(camera_factory)

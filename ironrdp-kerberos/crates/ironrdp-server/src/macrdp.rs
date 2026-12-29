@@ -22,6 +22,7 @@ use super::{
 use crate::ServerEvent;
 use crate::audin::AudinChannelFactory;
 use crate::autodetect::{AutoDetectManager, AutoDetectOutcome};
+use crate::optional::optional;
 use crate::rdcamera::RdCameraChannelFactory;
 use crate::rdpdr_drive::RdpdrDriveChannelFactory;
 use crate::rdpeusb::UrbdrcChannelFactory;
@@ -90,9 +91,11 @@ impl RdpServer {
                      server takes the RDPDR channel, and macrdp's drive and smart card redirection is off"
                 );
             }
-            rdpdr.set_sender(self.ev_sender.clone());
-            self.static_channel_factories
-                .push(Box::new(RdpdrDriveChannelFactory::new(rdpdr, self.ev_sender.clone())));
+            // (macrdp 40)
+            if optional("drives", || rdpdr.set_sender(self.ev_sender.clone())).is_some() {
+                self.static_channel_factories
+                    .push(Box::new(RdpdrDriveChannelFactory::new(rdpdr, self.ev_sender.clone())));
+            }
         }
         // (macrdp 12) The dual audio DVCs, through upstream's dynamic channel factories.
         #[cfg(feature = "multitransport")]
@@ -106,15 +109,17 @@ impl RdpServer {
                      two URBDRC channels"
                 );
             }
-            urbdrc.set_sender(self.ev_sender.clone());
-            self.dynamic_channel_factories
-                .push(Box::new(UrbdrcChannelFactory::new(urbdrc)));
+            if optional("USB devices", || urbdrc.set_sender(self.ev_sender.clone())).is_some() {
+                self.dynamic_channel_factories
+                    .push(Box::new(UrbdrcChannelFactory::new(urbdrc)));
+            }
         }
         // (macrdp 19) The camera enumerator, after URBDRC as before.
         if let Some(mut camera) = channels.camera {
-            camera.set_sender(self.ev_sender.clone());
-            self.dynamic_channel_factories
-                .push(Box::new(RdCameraChannelFactory::new(camera)));
+            if optional("camera", || camera.set_sender(self.ev_sender.clone())).is_some() {
+                self.dynamic_channel_factories
+                    .push(Box::new(RdCameraChannelFactory::new(camera)));
+            }
         }
         // (macrdp 25) The microphone channel, after the camera as before.
         if let Some(audin) = channels.audin {
@@ -1399,6 +1404,62 @@ mod tests {
                 let _ = server.attach_channels(&mut acceptor).await;
                 assert_eq!(calls.build_backend.load(Ordering::Relaxed), connection);
                 assert_eq!(calls.set_handle.load(Ordering::Relaxed), connection);
+            }
+        }
+
+        /// (macrdp 40) Fails as the server starts, or else for each connection.
+        struct Failing {
+            at_start: bool,
+        }
+
+        impl crate::ServerEventSender for Failing {
+            fn set_sender(&mut self, _sender: mpsc::UnboundedSender<ServerEvent>) {
+                assert!(!self.at_start, "on purpose");
+            }
+        }
+
+        impl ironrdp_cliprdr::backend::CliprdrBackendFactory for Failing {
+            fn build_cliprdr_backend(&self) -> Box<dyn ironrdp_cliprdr::backend::CliprdrBackend> {
+                panic!("on purpose")
+            }
+        }
+
+        impl crate::CliprdrServerFactory for Failing {}
+
+        impl RdpdrBackendFactory for Failing {
+            fn build_backend(&self) -> Box<dyn RdpdrServerHandler> {
+                panic!("on purpose")
+            }
+            fn computer_name(&self) -> String {
+                "mac".to_owned()
+            }
+        }
+
+        impl RdpdrDriveServerFactory for Failing {}
+
+        #[tokio::test]
+        async fn features_that_panic_leave_the_connection_alone() {
+            for at_start in [true, false] {
+                let server = RdpServer::builder()
+                    .with_addr((core::net::Ipv4Addr::LOCALHOST, 0))
+                    .with_no_security()
+                    .with_no_input()
+                    .with_no_display()
+                    .with_cliprdr_factory(Some(Box::new(Failing { at_start })))
+                    .with_rdpdr_drive_factory(Some(Box::new(Failing { at_start })))
+                    .build();
+                assert_eq!(server.cliprdr_factory.is_none(), at_start);
+                assert_eq!(server.static_channel_factories.is_empty(), at_start);
+                let mut acceptor = Acceptor::new(
+                    SecurityProtocol::empty(),
+                    DesktopSize {
+                        width: 1024,
+                        height: 768,
+                    },
+                    Vec::new(),
+                    None,
+                );
+                let _ = server.attach_channels(&mut acceptor).await;
             }
         }
 

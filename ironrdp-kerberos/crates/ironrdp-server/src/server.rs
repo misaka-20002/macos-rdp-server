@@ -72,6 +72,7 @@ use crate::gfx::{EgfxServerMessage, GfxContext, GfxServerFactory, GfxServerHandl
 use crate::handler::{KeyboardEvent, MouseEvent, RdpServerInputHandler};
 use crate::heartbeat::{HeartbeatConfig, HeartbeatGate};
 use crate::multitransport;
+use crate::optional::optional;
 use crate::rdpeai::RdpeaiServerFactory;
 use crate::rdpei::RdpeiServerFactory;
 #[cfg(feature = "usb")]
@@ -3955,20 +3956,31 @@ impl RdpServer {
         #[cfg(feature = "usb")] usb_factory: Option<Box<dyn DeviceFactory>>,
     ) -> Self {
         let (ev_sender, ev_receiver) = ServerEvent::create_channel();
-        if let Some(cliprdr) = cliprdr_factory.as_mut() {
-            cliprdr.set_sender(ev_sender.clone());
+        // (macrdp 40) A feature that panics here, or for a connection below, is left out.
+        if let Some(cliprdr) = cliprdr_factory.as_mut()
+            && optional("clipboard", || cliprdr.set_sender(ev_sender.clone())).is_none()
+        {
+            cliprdr_factory = None;
         }
-        if let Some(snd) = sound_factory.as_mut() {
-            snd.set_sender(ev_sender.clone());
+        if let Some(snd) = sound_factory.as_mut()
+            && optional("sound", || snd.set_sender(ev_sender.clone())).is_none()
+        {
+            sound_factory = None;
         }
-        if let Some(rdpei) = rdpei_factory.as_mut() {
-            rdpei.set_sender(ev_sender.clone());
+        if let Some(rdpei) = rdpei_factory.as_mut()
+            && optional("touch", || rdpei.set_sender(ev_sender.clone())).is_none()
+        {
+            rdpei_factory = None;
         }
-        if let Some(rdpdr) = rdpdr_factory.as_mut() {
-            rdpdr.set_sender(ev_sender.clone());
+        if let Some(rdpdr) = rdpdr_factory.as_mut()
+            && optional("drives", || rdpdr.set_sender(ev_sender.clone())).is_none()
+        {
+            rdpdr_factory = None;
         }
-        if let Some(rdpeai) = rdpeai_factory.as_mut() {
-            rdpeai.set_sender(ev_sender.clone());
+        if let Some(rdpeai) = rdpeai_factory.as_mut()
+            && optional("microphone", || rdpeai.set_sender(ev_sender.clone())).is_none()
+        {
+            rdpeai_factory = None;
         }
         #[cfg(feature = "egfx")]
         if let Some(gfx) = gfx_factory.as_mut() {
@@ -4568,18 +4580,18 @@ impl RdpServer {
         }
         let autodetect_handles = AutoDetectHandles::default();
 
-        if let Some(cliprdr_factory) = self.cliprdr_factory.as_deref() {
-            let backend = cliprdr_factory.build_cliprdr_backend();
-
+        if let Some(cliprdr_factory) = self.cliprdr_factory.as_deref()
+            && let Some(backend) = optional("clipboard", || cliprdr_factory.build_cliprdr_backend())
+        {
             let cliprdr = CliprdrServer::new(backend);
 
             acceptor.attach_static_channel(cliprdr);
         }
 
         let mut rdpsnd_dvc = None;
-        if let Some(factory) = self.sound_factory.as_deref() {
-            let backend = factory.build_backend();
-
+        if let Some(factory) = self.sound_factory.as_deref()
+            && let Some(backend) = optional("sound", || factory.build_backend())
+        {
             if factory.transport() == RdpsndTransport::Dynamic {
                 let (rdpsnd, dvc) = RdpsndServer::new_dynamic(backend);
                 acceptor.attach_static_channel(rdpsnd);
@@ -4589,9 +4601,9 @@ impl RdpServer {
             }
         }
 
-        if let Some(factory) = self.rdpdr_factory.as_deref() {
-            let backend = factory.build_backend();
-
+        if let Some(factory) = self.rdpdr_factory.as_deref()
+            && let Some(backend) = optional("drives", || factory.build_backend())
+        {
             acceptor.attach_static_channel(RdpdrServer::new(backend));
         }
 
@@ -4623,14 +4635,17 @@ impl RdpServer {
             dvc.with_dynamic_channel(EchoDvcBridge::new(echo_handle))
         };
 
-        let dvc = if let Some(factory) = self.rdpei_factory.as_deref() {
-            dvc.with_dynamic_channel(factory.build_server())
+        let dvc = if let Some(factory) = self.rdpei_factory.as_deref()
+            && let Some(server) = optional("touch", || factory.build_server())
+        {
+            dvc.with_dynamic_channel(server)
         } else {
             dvc
         };
 
-        let dvc = if let Some(factory) = self.rdpeai_factory.as_deref() {
-            let backend = factory.build_backend();
+        let dvc = if let Some(factory) = self.rdpeai_factory.as_deref()
+            && let Some(backend) = optional("microphone", || factory.build_backend())
+        {
             dvc.with_dynamic_channel(RdpeaiServer::new(backend))
         } else {
             dvc

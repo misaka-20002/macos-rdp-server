@@ -1450,11 +1450,15 @@ impl UrbdrcChannelFactory {
 
 impl crate::server::DynamicChannelFactory for UrbdrcChannelFactory {
     fn attach(&self, channels: ironrdp_dvc::DrdynvcServer) -> ironrdp_dvc::DrdynvcServer {
-        channels.with_dynamic_channel(
+        let processor = crate::optional::optional("USB devices", || {
             self.factory
                 .build_processor()
-                .with_device_callback(self.factory.device_callback()),
-        )
+                .with_device_callback(self.factory.device_callback())
+        });
+        match processor {
+            Some(processor) => channels.with_dynamic_channel(processor),
+            None => channels,
+        }
     }
 }
 

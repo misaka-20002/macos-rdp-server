@@ -30,6 +30,7 @@
 //! issue) so a malformed PDU never tears down the whole RDP session for an opt-in
 //! feature.
 
+use crate::optional::optional;
 use ironrdp_core::{Decode as _, Encode, EncodeResult, ReadCursor, WriteCursor, impl_as_any};
 use ironrdp_dvc::{DvcEncode, DvcMessage, DvcProcessor, DvcServerProcessor};
 use ironrdp_pdu::PduResult;
@@ -418,7 +419,10 @@ impl AudinChannelFactory {
 
 impl crate::DynamicChannelFactory for AudinChannelFactory {
     fn attach(&self, channels: ironrdp_dvc::DrdynvcServer) -> ironrdp_dvc::DrdynvcServer {
-        channels.with_dynamic_channel(self.factory.build_processor())
+        match optional("microphone", || self.factory.build_processor()) {
+            Some(processor) => channels.with_dynamic_channel(processor),
+            None => channels,
+        }
     }
 }
 
