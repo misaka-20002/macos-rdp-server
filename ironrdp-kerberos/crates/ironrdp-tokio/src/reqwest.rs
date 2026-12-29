@@ -1,7 +1,9 @@
 use core::net::{IpAddr, Ipv4Addr};
+use core::time::Duration;
+use std::io;
 
 use ironrdp_connector::sspi::{self, Error, ErrorKind};
-use ironrdp_connector::{ConnectorResult, custom_err, general_err};
+use ironrdp_connector::{ConnectorResult, custom_err};
 use reqwest::Client;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpStream, UdpSocket};
@@ -37,42 +39,29 @@ impl ReqwestNetworkClient {
         }
     }
 
+    /// (macrdp 41) A KDC that doesn't answer is given up after a while, so that the caller can go on to the next one,
+    /// and one that fails at once is asked again: a first connection after a quiet time can fail where the next works.
     async fn send_tcp(&self, url: &Url, data: &[u8]) -> ConnectorResult<Vec<u8>> {
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        const PAUSE: Duration = Duration::from_millis(200);
+
         let addr = format!("{}:{}", url.host_str().unwrap_or_default(), url.port().unwrap_or(88));
-
-        let mut stream = TcpStream::connect(addr)
-            .await
-            .map_err(|e| Error::new(ErrorKind::NoAuthenticatingAuthority, format!("{e:?}")))
-            .map_err(|e| custom_err!("failed to send KDC request over TCP", e))?;
-
-        stream
-            .write(data)
-            .await
-            .map_err(|e| Error::new(ErrorKind::NoAuthenticatingAuthority, format!("{e:?}")))
-            .map_err(|e| custom_err!("failed to send KDC request over TCP", e))?;
-
-        let len = stream
-            .read_u32()
-            .await
-            .map_err(|e| Error::new(ErrorKind::NoAuthenticatingAuthority, format!("{e:?}")))
-            .map_err(|e| custom_err!("failed to send KDC request over TCP", e))?;
-
-        let len = usize::try_from(len)
-            .map_err(|_| general_err!("invalid buffer length: out of range integral type conversion"))?;
-
-        let mut buf = vec![0; len + 4];
-        // Write the length prefix back as a big-endian u32 (matching the wire format).
-        // `len` was originally read as a `u32` so this conversion cannot fail.
-        let len_u32 = u32::try_from(len).map_err(|_| general_err!("KDC TCP response length overflows u32"))?;
-        buf[0..4].copy_from_slice(&len_u32.to_be_bytes());
-
-        stream
-            .read_exact(&mut buf[4..])
-            .await
-            .map_err(|e| Error::new(ErrorKind::NoAuthenticatingAuthority, format!("{e:?}")))
-            .map_err(|e| custom_err!("failed to send KDC request over TCP", e))?;
-
-        Ok(buf)
+        let ask = || async {
+            match tokio::time::timeout(TIMEOUT, ask_over_tcp(&addr, data)).await {
+                Ok(answer) => answer,
+                Err(_) => Err(io::ErrorKind::TimedOut.into()),
+            }
+        };
+        let answer = match ask().await {
+            Err(error) if error.kind() != io::ErrorKind::TimedOut => {
+                tokio::time::sleep(PAUSE).await;
+                ask().await
+            }
+            answer => answer,
+        };
+        answer
+            .map_err(|e| Error::new(ErrorKind::NoAuthenticatingAuthority, format!("{addr}: {e}")))
+            .map_err(|e| custom_err!("failed to send KDC request over TCP", e))
     }
 
     async fn send_udp(&self, url: &Url, data: &[u8]) -> ConnectorResult<Vec<u8>> {
@@ -126,6 +115,27 @@ impl ReqwestNetworkClient {
 
         Ok(body)
     }
+}
+
+/// The answer with its length in front, as it came.
+async fn ask_over_tcp(addr: &str, data: &[u8]) -> io::Result<Vec<u8>> {
+    /// Far more than a KDC sends. The length comes before anything that proves who sent it.
+    const MAX_LENGTH: u32 = 1024 * 1024;
+
+    let mut stream = TcpStream::connect(addr).await?;
+    stream.write_all(data).await?;
+    let len = stream.read_u32().await?;
+    if len > MAX_LENGTH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the KDC's answer is too long",
+        ));
+    }
+    let mut buf = len.to_be_bytes().to_vec();
+    let end = buf.len() + usize::try_from(len).map_err(io::Error::other)?;
+    buf.resize(end, 0);
+    stream.read_exact(&mut buf[4..]).await?;
+    Ok(buf)
 }
 
 impl Default for ReqwestNetworkClient {

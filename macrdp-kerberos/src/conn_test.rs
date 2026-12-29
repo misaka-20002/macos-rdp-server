@@ -3207,6 +3207,33 @@ async fn kerberos_logon_with(user: &str, credssp: bool, kerberos: bool, remote_g
         .await
 }
 
+/// A domain controller that drops the first connection is asked again.
+#[tokio::test]
+async fn a_kdc_that_fails_once_is_asked_again() -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let kdc = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let request = sspi::generator::NetworkRequest {
+        protocol: sspi::network_client::NetworkProtocol::Tcp,
+        url: format!("tcp://{}", kdc.local_addr()?).parse()?,
+        data: b"question".to_vec(),
+    };
+    let serve = async {
+        drop(kdc.accept().await?);
+        let (mut client, _) = kdc.accept().await?;
+        let mut question = [0; 8];
+        client.read_exact(&mut question).await?;
+        assert_eq!(&question, b"question");
+        client.write_all(b"\0\0\0\x06answer").await?;
+        anyhow::Ok(())
+    };
+    let mut client = ironrdp_tokio::reqwest::ReqwestNetworkClient::new();
+    let (served, answer) = tokio::join!(serve, client.send_request(&request));
+    served?;
+    assert_eq!(answer?, b"\0\0\0\x06answer");
+    Ok(())
+}
+
 #[tokio::test]
 async fn the_allowed_kerberos_user_gets_a_session() -> anyhow::Result<()> {
     kerberos_logon("alice", true, true).await

@@ -177,12 +177,11 @@ pub(crate) async fn resolve_generator(
     loop {
         match state {
             GeneratorState::Suspended(request) => {
-                let response = network_client.send(&request).await.map_err(|err| ServerError {
-                    ts_request: None,
-                    error: sspi::Error::new(sspi::ErrorKind::InternalError, err),
-                })?;
-                state = match std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| generator.resume(Ok(response))))
-                {
+                // (macrdp 41) A failure goes to the generator too, which then asks the next KDC.
+                let response = network_client.send(&request).await.map_err(|err| {
+                    sspi::Error::new(sspi::ErrorKind::NoAuthenticatingAuthority, err.report().to_string())
+                });
+                state = match std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| generator.resume(response))) {
                     Ok(s) => s,
                     Err(panic) => {
                         let msg = panic
@@ -368,5 +367,52 @@ impl<'a> CredsspSequence<'a> {
             Written::Nothing
         };
         Ok((written, credentials))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::pin::pin;
+    use core::task::{Context, Poll, Waker};
+
+    use ironrdp_connector::{ConnectorResult, general_err};
+    use sspi::credssp::TsRequest;
+
+    use super::*;
+
+    /// Fails for the first request.
+    struct OneDown(u8);
+
+    impl NetworkClient for OneDown {
+        async fn send(&mut self, _request: &NetworkRequest) -> ConnectorResult<Vec<u8>> {
+            self.0 += 1;
+            if self.0 == 1 {
+                Err(general_err!("connection refused"))
+            } else {
+                Ok(vec![self.0])
+            }
+        }
+    }
+
+    /// (macrdp 41)
+    #[test]
+    fn a_kdc_that_fails_leaves_the_choice_of_another_one() {
+        let mut generator = CredsspProcessGenerator::new(|mut yield_point| async move {
+            let request = || NetworkRequest {
+                protocol: sspi::network_client::NetworkProtocol::Tcp,
+                url: "tcp://kdc.example.com".parse().expect("URL"),
+                data: Vec::new(),
+            };
+            let error = yield_point.suspend(request()).await.expect_err("the first one is down");
+            assert!(error.to_string().contains("connection refused"), "{error}");
+            assert_eq!(yield_point.suspend(request()).await.expect("the second one"), [2]);
+            Ok(ServerState::ReplyNeeded(TsRequest::default()))
+        });
+        let mut client = OneDown(0);
+        let end = pin!(resolve_generator(&mut generator, &mut client));
+        let Poll::Ready(end) = end.poll(&mut Context::from_waker(Waker::noop())) else {
+            panic!("nothing to wait for");
+        };
+        assert!(end.is_ok());
     }
 }
