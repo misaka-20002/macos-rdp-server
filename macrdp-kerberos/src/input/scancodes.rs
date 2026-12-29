@@ -6,8 +6,8 @@
 /// PS/2 Set 1 scancode → macOS virtual keycode (US ANSI layout).
 ///
 /// Reference scancodes: SDL2_scancode.h, kbdscan.txt. Reference virtual
-/// keycodes: <HIToolbox/Events.h> (kVK_*). Media keys and IME need
-/// follow-on work.
+/// keycodes: <HIToolbox/Events.h> (kVK_*). Media keys are in
+/// `media_keys.rs`; IME needs follow-on work.
 pub(crate) fn scancode_to_cgkeycode(scancode: u8, extended: bool) -> Option<u16> {
     let entry = if extended {
         SCANCODE_EXTENDED[scancode as usize]

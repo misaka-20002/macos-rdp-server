@@ -1413,6 +1413,8 @@ pub fn bound_ax_calls() {
 pub fn bound_ax_calls() {}
 
 #[cfg(target_os = "macos")]
+mod media_keys;
+#[cfg(target_os = "macos")]
 mod scancodes;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod unicode_keys;
@@ -2229,6 +2231,12 @@ mod macos {
             } else {
                 None
             };
+            if let Some(key) = super::media_keys::media_key(scancode, extended) {
+                tracing::debug!(key, down, "media key");
+                self.win_tap.interrupt();
+                super::media_keys::post(key, down);
+                return;
+            }
             let Some(mut vk) = keypad_nav.or_else(|| scancode_to_cgkeycode(scancode, extended))
             else {
                 tracing::debug!(scancode, extended, down, "unmapped scancode");
