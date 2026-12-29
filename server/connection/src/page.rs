@@ -98,4 +98,33 @@ mod tests {
             assert_eq!(draw(size, "").len(), card.w * card.h * 4);
         }
     }
+
+    /// With PAGE_PICTURE=<file.ppm>, the page is written there to look at.
+    #[test]
+    fn a_click_counts_where_the_button_is_drawn() {
+        for size in [(1024, 768), (1920, 1080), (2880, 1920), (3840, 2160)] {
+            let (card, button) = layout(size);
+            let pixels = draw(size, "");
+            let blue = |x: usize, y: usize| {
+                let at = (y * card.w + x) * 4;
+                pixels[at..at + 3] == [BUTTON[2], BUTTON[1], BUTTON[0]]
+            };
+            let (mut left, mut top, mut right, mut bottom) = (usize::MAX, usize::MAX, 0, 0);
+            for (x, y) in (0..card.h).flat_map(|y| (0..card.w).map(move |x| (x, y))).filter(|(x, y)| blue(*x, *y)) {
+                (left, top) = (left.min(x), top.min(y));
+                (right, bottom) = (right.max(x + 1), bottom.max(y + 1));
+            }
+            let drawn = Rect { x: card.x + left, y: card.y + top, w: right - left, h: bottom - top };
+            assert_eq!(drawn, button, "{size:?}");
+            if let (Some(file), 2880) = (std::env::var_os("PAGE_PICTURE"), size.0) {
+                let mut picture = format!("P6 {} {} 255\n", size.0, size.1).into_bytes();
+                for (y, x) in (0..usize::from(size.1)).flat_map(|y| (0..usize::from(size.0)).map(move |x| (y, x))) {
+                    let inside = x >= card.x && x < card.x + card.w && y >= card.y && y < card.y + card.h;
+                    let at = if inside { ((y - card.y) * card.w + x - card.x) * 4 } else { usize::MAX };
+                    picture.extend(if inside { [pixels[at + 2], pixels[at + 1], pixels[at]] } else { [0; 3] });
+                }
+                std::fs::write(file, picture).unwrap();
+            }
+        }
+    }
 }

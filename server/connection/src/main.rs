@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use clap::Parser;
+use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
 use ironrdp_server::{
     ConnectionHandler, ConnectionInfo, DesktopSize, DisplayContext, DisplayUpdate, KeyboardEvent, MouseEvent, PostConnectionAction,
@@ -39,6 +40,8 @@ use stage::{Cycle, Stage};
 pub enum Event {
     /// The client can show pictures.
     Ready(Graphics),
+    /// The size of its window.
+    Window((u16, u16)),
     Left,
     Seen { number: u32, silent: bool },
     Key(KeyboardEvent),
@@ -108,18 +111,24 @@ impl RdpServerInputHandler for Input {
     }
 }
 
+/// What H.264 level 5.2 has room for.
+const LARGEST: DesktopSize = DesktopSize { width: 4096, height: 2304 };
+
 /// All pictures go through [`graphics`]; this only knows the size.
-struct Display(Arc<Mutex<(u16, u16)>>);
+struct Display {
+    size: Arc<Mutex<(u16, u16)>>,
+    events: UnboundedSender<Event>,
+}
 
 #[async_trait::async_trait]
 impl RdpServerDisplay for Display {
     async fn size(&mut self) -> DesktopSize {
-        let (width, height) = *self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (width, height) = *self.size.lock().unwrap_or_else(PoisonError::into_inner);
         DesktopSize { width, height }
     }
 
     async fn request_initial_size(&mut self, client_size: DesktopSize) -> DesktopSize {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = (client_size.width, client_size.height);
+        *self.size.lock().unwrap_or_else(PoisonError::into_inner) = (client_size.width, client_size.height);
         client_size
     }
 
@@ -127,8 +136,14 @@ impl RdpServerDisplay for Display {
         Ok(Box::new(Pointer { shown: false }))
     }
 
-    async fn offers_display_control(&mut self) -> bool {
-        false
+    fn request_layout(&mut self, layout: DisplayControlMonitorLayout) {
+        let monitors = layout.monitors();
+        let Some(monitor) = monitors.iter().find(|monitor| monitor.is_primary()).or(monitors.first()) else { return };
+        let (width, height) = monitor.dimensions();
+        // H.264 takes even sizes only.
+        let part = |pixels: u32, most: u16| u16::try_from(pixels).unwrap_or(most).clamp(200, most) & !1;
+        let size = (part(width, LARGEST.width), part(height, LARGEST.height));
+        let _ = self.events.send(Event::Window(size));
     }
 }
 
@@ -197,11 +212,11 @@ fn server(listen: SocketAddr, security: Security, events: &UnboundedSender<Event
     };
     let mut server = builder
         .with_input_handler(Input(events.clone()))
-        .with_display_handler(Display(size))
+        .with_display_handler(Display { size, events: events.clone() })
         .with_gfx_factory(Some(Box::new(graphics)))
         .with_rdpei_factory(Some(Box::new(touch::Factory(events.clone()))))
         .with_connection_handler(Some(Box::new(Watch { events: events.clone(), clients: 0 })))
-        .with_honor_client_desktop_size(Some(DesktopSize { width: 4096, height: 2304 }))
+        .with_honor_client_desktop_size(Some(LARGEST))
         .build();
     server.set_credentials(None);
     server.set_kerberos_auth(auth);
@@ -222,9 +237,10 @@ async fn direct(mut stage: Stage<Graphics>, own_size: bool, mut events: Unbounde
         match event {
             None => return,
             Some(Event::Ready(graphics)) => {
-                stage.set_size((!own_size).then(|| graphics.client_size()));
+                stage.set_size(graphics.client_size(), own_size);
                 stage.client_came(graphics);
             }
+            Some(Event::Window(size)) => stage.window_changes(size),
             Some(Event::Left) => stage.client_left(),
             Some(Event::Seen { number, silent }) => stage.seen(number, silent),
             Some(Event::Key(event)) => stage.key(&event),

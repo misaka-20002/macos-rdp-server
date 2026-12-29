@@ -16,6 +16,8 @@ use tracing::{info, warn};
 const OPENING: Duration = Duration::from_secs(10);
 /// A picture that the client doesn't confirm for this long doesn't hold up the next ones.
 const UNSEEN: Duration = Duration::from_secs(1);
+/// How long the client's window has to keep its size.
+const SETTLED: Duration = Duration::from_millis(400);
 const F12: u8 = 0x58;
 const ENTER: u8 = 0x1C;
 /// Extended, with Ctrl and Alt. mstsc sends it for Ctrl+Alt+End.
@@ -24,6 +26,10 @@ const DELETE: u8 = 0x53;
 /// The client's side.
 pub trait Client {
     fn page(&mut self, message: &str);
+    /// Shows where a click arrived that hit nothing.
+    fn mark(&self, x: u16, y: u16);
+    /// Its window has this size from now on.
+    fn resized(&mut self, size: (u16, u16));
     /// Whether a click there is one on the page's button.
     fn is_button(&self, x: u16, y: u16) -> bool;
     /// Pictures of this size follow.
@@ -66,6 +72,11 @@ pub struct Stage<C> {
     /// The first picture of this desktop, until it is confirmed.
     first: Option<u32>,
     slowest: Duration,
+    /// On the page.
+    message: String,
+    /// What the client's window had last, and what it has now.
+    window: (u16, u16),
+    new_window: Option<((u16, u16), Instant)>,
     keyboard: Keyboard,
     /// Of the client's touch screen.
     fingers: u16,
@@ -92,6 +103,9 @@ impl<C: Client> Stage<C> {
             silent: false,
             first: None,
             slowest: Duration::ZERO,
+            message: String::new(),
+            window: (0, 0),
+            new_window: None,
             keyboard: Keyboard::default(),
             fingers: 0,
             moves: 0,
@@ -100,8 +114,34 @@ impl<C: Client> Stage<C> {
         }
     }
 
-    pub fn set_size(&mut self, size: Option<(u16, u16)>) {
-        self.size = size;
+    /// The client's window. Desktops take its size, unless they keep `own_size`.
+    pub fn set_size(&mut self, window: (u16, u16), own_size: bool) {
+        self.window = window;
+        self.new_window = None;
+        self.size = (!own_size).then_some(window);
+    }
+
+    /// The client's window changes its size, maybe not for the last time.
+    pub fn window_changes(&mut self, window: (u16, u16)) {
+        self.new_window = Some((window, Instant::now()));
+    }
+
+    fn resize(&mut self, window: (u16, u16)) {
+        if window == self.window {
+            return;
+        }
+        let Some(client) = &mut self.client else { return };
+        info!(?window, before = ?self.window, "the client's window has a new size");
+        client.resized(window);
+        self.set_size(window, self.size.is_none());
+        match self.on {
+            On::Page => {
+                let message = self.message.clone();
+                self.page(&message);
+            }
+            On::Opening | On::Desktop if self.size.is_some() => self.open(),
+            On::Opening | On::Desktop => {}
+        }
     }
 
     fn tell(&self, message: ToAgent) {
@@ -151,6 +191,7 @@ impl<C: Client> Stage<C> {
     fn page(&mut self, message: &str) {
         self.change(On::Page);
         self.moves = 0;
+        self.message = message.to_owned();
         if let Some(client) = &mut self.client {
             client.page(message);
         }
@@ -246,6 +287,9 @@ impl<C: Client> Stage<C> {
         if self.client.is_none() {
             return;
         }
+        if let Some((window, _)) = self.new_window.take_if(|(_, at)| at.elapsed() >= SETTLED) {
+            self.resize(window);
+        }
         let cycle = self.cycle.filter(|cycle| self.done < cycle.times);
         match (self.on, cycle) {
             (On::Opening, _) if self.since.elapsed() > OPENING => {
@@ -332,6 +376,8 @@ impl<C: Client> Stage<C> {
             info!(x = finger.x, y = finger.y, hit, "a tap on the page");
             if hit {
                 self.open();
+            } else if let (Some(client), Ok(x), Ok(y)) = (&self.client, finger.x.try_into(), finger.y.try_into()) {
+                client.mark(x, y);
             }
         }
     }
@@ -350,6 +396,8 @@ impl<C: Client> Stage<C> {
         info!(?event, hit, moves = self.moves, "the mouse on the page");
         if hit {
             self.open();
+        } else if let (MouseEvent::Button { x, y, pressed: true, .. }, Some(client)) = (event, &self.client) {
+            client.mark(*x, *y);
         }
     }
 
@@ -376,6 +424,12 @@ mod tests {
     impl Client for Fake {
         fn page(&mut self, _message: &str) {
             self.0.borrow_mut().push("page".into());
+        }
+        fn mark(&self, x: u16, _y: u16) {
+            self.0.borrow_mut().push(format!("mark {x}"));
+        }
+        fn resized(&mut self, (width, height): (u16, u16)) {
+            self.0.borrow_mut().push(format!("window {width}x{height}"));
         }
         fn is_button(&self, x: u16, _y: u16) -> bool {
             x == 5
@@ -407,6 +461,39 @@ mod tests {
     }
 
     const CLICK: MouseEvent = MouseEvent::Button { x: 5, y: 5, button: MouseButton::Left, pressed: true };
+
+    #[tokio::test(start_paused = true)]
+    async fn the_page_and_the_desktop_follow_the_client_s_window() {
+        let (mut stage, mut agents, log) = stage(1, None);
+        stage.set_size((800, 600), false);
+        log.borrow_mut().clear();
+        // While it is dragged, nothing happens.
+        for width in [900, 1000, 1100] {
+            stage.window_changes((width, 700));
+            advance(Duration::from_millis(100)).await;
+            stage.tick();
+        }
+        assert!(log.borrow().is_empty());
+        advance(Duration::from_secs(1)).await;
+        stage.tick();
+        assert_eq!(*log.borrow(), ["window 1100x700", "page"]);
+
+        stage.mouse(&CLICK);
+        stage.agent_says(0, picture(1, true), &[1]);
+        told(&mut agents[0]);
+        stage.window_changes((1920, 1080));
+        advance(Duration::from_secs(1)).await;
+        stage.tick();
+        let asked = told(&mut agents[0]);
+        assert!(matches!(asked[..], [ToAgent::Show { show: 2, size: Some((1920, 1080)), .. }]), "{asked:?}");
+        // The old picture stays until then.
+        assert_eq!(log.borrow().last().unwrap(), "window 1920x1080");
+        // The size it has already.
+        stage.window_changes((1920, 1080));
+        advance(Duration::from_secs(1)).await;
+        stage.tick();
+        assert_eq!(told(&mut agents[0]), []);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn fingers_open_the_desktop_and_then_reach_it() {
@@ -480,7 +567,7 @@ mod tests {
         let seconds = Duration::from_secs;
         let (mut stage, mut agents, log) = stage(1, Some(Cycle { times: 3, page: seconds(3), desktop: seconds(5) }));
         for _ in 0..60 {
-            advance(seconds(1)).await;
+            advance(Duration::from_secs(1)).await;
             stage.tick();
             for message in told(&mut agents[0]) {
                 if let ToAgent::Show { show, .. } = message {

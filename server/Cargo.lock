@@ -502,6 +502,7 @@ dependencies = [
  "ironrdp-acceptor",
  "ironrdp-connector",
  "ironrdp-core",
+ "ironrdp-displaycontrol",
  "ironrdp-dvc",
  "ironrdp-egfx",
  "ironrdp-pdu",

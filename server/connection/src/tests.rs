@@ -7,6 +7,7 @@ use ironrdp::graphics::image_processing::PixelFormat;
 use ironrdp::session::image::DecodedImage;
 use ironrdp::session::{ActiveStageBuilder, ActiveStageOutput};
 use ironrdp_connector::{ClientConnector, Config, Credentials, DesktopSize as ClientSize};
+use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_dvc::DrdynvcClient;
 use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler as ClientHandler, Surface};
 use ironrdp_egfx::decode::{DecodedFrame, DecoderResult, H264Decoder};
@@ -21,6 +22,12 @@ use super::*;
 
 const PAGE: (u16, u16) = (1280, 800);
 const DESKTOP: (u16, u16) = (1600, 900);
+
+/// What the person does.
+enum Input {
+    Mouse(FastPathInputEvent),
+    Window(u16, u16),
+}
 
 /// What the client was told to show.
 #[derive(Debug, PartialEq)]
@@ -162,11 +169,11 @@ fn config() -> Config {
 async fn client(
     address: SocketAddr,
     shown: UnboundedSender<Shown>,
-    mut input: UnboundedReceiver<Vec<FastPathInputEvent>>,
+    mut input: UnboundedReceiver<Input>,
 ) -> Result<()> {
     let gfx = GraphicsPipelineClient::new(Box::new(Watches(shown)), Some(Box::new(Gray)));
     let mut connector = ClientConnector::new(config(), (Ipv4Addr::LOCALHOST, 0).into())
-        .with_static_channel(DrdynvcClient::new().with_dynamic_channel(gfx));
+        .with_static_channel(DrdynvcClient::new().with_dynamic_channel(gfx).with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new()))));
     let mut framed = TokioFramed::new(TcpStream::connect(address).await?);
     let upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector).await?;
     let mut tls = rustls::ClientConfig::builder()
@@ -208,7 +215,13 @@ async fn client(
                 let (action, payload) = pdu?;
                 stage.process(&mut image, action, &payload, None)?
             }
-            Some(events) = input.recv() => stage.process_fastpath_input(&mut image, &events)?,
+            Some(input) = input.recv() => match input {
+                Input::Mouse(event) => stage.process_fastpath_input(&mut image, &[event])?,
+                Input::Window(width, height) => {
+                    let frame = stage.encode_resize(width.into(), height.into(), None, None).expect("a channel for it")?;
+                    vec![ActiveStageOutput::ResponseFrame(frame)]
+                }
+            },
         };
         for output in outputs {
             match output {
@@ -280,8 +293,12 @@ async fn a_client_changes_20_times_in_one_connection() -> Result<()> {
                 while seen.iter().filter(|s| **s == page).count() <= TIMES || seen.last() != Some(&Shown::Picture) {
                     seen.push(shown.recv().await.expect("the client goes on"));
                 }
-                // After that, the button on the page opens it.
-                let (_, button) = page::layout(PAGE);
+                // After that, the page follows the window, and its button opens the desktop.
+                let window = (1920, 1080);
+                input.send(Input::Window(window.0, window.1)).unwrap_or_else(|_| panic!("no client"));
+                let page = Shown::Screen(window.0.into(), window.1.into());
+                while shown.recv().await.expect("the client goes on") != page {}
+                let (_, button) = page::layout(window);
                 let at = |flags| {
                     FastPathInputEvent::MouseEvent(MousePdu {
                         flags,
@@ -292,7 +309,7 @@ async fn a_client_changes_20_times_in_one_connection() -> Result<()> {
                 };
                 let left = PointerFlags::LEFT_BUTTON;
                 for flags in [PointerFlags::MOVE, left | PointerFlags::DOWN, left] {
-                    input.send(vec![at(flags)]).unwrap();
+                    input.send(Input::Mouse(at(flags))).unwrap_or_else(|_| panic!("no client"));
                 }
                 let desktop = Shown::Screen(DESKTOP.0.into(), DESKTOP.1.into());
                 while shown.recv().await.expect("the client goes on") != desktop {}

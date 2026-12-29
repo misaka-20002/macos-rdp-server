@@ -11,6 +11,7 @@ anyhow = "1"
 async-trait = "0.1"
 clap = { version = "4", features = ["derive"] }
 ironrdp-acceptor = "0.12"
+ironrdp-displaycontrol = "0.10"
 ironrdp-dvc = "0.10"
 ironrdp-egfx = "0.5"
 ironrdp-pdu = "0.11"

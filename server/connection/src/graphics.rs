@@ -126,15 +126,34 @@ impl Graphics {
         result
     }
 
-    /// A new surface of `surface` pixels at `at`, on a screen of `screen` that is empty otherwise.
-    fn start(&mut self, screen: (u16, u16), at: (u16, u16), surface: (u16, u16)) {
-        self.size = screen;
+    /// A new, empty screen of this size.
+    fn start(&mut self, (width, height): (u16, u16)) {
+        self.size = (width, height);
         self.surface = self.with(|server| {
-            server.resize(screen.0, screen.1);
-            let id = server.create_surface(surface.0, surface.1)?;
-            server.map_surface_to_output(id, at.0.into(), at.1.into());
+            server.resize(width, height);
+            let id = server.create_surface(width, height)?;
+            server.map_surface_to_output(id, 0, 0);
             Some(id)
         });
+    }
+
+    /// Pixels as [`page::draw`] makes them, somewhere on the screen.
+    fn put(&self, at: page::Rect, pixels: &[u8]) -> bool {
+        let (Some(surface), now) = (self.surface, self.now()) else { return false };
+        let small = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
+        let region = ExclusiveRectangle {
+            left: small(at.x),
+            top: small(at.y),
+            right: small(at.x + at.w),
+            bottom: small(at.y + at.h),
+        };
+        self.with(|server| {
+            server
+                .try_send_uncompressed_region(surface, pixels, region, now)
+                .inspect_err(|error| warn!(?error, "can't send a part of the page"))
+                .ok()
+        })
+        .is_some()
     }
 }
 
@@ -142,19 +161,20 @@ impl Client for Graphics {
     fn page(&mut self, message: &str) {
         let size = self.client_size();
         let (card, _) = page::layout(size);
-        let pixels = page::draw(size, message);
-        let small = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
-        let (width, height) = (small(card.w), small(card.h));
-        self.start(size, (small(card.x), small(card.y)), (width, height));
-        let (Some(surface), now) = (self.surface, self.now()) else { return };
-        let all = ExclusiveRectangle { left: 0, top: 0, right: width, bottom: height };
-        let sent = self.with(|server| {
-            server
-                .try_send_uncompressed_region(surface, &pixels, all, now)
-                .inspect_err(|error| warn!(?error, "can't send the page"))
-                .ok()
-        });
-        info!(?size, sent = sent.is_some(), "the client shows a page");
+        self.start(size);
+        let sent = self.put(card, &page::draw(size, message));
+        info!(?size, sent, "the client shows a page");
+    }
+
+    fn mark(&self, x: u16, y: u16) {
+        const SIDE: usize = 12;
+        let place = |at: u16, whole: u16| usize::from(at).min(usize::from(whole).saturating_sub(SIDE));
+        let at = page::Rect { x: place(x, self.size.0), y: place(y, self.size.1), w: SIDE, h: SIDE };
+        self.put(at, &[0, 0, 255, 255].repeat(SIDE * SIDE));
+    }
+
+    fn resized(&mut self, size: (u16, u16)) {
+        *self.client_size.lock().unwrap_or_else(PoisonError::into_inner) = size;
     }
 
     fn is_button(&self, x: u16, y: u16) -> bool {
@@ -162,7 +182,7 @@ impl Client for Graphics {
     }
 
     fn desktop(&mut self, width: u16, height: u16) {
-        self.start((width, height), (0, 0), (width, height));
+        self.start((width, height));
     }
 
     fn picture(&mut self, h264: &[u8]) -> Option<u32> {
