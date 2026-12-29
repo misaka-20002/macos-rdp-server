@@ -54,6 +54,10 @@ enum Test {
         settings.takeSignIn(of: kerberos)
         precondition(settings == kerberos && Settings.sameSignIn(settings, kerberos))
 
+        settings.idleLimit = 30
+        precondition(settings.value("--idle-limit") == "30")
+        settings.idleLimit = 0
+        precondition(settings.value("--idle-limit") == nil && settings.idleLimit == 0)
         settings.bitrate = 35
         settings.authenticator = false
         precondition(settings.lines.filter { $0.hasPrefix("--bitrate") } == ["--bitrate=35"])

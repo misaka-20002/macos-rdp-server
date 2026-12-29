@@ -131,6 +131,12 @@ struct Settings: Equatable {
         set { set("--kerberos-kdc", newValue.isEmpty ? nil : newValue) }
     }
 
+    /// Minutes without input before a session ends; 0 is no limit.
+    var idleLimit: Int {
+        get { value("--idle-limit").flatMap(Int.init) ?? 0 }
+        set { set("--idle-limit", newValue == 0 ? nil : String(newValue)) }
+    }
+
     enum Scaling: String, CaseIterable { case fit, on, off }
 
     var scaling: Scaling {

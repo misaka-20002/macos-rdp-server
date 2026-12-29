@@ -28,11 +28,13 @@ pub enum Value {
 pub type Policy = BTreeMap<&'static str, Value>;
 
 /// Text keys, and the argument that each sets. Empty text takes it out.
-const TEXTS: [(&str, &str); 4] = [
+const TEXTS: [(&str, &str); 6] = [
     ("AllowedUser", "--kerberos-user"),
     ("OtherNames", "--kerberos-names"),
     ("DomainController", "--kerberos-kdc"),
     ("UserName", "--username"),
+    ("IdleLimit", "--idle-limit"),
+    ("SessionLimit", "--session-limit"),
 ];
 
 /// On/off keys, and the argument that is there when the key is `.1`.
@@ -441,6 +443,11 @@ mod tests {
         let password = [("SignIn", text("password")), ("AllowedUser", text("a@B"))];
         assert!(started(&password, "--password-file /p --separate-password"));
         assert!(!started(&password, "--password-file /p"));
+
+        let limit = [("IdleLimit", text("30"))];
+        assert!(started(&limit, "--idle-limit=30"));
+        assert!(!started(&limit, "--idle-limit=60"));
+        assert!(!started(&limit, "--fps=60"));
 
         // Behind the front door, which has the Kerberos settings.
         let company = [("SignIn", text("kerberos")), ("DomainController", text("dc.b")), ("OtherNames", text("mac"))];

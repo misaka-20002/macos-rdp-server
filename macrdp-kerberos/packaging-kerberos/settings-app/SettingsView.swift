@@ -232,6 +232,14 @@ struct SettingsView: View {
                        "As Windows does. The next session starts at the lock screen, which wants the Mac's password."))
                     .disabled(server.managed.contains("LockOnDisconnect"))
             }
+            Picker(L("没有操作时断开", "Disconnect when idle"), selection: $server.draft.idleLimit) {
+                Text(L("从不", "Never")).tag(0)
+                // Also a number that was set by hand.
+                ForEach(Set([15, 30, 60, 120, server.draft.idleLimit]).subtracting([0]).sorted(), id: \.self) { minutes in
+                    Text(L("\(minutes) 分钟后", "After \(minutes) minutes")).tag(minutes)
+                }
+            }
+            .disabled(server.managed.contains("IdleLimit"))
             if server.draft.ownDisplay {
                 Picker(L("缩放", "Scaling"), selection: $server.draft.scaling) {
                     Text(L("自动", "Automatic")).tag(Settings.Scaling.fit)

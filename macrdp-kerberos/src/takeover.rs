@@ -247,7 +247,6 @@ mod dialog {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
 
-    use core_foundation::array::{CFArray, CFArrayRef};
     use core_foundation::base::{CFAllocatorRef, CFRelease, TCFType};
     use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
     use core_foundation::string::{CFString, CFStringRef};
@@ -270,29 +269,16 @@ mod dialog {
         /// 0 once there is an answer, something else when `timeout` seconds are over.
         fn CFUserNotificationReceiveResponse(alert: CFUserNotificationRef, timeout: f64, response: *mut usize) -> i32;
         fn CFUserNotificationCancel(alert: CFUserNotificationRef) -> i32;
-        fn CFLocaleCopyPreferredLanguages() -> CFArrayRef;
     }
 
     const NOTE_ALERT: usize = 1;
     const RESPONSE_MASK: usize = 3;
     const ALTERNATE: usize = 1;
 
-    fn chinese() -> bool {
-        // SAFETY: returns null or an array of strings that the caller owns.
-        let languages: CFArray<CFString> = unsafe {
-            let languages = CFLocaleCopyPreferredLanguages();
-            if languages.is_null() {
-                return false;
-            }
-            TCFType::wrap_under_create_rule(languages)
-        };
-        languages.get(0).is_some_and(|first| first.to_string().starts_with("zh"))
-    }
-
     pub fn ask(name: &str, withdrawn: &AtomicBool) -> Option<bool> {
         let seconds = super::ANSWER_TIME.as_secs();
         // Staying is what Return does, so that typing doesn't end the session.
-        let [header, message, stay, leave] = if chinese() {
+        let [header, message, stay, leave] = if crate::alert::chinese() {
             [
                 format!("{name} 想使用这台 Mac"),
                 format!("同意后会断开您的连接。您的程序会继续运行，桌面需要密码才能打开。{seconds} 秒内没有回答视为同意。"),

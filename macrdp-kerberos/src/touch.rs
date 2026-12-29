@@ -42,6 +42,7 @@ impl RdpeiHandler for Side<Handler> {
     }
 
     fn touch(&mut self, pdu: TouchEventPdu) {
+        crate::time_limits::note_input();
         self.call(|h| h.touch(pdu));
     }
 

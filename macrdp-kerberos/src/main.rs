@@ -9,6 +9,7 @@
 )]
 
 mod aac;
+mod alert;
 mod audin;
 mod audio;
 #[cfg(target_os = "macos")]
@@ -81,6 +82,7 @@ mod switcher_hud;
 mod system_extension;
 mod takeover;
 mod tcp_drop;
+mod time_limits;
 mod touch;
 mod turns;
 #[cfg(any(target_os = "macos", test))]
@@ -597,6 +599,15 @@ struct Args {
     #[arg(long, conflicts_with_all = ["password", "keychain", "password_file", "skip_auth", "auto_unlock",
         "kerberos_keytab", "relay_socket", "enable_udp_multitransport", "enable_lossy_audio"])]
     session_socket: bool,
+
+    /// End a session after this many minutes without input from the client. A message on the desktop says so two
+    /// minutes before. Without it there is no limit, as on Windows.
+    #[arg(long, value_name = "MINUTES", value_parser = clap::value_parser!(u32).range(1..=10080))]
+    idle_limit: Option<u32>,
+
+    /// End every session after this many minutes, with the same message.
+    #[arg(long, value_name = "MINUTES", value_parser = clap::value_parser!(u32).range(1..=10080))]
+    session_limit: Option<u32>,
 
     /// Don't report network characteristics to the client. By default macrdp
     /// does (MS-RDPBCGR 2.2.14 auto-detect): a 256 KiB bandwidth burst and an
@@ -3875,17 +3886,20 @@ async fn async_main() -> Result<()> {
     if !managed.is_empty() {
         info!(settings = ?managed.keys().collect::<Vec<_>>(), "managed by a configuration profile");
     }
-    policy::check(
-        &managed,
-        &policy::Started {
-            arguments: &std::env::args().skip(1).collect::<Vec<_>>(),
-            // The front door takes Kerberos logons only.
-            kerberos: args.kerberos_keytab.is_some() || args.session_socket,
-            behind_front_door: args.session_socket,
-            separate_password: args.separate_password,
-            config_file: args.config.is_some() || std::env::args().any(|a| a.starts_with("--config")),
-        },
-    )?;
+    // At the login window root chose the arguments (front-door.sh), which leave out everything of the client's.
+    if !(args.session_socket && health::runs_as_root()) {
+        policy::check(
+            &managed,
+            &policy::Started {
+                arguments: &std::env::args().skip(1).collect::<Vec<_>>(),
+                // The front door takes Kerberos logons only.
+                kerberos: args.kerberos_keytab.is_some() || args.session_socket,
+                behind_front_door: args.session_socket,
+                separate_password: args.separate_password,
+                config_file: args.config.is_some() || std::env::args().any(|a| a.starts_with("--config")),
+            },
+        )?;
+    }
     for w in &log_notices {
         warn!("{w}");
     }
@@ -5201,6 +5215,10 @@ async fn async_main() -> Result<()> {
             session_layout.clone(),
         )));
     }
+    let limits = time_limits::Limits::from_minutes(args.idle_limit, args.session_limit);
+    if limits.any() {
+        hooks.push(Box::new(time_limits::TimeLimitHook::new(limits)));
+    }
     // With --stats-endpoint, clear the per-session stats when a connection ends.
     if let Some(stats) = stats::global() {
         hooks.push(Box::new(conn_hooks::StatsHook(Arc::clone(stats))));
@@ -5260,7 +5278,7 @@ async fn async_main() -> Result<()> {
     let mut server = RdpServer::builder()
         .with_addr(args.bind)
         .with_hybrid(tls, spki_der)
-        .with_input_handler(input_handler)
+        .with_input_handler(time_limits::WatchedInput(input_handler))
         .with_display_handler(display)
         .with_cliprdr_factory(cliprdr)
         .with_sound_factory(sound)

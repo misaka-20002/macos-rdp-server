@@ -153,6 +153,12 @@ server listens for UDP on the port it uses for TCP, so a firewall has to let bot
 Windows is known to use it. Other clients, and networks with a delay of 80 ms or more, stay on TCP, and a session goes back to
 TCP if UDP stops working.
 
+### Several people on one Mac
+
+Each person can have a Mac account of their own and use the Mac in turns, as on Windows 10 and 11: whoever is at it is
+asked before another person gets it. This is unfinished, see
+[several-users.md](macrdp-kerberos/docs/several-users.md).
+
 ### Managed Macs (MDM)
 
 `packaging-kerberos/make-profile.sh <team ID> [<key>=<value> …]` writes a configuration profile for Intune, Jamf and the
@@ -163,6 +169,7 @@ like. It allows the app to use the keyboard and mouse and to start at login, and
 | `Mode` | `control`, `extend` or `mirror` |
 | `SignIn` | `kerberos` or `password` |
 | `AllowedUser`, `OtherNames`, `DomainController`, `UserName` | Text, as in the settings; empty text means the default |
+| `IdleLimit`, `SessionLimit` | Minutes: end a session after that long without input, or that long at all. A message on the desktop says so two minutes before |
 | `LockOnDisconnect` (with `Mode` `control`), `MultipleMonitors`, `Clipboard`, `Drives`, `Printers`, `Camera`, `Microphone`, `SecurityKeys`, `Touch` | `true` or `false` |
 
 The settings app shows these greyed out, and the server doesn't start with other values, or with a value that it doesn't
