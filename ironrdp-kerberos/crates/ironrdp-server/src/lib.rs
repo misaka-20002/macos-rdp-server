@@ -21,6 +21,7 @@ mod display;
 mod echo;
 mod encoder;
 mod error;
+pub mod front_door; // (macrdp 39)
 #[cfg(feature = "egfx")]
 mod gfx;
 mod handler;

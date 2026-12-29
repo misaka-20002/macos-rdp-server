@@ -11,11 +11,33 @@ use std::path::{Path, PathBuf};
 /// `$HOME/Library/Application Support/macrdp/<name>`, where config.env lives.
 pub fn app_support_path(name: &str) -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    Some(
-        PathBuf::from(home)
-            .join("Library/Application Support/macrdp")
-            .join(name),
-    )
+    Some(app_support_path_in(Path::new(&home), name))
+}
+
+/// The same in someone's home folder.
+pub fn app_support_path_in(home: &Path, name: &str) -> PathBuf {
+    home.join("Library/Application Support/macrdp").join(name)
+}
+
+/// The user ID and home folder of the account called `name`, if there is one.
+pub fn account(name: &str) -> std::io::Result<Option<(u32, PathBuf)>> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(name)?;
+    let mut buffer = vec![0; 16 * 1024];
+    let mut found = std::ptr::null_mut();
+    // SAFETY: passwd is plain data that getpwnam_r fills in. Its strings are in `buffer`, which outlives their use.
+    unsafe {
+        let mut entry: libc::passwd = std::mem::zeroed();
+        let rc = libc::getpwnam_r(name.as_ptr(), &mut entry, buffer.as_mut_ptr(), buffer.len(), &mut found);
+        if rc != 0 {
+            return Err(std::io::Error::from_raw_os_error(rc));
+        }
+        if found.is_null() {
+            return Ok(None);
+        }
+        let home = std::ffi::CStr::from_ptr(entry.pw_dir);
+        Ok(Some((entry.pw_uid, PathBuf::from(std::ffi::OsStr::from_bytes(home.to_bytes())))))
+    }
 }
 
 /// Bind `path`, mode 0600. A socket file left by a server that is gone is

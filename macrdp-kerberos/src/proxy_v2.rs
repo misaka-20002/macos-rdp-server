@@ -104,8 +104,7 @@ pub fn source_addr(fixed: &[u8; FIXED_LEN], variable: &[u8]) -> Result<SocketAdd
 }
 
 /// A v2 PROXY header for a TCP connection from `src` to `dst` (same family),
-/// as a relay sends it. Used by tests here and in [`crate::relay_socket`].
-#[cfg(test)]
+/// as a relay sends it. [`crate::front_door`] does too.
 pub fn encode(src: SocketAddr, dst: SocketAddr) -> Vec<u8> {
     let mut out = SIGNATURE.to_vec();
     out.push(VERSION_2_PROXY);

@@ -3023,11 +3023,21 @@ async fn spawn_test_kdc(config: kdc::config::KerberosServer) -> anyhow::Result<S
 /// One Kerberos logon as `user` over TLS and CredSSP, with the server allowing `alice` only.
 /// Returns the client's result.
 async fn kerberos_logon(user: &str, credssp: bool, kerberos: bool) -> anyhow::Result<()> {
-    kerberos_logon_with(user, credssp, kerberos, false).await
+    kerberos_logon_with(user, credssp, kerberos, false, Route::Direct).await
+}
+
+/// How a client reaches the server.
+#[derive(Clone, Copy, PartialEq)]
+enum Route {
+    Direct,
+    /// Through the front door and the server's session socket.
+    FrontDoor,
+    /// The same, but another account serves the socket.
+    StolenSocket,
 }
 
 /// [`kerberos_logon`], with `remote_guard` as mstsc's /remoteGuard.
-async fn kerberos_logon_with(user: &str, credssp: bool, kerberos: bool, remote_guard: bool) -> anyhow::Result<()> {
+async fn kerberos_logon_with(user: &str, credssp: bool, kerberos: bool, remote_guard: bool, route: Route) -> anyhow::Result<()> {
     use kdc::config::{DomainUser, KerberosServer};
 
     const REALM: &str = "EXAMPLE.COM";
@@ -3069,9 +3079,15 @@ async fn kerberos_logon_with(user: &str, credssp: bool, kerberos: bool, remote_g
     let tls = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(vec![cert], key)?;
+    let tls = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+    // Behind the front door, the client must never see the server's own certificate.
+    let (server_tls, server_key) = match route {
+        Route::Direct => (tls.clone(), public_key.clone()),
+        _ => (server_tls_acceptor(), Vec::new()),
+    };
     let mut server = RdpServer::builder()
         .with_addr((Ipv4Addr::LOCALHOST, 3389))
-        .with_hybrid(tokio_rustls::TlsAcceptor::from(Arc::new(tls)), public_key.clone())
+        .with_hybrid(server_tls, server_key)
         .with_input_handler(TestInput)
         .with_display_handler(TestDisplay {
             size: ServerDesktopSize { width: 1024, height: 768 },
@@ -3079,7 +3095,11 @@ async fn kerberos_logon_with(user: &str, credssp: bool, kerberos: bool, remote_g
         .with_bitmap_codecs(crate::bitmap_codecs())
         .build();
     server.set_credentials(None);
-    server.set_kerberos_auth(Some(crate::kerberos::test_auth("localhost", REALM, &service_key, "alice", &kdc)?));
+    if route == Route::Direct {
+        server.set_kerberos_auth(Some(crate::kerberos::test_auth("localhost", REALM, &service_key, "alice", &kdc)?));
+    }
+    let front_door = crate::kerberos::test_config("localhost", REALM, &service_key, &kdc)?;
+    let front_door_key = public_key.clone();
 
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
     let mut config = client_config(1024, 768);
@@ -3129,7 +3149,35 @@ async fn kerberos_logon_with(user: &str, credssp: bool, kerberos: bool, remote_g
     };
     tokio::task::LocalSet::new()
         .run_until(async move {
-            let server_task = tokio::task::spawn_local(async move { server.run_connection(server_io).await });
+            let server_task = tokio::task::spawn_local(async move {
+                if route == Route::Direct {
+                    let _ = server.run_connection(server_io).await;
+                    return;
+                }
+                static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let dir = std::env::temp_dir().join(format!("macrdp-fd-{}-{next}", std::process::id()));
+                std::fs::create_dir_all(&dir).expect("directory");
+                let (users, socket) = (dir.join("users"), dir.join("session.sock"));
+                std::fs::write(&users, format!("alice@{REALM} = alice-mac\n")).expect("users");
+                std::fs::set_permissions(&users, std::os::unix::fs::PermissionsExt::from_mode(0o600)).expect("mode");
+                let mut source = crate::session_socket::SessionSource::bind(&socket).expect("socket");
+                // SAFETY: geteuid has no preconditions.
+                let uid = unsafe { libc::geteuid() } + u32::from(route == Route::StolenSocket);
+                let door = crate::front_door::serve_for_test(
+                    server_io,
+                    front_door,
+                    tls,
+                    front_door_key,
+                    users,
+                    (uid, socket),
+                );
+                tokio::select! {
+                    _ = server.serve(&mut source) => panic!("the server ended"),
+                    () = door => {}
+                }
+                let _ = std::fs::remove_dir_all(&dir);
+            });
             let result = tokio::time::timeout(std::time::Duration::from_secs(10), client).await;
             server_task.abort();
             result.context("the logon does not end")?
@@ -3140,6 +3188,26 @@ async fn kerberos_logon_with(user: &str, credssp: bool, kerberos: bool, remote_g
 #[tokio::test]
 async fn the_allowed_kerberos_user_gets_a_session() -> anyhow::Result<()> {
     kerberos_logon("alice", true, true).await
+}
+
+/// The client talks to the front door for the logon and to the account's server after it, over one connection.
+#[tokio::test]
+async fn the_front_door_passes_a_logged_on_client_to_its_server() -> anyhow::Result<()> {
+    kerberos_logon_with("alice", true, true, false, Route::FrontDoor).await
+}
+
+#[tokio::test]
+async fn the_front_door_refuses_everyone_else() {
+    let cases = [
+        ("mallory", true, true, Route::FrontDoor), // a valid ticket, but not in the list
+        ("alice", true, false, Route::FrontDoor),  // NTLM
+        ("alice", false, false, Route::FrontDoor), // TLS without CredSSP
+        ("alice", true, true, Route::StolenSocket),
+    ];
+    for (user, credssp, kerberos, route) in cases {
+        let error = kerberos_logon_with(user, credssp, kerberos, false, route).await.unwrap_err();
+        assert!(!error.to_string().contains("does not end"), "{user} {credssp} {kerberos}: {error:#}");
+    }
 }
 
 #[tokio::test]
@@ -3159,7 +3227,7 @@ async fn kerberos_mode_refuses_everyone_else() {
 /// The CredSSP exchange itself is tested in sspi against a mock KDC that has one.
 #[tokio::test]
 async fn remote_credential_guard_reaches_a_session_or_the_missing_computer_account() {
-    if let Err(error) = kerberos_logon_with("alice", true, true, true).await {
+    if let Err(error) = kerberos_logon_with("alice", true, true, true, Route::Direct).await {
         let error = format!("{error:#}");
         println!("remote guard: {error}");
         assert!(error.contains("sname") || error.contains("HOST"), "{error}");

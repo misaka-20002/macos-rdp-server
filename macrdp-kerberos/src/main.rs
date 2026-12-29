@@ -39,6 +39,7 @@ mod display_awake;
 mod file_promise;
 #[cfg(target_os = "macos")]
 mod file_promise_lazy;
+mod front_door;
 #[cfg(target_os = "macos")]
 mod h264;
 mod h264_sps;
@@ -68,6 +69,7 @@ mod relay_socket;
 #[cfg(target_os = "macos")]
 mod runloop_thread;
 mod security_key;
+mod session_socket;
 mod shield;
 mod side_thread;
 #[cfg(target_os = "macos")]
@@ -578,6 +580,12 @@ struct Args {
     /// Config key: RELAY_SOCKET.
     #[arg(long)]
     relay_socket: bool,
+
+    /// Serve this Mac account behind the front door (`macrdp --front-door`): take the clients that it has logged on,
+    /// through a private Unix socket, instead of listening on --bind. No password is asked for or kept.
+    #[arg(long, conflicts_with_all = ["password", "keychain", "password_file", "skip_auth", "auto_unlock",
+        "kerberos_keytab", "relay_socket", "enable_udp_multitransport", "enable_lossy_audio"])]
+    session_socket: bool,
 
     /// Don't report network characteristics to the client. By default macrdp
     /// does (MS-RDPBCGR 2.2.14 auto-detect): a 256 KiB bandwidth burst and an
@@ -2932,6 +2940,7 @@ fn main() -> Result<()> {
             None if open_settings_app() => return Ok(()),
             Some(policy::ARGUMENTS_ARG) => std::process::exit(policy::run_arguments(argv.next())),
             Some(policy::KEYS_ARG) => std::process::exit(policy::run_keys()),
+            Some(front_door::ARG) => return front_door::main(argv),
             Some(kerberos::CHECK_ARG) => std::process::exit(kerberos::run_check(argv)),
             Some(system_extension::MANAGE_ARG) => {
                 let action = argv.next().unwrap_or_default();
@@ -3837,7 +3846,8 @@ async fn async_main() -> Result<()> {
         &managed,
         &policy::Started {
             arguments: &std::env::args().skip(1).collect::<Vec<_>>(),
-            kerberos: args.kerberos_keytab.is_some(),
+            // The front door takes Kerberos logons only.
+            kerberos: args.kerberos_keytab.is_some() || args.session_socket,
             separate_password: args.separate_password,
             config_file: args.config.is_some() || std::env::args().any(|a| a.starts_with("--config")),
         },
@@ -4122,7 +4132,7 @@ async fn async_main() -> Result<()> {
     let mut rejected: Option<Zeroizing<String>> = None;
     let mut reported: Option<auth_status::Failure> = None;
     let password: Zeroizing<String> = loop {
-        if kerberos.is_some() {
+        if kerberos.is_some() || args.session_socket {
             // Never used: CredSSP checks tickets only, and auto-unlock is refused with Kerberos.
             break Zeroizing::new(String::new());
         }
@@ -5363,6 +5373,8 @@ async fn async_main() -> Result<()> {
         // No password credentials at all, so nothing can fall back to an empty one.
         server.set_credentials(None);
         server.set_kerberos_auth(Some(kerberos));
+    } else if args.session_socket {
+        server.set_credentials(None);
     } else {
         server.set_credentials(Some(Credentials {
             username: username.clone(),
@@ -5371,13 +5383,23 @@ async fn async_main() -> Result<()> {
         }));
     }
 
-    info!(
-        addr = %args.bind,
-        user = %username,
-        "macrdp listening — connect with: mstsc / xfreerdp at port {} as {}",
-        args.bind.port(),
-        username,
-    );
+    let mut session_source = args
+        .session_socket
+        .then(|| {
+            let path = local_socket::app_support_path(session_socket::SOCKET_NAME)
+                .context("--session-socket: no home directory for the socket")?;
+            session_socket::SessionSource::bind(&path)
+        })
+        .transpose()?;
+    if session_source.is_none() {
+        info!(
+            addr = %args.bind,
+            user = %username,
+            "macrdp listening — connect with: mstsc / xfreerdp at port {} as {}",
+            args.bind.port(),
+            username,
+        );
+    }
     // How soon a connection whose network is gone is dropped (TCP_DROP_SECS).
     // On by default only with lock-on-disconnect in effect (it needs a blanking
     // mode): there a dead connection keeps the Mac from locking. A blanking mode
@@ -5405,21 +5427,24 @@ async fn async_main() -> Result<()> {
     } else {
         None
     };
-    // Without --relay-socket, the TCP listener RdpServer::run would bind,
+    // Without either socket, the TCP listener RdpServer::run would bind,
     // with the drop time set on each connection.
-    let mut tcp_source = match relay_source {
-        Some(_) => None,
-        None => Some(tcp_drop::TcpDropSource::new(
+    let mut tcp_source = match (&relay_source, &session_source) {
+        (Some(_), _) | (_, Some(_)) => None,
+        (None, None) => Some(tcp_drop::TcpDropSource::new(
             ironrdp_server::TcpConnectionSource::bind(args.bind)
                 .with_context(|| format!("bind {}", args.bind))?,
             tcp_drop,
         )),
     };
     let serve = async {
+        if let Some(source) = session_source.as_mut() {
+            return server.serve(source).await;
+        }
         match (relay_source.as_mut(), tcp_source.as_mut()) {
             (Some(source), _) => server.serve(source).await,
             (None, Some(source)) => server.serve(source).await,
-            (None, None) => unreachable!("one of the two sources is bound"),
+            (None, None) => unreachable!("one of the sources is bound"),
         }
     };
     // The server future runs on this (the main) thread; the heartbeat beside

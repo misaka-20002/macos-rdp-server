@@ -1,0 +1,37 @@
+# Several users on one Mac
+
+**Unfinished.** The front door below works in tests on Linux. It isn't installed by the app yet, and it hasn't been
+tried on a Mac.
+
+Each person has an Active Directory account and a Mac account. A client connects to the Mac's one address, and the
+Active Directory account that it logs on with decides whose desktop it gets.
+
+```
+client ── TLS, Kerberos ──> macrdp --front-door ── session.sock ──> macrdp --session-socket
+                            (root, port 3389)                       (one in each Mac account)
+```
+
+- **The front door** runs as root, and is the only one that reads the keytab. It logs the client on, looks up the
+  Mac account, and passes the connection on. The login lockout and the audit log work there as they do without it.
+- **Each account's server** runs in that person's login session and doesn't listen on the network. It takes clients
+  from `~/Library/Application Support/macrdp/session.sock`, and only from root or the account itself.
+
+## Who may log on
+
+`--users` names a file with one person per line. It must belong to root with mode 0600. Changes count from the next
+logon.
+
+```
+# Active Directory user = Mac account
+alice@EXAMPLE.COM = alice
+bob@EXAMPLE.COM = bob
+```
+
+## Limits
+
+- The person must be logged in to the Mac already. A client whose account has no server running is disconnected after
+  the logon.
+- Whether macOS lets a server capture and control a session that isn't on the Mac's own screen is still to be tested.
+  Several people can work at the same time only if it does.
+- Kerberos only, and no UDP.
+- It can't be used together with the managed setting `AllowedUser`, which allows one person.

@@ -51,8 +51,15 @@ impl AllowedUser {
     }
 
     /// Active Directory account and realm names are not case-sensitive.
-    fn matches(&self, components: &[String], realm: &str) -> bool {
+    pub fn matches(&self, components: &[String], realm: &str) -> bool {
         matches!(components, [user] if user.eq_ignore_ascii_case(&self.user)) && realm.eq_ignore_ascii_case(&self.realm)
+    }
+}
+
+impl AllowedUser {
+    /// Whether both name the same account.
+    pub fn is(&self, other: &Self) -> bool {
+        self.matches(std::slice::from_ref(&other.user), &other.realm)
     }
 }
 
@@ -300,7 +307,14 @@ pub fn run_check(mut args: impl Iterator<Item = String>) -> i32 {
     i32::from(failed)
 }
 
-fn build_auth(service: &ServiceKey, allowed: AllowedUser, names: &[String], kdc: Option<&str>) -> Result<KerberosAuth> {
+/// What it takes to validate tickets for the key in `keytab`. Who may log on is up to the caller.
+pub fn server_config(keytab: &Path, names: &[String], kdc: Option<&str>) -> Result<KerberosServerConfig> {
+    let bytes = crate::read_private_file(keytab, "keytab")?;
+    let service = ServiceKey::from_keytab(&bytes).with_context(|| format!("keytab {}", keytab.display()))?;
+    build_config(&service, names, kdc)
+}
+
+fn build_config(service: &ServiceKey, names: &[String], kdc: Option<&str>) -> Result<KerberosServerConfig> {
     let kdc = kdc
         .map(|kdc| {
             let kdc = if kdc.contains("://") { kdc.to_owned() } else { format!("tcp://{kdc}:88") };
@@ -331,11 +345,15 @@ fn build_auth(service: &ServiceKey, allowed: AllowedUser, names: &[String], kdc:
             .add_service_key(&[SERVICE, name], service.key.to_vec().into())
             .map_err(|e| anyhow!("--kerberos-names {name}: {e}"))?;
     }
+    Ok(KerberosServerConfig {
+        kerberos_config: KerberosConfig::new(KdcResolution::KdcUrl(kdc), service.host.clone()),
+        server_properties: properties,
+    })
+}
+
+fn build_auth(service: &ServiceKey, allowed: AllowedUser, names: &[String], kdc: Option<&str>) -> Result<KerberosAuth> {
     Ok(KerberosAuth {
-        config: KerberosServerConfig {
-            kerberos_config: KerberosConfig::new(KdcResolution::KdcUrl(kdc), service.host.clone()),
-            server_properties: properties,
-        },
+        config: build_config(service, names, kdc)?,
         authorizer: KerberosAuthorizer::new(move |client: &ClientPrincipal| {
             let ok = allowed.matches(client.components(), client.realm());
             let client = format!("{}@{}", client.components().join("/"), client.realm());
@@ -355,16 +373,26 @@ fn build_auth(service: &ServiceKey, allowed: AllowedUser, names: &[String], kdc:
     })
 }
 
-/// The configuration of [`auth_from_keytab`] from values instead of files.
 #[cfg(test)]
-pub fn test_auth(host: &str, realm: &str, key: &[u8], user: &str, kdc: &str) -> Result<KerberosAuth> {
-    let service = ServiceKey {
+fn test_key(host: &str, realm: &str, key: &[u8]) -> ServiceKey {
+    ServiceKey {
         host: host.to_owned(),
         realm: realm.to_owned(),
         key: Zeroizing::new(key.to_vec()),
         kvno: 1,
-    };
-    build_auth(&service, AllowedUser::parse(&format!("{user}@{realm}"))?, &[], Some(kdc))
+    }
+}
+
+/// The configuration of [`server_config`] from values instead of files.
+#[cfg(test)]
+pub fn test_config(host: &str, realm: &str, key: &[u8], kdc: &str) -> Result<KerberosServerConfig> {
+    build_config(&test_key(host, realm, key), &[], Some(kdc))
+}
+
+/// The configuration of [`auth_from_keytab`] from values instead of files.
+#[cfg(test)]
+pub fn test_auth(host: &str, realm: &str, key: &[u8], user: &str, kdc: &str) -> Result<KerberosAuth> {
+    build_auth(&test_key(host, realm, key), AllowedUser::parse(&format!("{user}@{realm}"))?, &[], Some(kdc))
 }
 
 #[cfg(test)]

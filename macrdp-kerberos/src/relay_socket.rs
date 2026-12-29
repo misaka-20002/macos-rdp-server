@@ -205,7 +205,7 @@ async fn listen(listener: UnixListener, tx: mpsc::Sender<RelayedStream>, limit: 
 }
 
 /// Reads exactly the PROXY v2 header, leaving the RDP bytes after it unread.
-async fn read_header(stream: &mut UnixStream) -> io::Result<SocketAddr> {
+pub(crate) async fn read_header(stream: &mut UnixStream) -> io::Result<SocketAddr> {
     let mut fixed = [0u8; proxy_v2::FIXED_LEN];
     stream.read_exact(&mut fixed).await?;
     let len = proxy_v2::variable_len(&fixed)

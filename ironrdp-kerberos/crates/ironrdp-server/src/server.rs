@@ -1235,6 +1235,10 @@ pub enum TransportTls {
     /// the transport is already encrypted; see the preconditions on
     /// [`RdpServer::run_connection_with`].
     AlreadyDone,
+    /// (macrdp 39) The client is past TLS and CredSSP: [`admit_client`](crate::front_door::admit_client) logged it on
+    /// in another process. The stream carries its [`replay`](crate::front_door::AdmittedClient::replay) and then plain
+    /// RDP. The server checks no credentials, so only a stream from the front door may be served this way.
+    Authenticated,
 }
 
 /// A connection an embedder accepted itself and hands to
@@ -2365,7 +2369,24 @@ impl PendingConnection {
             mut credentials_handler,
         } = self;
         let security = &security;
-        let framed = TokioFramed::new(stream);
+        let mut framed = TokioFramed::new(stream);
+
+        // (macrdp 39)
+        if matches!(tls, TransportTls::Authenticated) {
+            let result = crate::front_door::resume_after_logon(&mut framed, &mut acceptor).await;
+            with_connection_handler(credentials_handler.auth_observer.as_ref(), |h| {
+                let reason = result.as_ref().err().map(ToString::to_string);
+                h.on_authenticated_from(credentials_handler.peer, result.is_ok(), reason.as_deref());
+            });
+            result?;
+            return Ok(Some(NegotiatedConnection {
+                transport: NegotiatedTransport::Offloaded(framed),
+                acceptor,
+                local_addr: None,
+                authenticated_credentials: None,
+                link_rtt_ms: None, // (macrdp 15)
+            }));
+        }
 
         let res = ironrdp_acceptor::accept_begin(framed, &mut acceptor)
             .await
@@ -2406,7 +2427,7 @@ impl PendingConnection {
                 // The stream is already past TLS (terminated at a lower
                 // layer, e.g. a WSS terminator); do NOT call
                 // tls_acceptor.accept on it.
-                TransportTls::AlreadyDone => {
+                TransportTls::AlreadyDone | TransportTls::Authenticated => {
                     let mut framed = TokioFramed::new(stream);
                     complete_security_upgrade(security, &mut framed, &mut acceptor, &mut credentials_handler).await?;
                     Ok(Some(NegotiatedConnection {
