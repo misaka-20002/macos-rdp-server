@@ -11,8 +11,13 @@
 #
 # Usage:
 #   packaging/install-ifd-handler.sh                       # install
+#   packaging/install-ifd-handler.sh --no-usb              # install without a USB trigger
 #   packaging/install-ifd-handler.sh --uninstall           # remove
 #   IFD_VID=0x2174 IFD_PID=0x2100 packaging/install-ifd-handler.sh   # set USB trigger
+#
+# --no-usb names the reader in /etc/reader.conf. macOS keeps its reader service
+# running while that file exists, and loads the readers in it at once. Apple
+# doesn't document it (seen in the reader service of macOS 27.3).
 #
 # Env:
 #   APP_DIR=/Applications   where macrdp.app is installed (to find the bundle)
@@ -23,6 +28,10 @@ set -euo pipefail
 
 DRIVERS="/usr/local/libexec/SmartCardServices/drivers"
 DEST="$DRIVERS/ifd-macrdp.bundle"
+# One reader for each file; the first line marks it as ours.
+READER_CONF=/etc/reader.conf
+MARK='# Written by install-ifd-handler.sh of macrdp'
+ours() { [ "$(head -n 1 "$READER_CONF" 2>/dev/null)" = "$MARK" ]; }
 SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SELF_DIR/.." && pwd)"
 APP_DIR="${APP_DIR:-/Applications}"
@@ -63,10 +72,23 @@ RESTART_SLOTD="{ launchctl kill SIGKILL system/com.apple.ifdreader 2>/dev/null |
 
 if [ "${1:-}" = "--uninstall" ]; then
     echo "==> Removing $DEST (admin required)"
-    run_admin "rm -rf '$DEST'; $RESTART_SLOTD"
+    if ours; then CONF="rm -f '$READER_CONF';"; else CONF=""; fi
+    run_admin "rm -rf '$DEST'; $CONF $RESTART_SLOTD"
     echo "Removed. (slotd restarted; the reader is gone on its next load.)"
     exit 0
 fi
+
+NO_USB=0
+case "${1:-}" in
+"") ;;
+--no-usb)
+    NO_USB=1
+    if [ -e "$READER_CONF" ] && ! ours; then
+        echo "$READER_CONF is there already and isn't ours; add the reader to it by hand." >&2
+        exit 1
+    fi ;;
+*) echo "unknown option $1" >&2; exit 2 ;;
+esac
 
 # 1. Locate the handler bundle: embedded next to this script (DMG/app install),
 #    then the installed app, then a staged build, else build one from the repo.
@@ -99,7 +121,7 @@ echo "==> Source bundle: $SRC"
 # 1b. If no trigger was given explicitly and we're interactive, offer to pick an
 #     attached USB device (the helper lists them + prints the VID/PID). Skipping
 #     it (or running non-interactively) keeps the bundle's default trigger.
-if [ -z "${IFD_VID:-}" ] && [ -z "${IFD_PID:-}" ] && [ -t 0 ] && [ -x "$SELF_DIR/select-usb-trigger.sh" ]; then
+if [ "$NO_USB" = 0 ] && [ -z "${IFD_VID:-}" ] && [ -z "${IFD_PID:-}" ] && [ -t 0 ] && [ -x "$SELF_DIR/select-usb-trigger.sh" ]; then
     if SEL="$("$SELF_DIR/select-usb-trigger.sh")"; then
         IFD_VID="${SEL%% *}"
         IFD_PID="${SEL##* }"
@@ -123,7 +145,7 @@ fi
 # 3. Hint (non-interactive only): which USB devices are attached, so a headless
 #    caller knows what VID/PID to pass. Interactive runs already chose above via
 #    select-usb-trigger.sh, so skip the raw dump there.
-if [ -z "${IFD_VID:-}" ] && [ -z "${IFD_PID:-}" ]; then
+if [ "$NO_USB" = 0 ] && [ -z "${IFD_VID:-}" ] && [ -z "${IFD_PID:-}" ]; then
     echo "==> Using the bundle's default USB trigger. To bind a specific device, pass"
     echo "    IFD_VID=0x.. IFD_PID=0x.. (find them with packaging/select-usb-trigger.sh)."
     echo "==> Attached USB devices (the driver loads on a hotplug matching its VID/PID):"
@@ -140,11 +162,19 @@ STAGE_DIR="$(mktemp -d)"
 STAGED="$STAGE_DIR/ifd-macrdp.bundle"
 cp -R "$SRC" "$STAGED"
 
+CONF=""
+if [ "$NO_USB" = 1 ]; then
+    # LIBPATH is the bundle here, not the library in it as in pcsc-lite.
+    printf '%s\n' "$MARK" 'FRIENDLYNAME "macrdp"' 'DEVICENAME /dev/null' "LIBPATH $DEST" 'CHANNELID 1' \
+        > "$STAGE_DIR/reader.conf"
+    CONF="install -m 644 -o root -g wheel '$STAGE_DIR/reader.conf' '$READER_CONF' &&"
+fi
+
 # 5. Install (privileged): copy in, fix ownership, restart slotd. The copy/chown
 #    are &&-guarded (a failure aborts and surfaces via osascript's nonzero exit —
 #    NOT masked); only the slotd restart is best-effort.
 echo "==> Installing to $DEST (admin required)"
-run_admin "mkdir -p '$DRIVERS' && rm -rf '$DEST' && cp -R '$STAGED' '$DEST' && chown -R root:wheel '$DEST' && $RESTART_SLOTD"
+run_admin "mkdir -p '$DRIVERS' && rm -rf '$DEST' && cp -R '$STAGED' '$DEST' && chown -R root:wheel '$DEST' && $CONF $RESTART_SLOTD"
 rm -rf "$STAGE_DIR"
 
 # Verify the copy actually landed (osascript can mask some failures).
@@ -152,6 +182,19 @@ rm -rf "$STAGE_DIR"
     echo "ERROR: install did not land $DEST/Contents/MacOS/libifd_macrdp.dylib" >&2
     exit 1
 }
+
+if [ "$NO_USB" = 1 ]; then
+    cat <<EOF
+
+Installed: $DEST, without a USB trigger ($READER_CONF).
+
+Verify the reader registered:  system_profiler SPSmartCardsDataType
+If it isn't there, macOS may want your approval: look for it in System Settings >
+General > Login Items & Extensions, turn it on, and run this again.
+Uninstall:                     packaging/install-ifd-handler.sh --uninstall
+EOF
+    exit 0
+fi
 
 cat <<EOF
 

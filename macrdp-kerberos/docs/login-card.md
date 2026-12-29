@@ -17,12 +17,14 @@ paired the two. The account's password goes on working.
 It keeps the card of one test account in the reader until it is stopped, and shows its PIN. For everyone at the Mac who
 knows the PIN, the card opens the account while it is there.
 
-1. Install the reader, and choose a USB device that stays plugged in: macOS loads the reader when that device is
-   plugged in, so plug it in again afterwards.
+1. Install the reader:
 
    ```
-   packaging/install-ifd-handler.sh
+   packaging/install-ifd-handler.sh --no-usb
    ```
+
+   macOS may ask you to allow it in System Settings > General > Login Items & Extensions. Without `--no-usb` it is
+   loaded when a USB device of your choice is plugged in, which is the way that Apple documents.
 2. Put the card into the reader:
 
    ```

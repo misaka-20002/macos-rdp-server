@@ -75,6 +75,9 @@ packaging/select-usb-trigger.sh                       # list devices, print VID/
 IFD_VID=0x2174 IFD_PID=0x2100 packaging/install-ifd-handler.sh   # bind explicitly
 ```
 
+`--no-usb` needs no device at all: it names the reader in `/etc/reader.conf`, which macOS's reader service also reads.
+Apple doesn't document that, and it is still to be tried on a Mac.
+
 Then verify the reader registered with `system_profiler SPSmartCardsDataType`.
 
 > macOS-only. **macOS loads a third-party IFD driver only on a USB *hotplug***
