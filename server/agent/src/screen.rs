@@ -1,5 +1,5 @@
 //! The display that the client's window is for this desktop: macOS draws the desktop in the window's size. It is there
-//! only while a client sees the desktop.
+//! only while a client sees the desktop, and until the login window is on the screen after that.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -19,6 +19,10 @@ const SERIAL: u32 = 0x0020_0000;
 const REFRESH_HZ: u32 = 60;
 /// How long macOS may take to let go of the last display, or to change the main one.
 const PATIENCE: Duration = Duration::from_secs(2);
+/// Orders come in pairs: the one after "withdraw" may need the display still.
+const STAYS: Duration = Duration::from_millis(500);
+/// For a login window that no client sees yet.
+const ANY_SIZE: (u16, u16) = (1920, 1080);
 
 #[derive(Clone, Default)]
 pub struct Screen {
@@ -122,11 +126,32 @@ impl Screen {
     pub fn remove(&self) {
         let (asked, screen) = (self.ask(), self.clone());
         std::thread::spawn(move || {
-            let mut display = screen.display();
-            if screen.still_wanted(asked).is_ok() && display.take().is_some() {
-                info!("the display is gone");
-            }
+            std::thread::sleep(STAYS);
+            screen.remove_now(asked);
         });
+    }
+
+    fn remove_now(&self, asked: u32) {
+        let mut display = self.display();
+        if self.still_wanted(asked).is_ok() && display.take().is_some() {
+            info!("the display is gone");
+        }
+    }
+
+    /// Does something for which macOS needs a display, whatever its size. May take seconds.
+    pub fn with_any<T>(&self, asked: u32, work: impl FnOnce() -> T) -> T {
+        {
+            let mut display = self.display();
+            if self.still_wanted(asked).is_ok() && display.is_none() {
+                match create(ANY_SIZE) {
+                    Ok(made) => *display = Some(made),
+                    Err(error) => warn!(error = format!("{error:#}"), "no display for the login window"),
+                }
+            }
+        }
+        let done = work();
+        self.remove_now(asked);
+        done
     }
 }
 

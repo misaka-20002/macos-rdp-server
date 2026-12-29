@@ -226,6 +226,24 @@ fn at_login_window() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
+fn lock_desktop() {
+    let path = c"/System/Library/PrivateFrameworks/login.framework/Versions/Current/login";
+    // SAFETY: a system library that stays loaded, and a function without arguments.
+    let status = unsafe {
+        let library = libc::dlopen(path.as_ptr(), libc::RTLD_LAZY);
+        let lock = if library.is_null() {
+            std::ptr::null_mut()
+        } else {
+            libc::dlsym(library, c"SACLockScreenImmediate".as_ptr())
+        };
+        (!lock.is_null()).then(|| std::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn() -> i32>(lock)())
+    };
+    match status {
+        Some(0) => info!("asked macOS to lock the desktop"),
+        _ => tracing::error!(?status, "THE DESKTOP MAY BE OPEN: macOS doesn't lock it"),
+    }
+}
+
 impl Desktop for ThisDesktop {
     fn show(&mut self, wanted: &Wanted, to: &Outgoing) {
         self.stop();
@@ -288,23 +306,8 @@ impl Desktop for ThisDesktop {
 
     fn lock(&mut self) {
         self.client.left();
-        if at_login_window() {
-            return;
-        }
-        let path = c"/System/Library/PrivateFrameworks/login.framework/Versions/Current/login";
-        // SAFETY: a system library that stays loaded, and a function without arguments.
-        let status = unsafe {
-            let library = libc::dlopen(path.as_ptr(), libc::RTLD_LAZY);
-            let lock = if library.is_null() {
-                std::ptr::null_mut()
-            } else {
-                libc::dlsym(library, c"SACLockScreenImmediate".as_ptr())
-            };
-            (!lock.is_null()).then(|| std::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn() -> i32>(lock)())
-        };
-        match status {
-            Some(0) => info!("asked macOS to lock the desktop"),
-            _ => tracing::error!(?status, "THE DESKTOP MAY BE OPEN: macOS doesn't lock it"),
+        if !at_login_window() {
+            lock_desktop();
         }
     }
 
@@ -317,9 +320,16 @@ impl Desktop for ThisDesktop {
 
     fn show_login_window(&mut self) {
         self.client.left();
-        std::thread::spawn(|| {
-            if !crate::console::switch_to_login_window() {
+        let (screen, asked) = (self.screen.clone(), self.screen.ask());
+        std::thread::spawn(move || {
+            // A display made now would go to the person who is on the screen.
+            if !crate::console::on_console() {
+                return;
+            }
+            // Without any display, macOS makes a login window but doesn't change to it.
+            if !screen.with_any(asked, crate::console::switch_to_login_window) {
                 warn!("macOS doesn't show the login window");
+                lock_desktop();
             }
         });
     }
