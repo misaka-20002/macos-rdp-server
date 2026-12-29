@@ -51,7 +51,7 @@ pub fn layout((width, height): (u16, u16)) -> (Rect, Rect) {
     let s = scale(width, height);
     let (w, h) = ((560 * s).min(width), (280 * s).min(height));
     let card = Rect { x: (width - w) / 2, y: (height - h) / 2, w, h };
-    let (bw, bh) = ((230 * s).min(w), (34 * s).min(h));
+    let (bw, bh) = ((290 * s).min(w), (34 * s).min(h));
     let button = Rect {
         x: (card.x + w).saturating_sub(32 * s + bw).max(card.x),
         y: (card.y + h).saturating_sub(28 * s + bh).max(card.y),
@@ -81,7 +81,7 @@ pub fn draw(size: (u16, u16), message: &str) -> Vec<u8> {
     text::draw(&mut canvas, below, &message, 13.0 * points, false, INK, false);
     let button = Rect { x: button.x - card.x, y: button.y - card.y, ..button };
     canvas.fill(button, BUTTON);
-    text::draw(&mut canvas, button, "打开桌面 · Open Desktop", 14.0 * points, false, CARD, true);
+    text::draw(&mut canvas, button, "打开桌面 (Enter) · Open Desktop", 14.0 * points, false, CARD, true);
     canvas.pixels
 }
 

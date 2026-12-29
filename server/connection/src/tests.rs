@@ -11,6 +11,9 @@ use ironrdp_dvc::DrdynvcClient;
 use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler as ClientHandler, Surface};
 use ironrdp_egfx::decode::{DecodedFrame, DecoderResult, H264Decoder};
 use ironrdp_tokio::{FramedWrite as _, TokioFramed};
+use ironrdp_pdu::input::fast_path::FastPathInputEvent;
+use ironrdp_pdu::input::mouse::PointerFlags;
+use ironrdp_pdu::input::MousePdu;
 use link::ToAgent;
 use tokio::net::{TcpStream, UnixListener};
 
@@ -156,7 +159,11 @@ fn config() -> Config {
 }
 
 /// Connects, and does what the server says until the connection ends.
-async fn client(address: SocketAddr, shown: UnboundedSender<Shown>) -> Result<()> {
+async fn client(
+    address: SocketAddr,
+    shown: UnboundedSender<Shown>,
+    mut input: UnboundedReceiver<Vec<FastPathInputEvent>>,
+) -> Result<()> {
     let gfx = GraphicsPipelineClient::new(Box::new(Watches(shown)), Some(Box::new(Gray)));
     let mut connector = ClientConnector::new(config(), (Ipv4Addr::LOCALHOST, 0).into())
         .with_static_channel(DrdynvcClient::new().with_dynamic_channel(gfx));
@@ -196,8 +203,14 @@ async fn client(address: SocketAddr, shown: UnboundedSender<Shown>) -> Result<()
     .build();
     let mut image = DecodedImage::new(PixelFormat::RgbA32, PAGE.0, PAGE.1);
     loop {
-        let (action, payload) = framed.read_pdu().await?;
-        for output in stage.process(&mut image, action, &payload, None)? {
+        let outputs = tokio::select! {
+            pdu = framed.read_pdu() => {
+                let (action, payload) = pdu?;
+                stage.process(&mut image, action, &payload, None)?
+            }
+            Some(events) = input.recv() => stage.process_fastpath_input(&mut image, &events)?,
+        };
+        for output in outputs {
             match output {
                 ActiveStageOutput::ResponseFrame(frame) => framed.write_all(&frame).await?,
                 ActiveStageOutput::DeactivateAll => anyhow::bail!("the server deactivated the client"),
@@ -258,7 +271,8 @@ async fn a_client_changes_20_times_in_one_connection() -> Result<()> {
             tokio::task::spawn_local(pretend_agent(listener));
             tokio::time::sleep(Duration::from_millis(200)).await;
             let (shown_tx, mut shown) = unbounded_channel();
-            let mut client = tokio::task::spawn_local(client(port, shown_tx));
+            let (input, input_rx) = unbounded_channel();
+            let mut client = tokio::task::spawn_local(client(port, shown_tx, input_rx));
             let mut seen = Vec::new();
             let page = Shown::Screen(PAGE.0.into(), PAGE.1.into());
             let done = async {
@@ -266,11 +280,27 @@ async fn a_client_changes_20_times_in_one_connection() -> Result<()> {
                 while seen.iter().filter(|s| **s == page).count() <= TIMES || seen.last() != Some(&Shown::Picture) {
                     seen.push(shown.recv().await.expect("the client goes on"));
                 }
+                // After that, the button on the page opens it.
+                let (_, button) = page::layout(PAGE);
+                let at = |flags| {
+                    FastPathInputEvent::MouseEvent(MousePdu {
+                        flags,
+                        number_of_wheel_rotation_units: 0,
+                        x_position: (button.x + button.w / 2) as u16,
+                        y_position: (button.y + button.h / 2) as u16,
+                    })
+                };
+                let left = PointerFlags::LEFT_BUTTON;
+                for flags in [PointerFlags::MOVE, left | PointerFlags::DOWN, left] {
+                    input.send(vec![at(flags)]).unwrap();
+                }
+                let desktop = Shown::Screen(DESKTOP.0.into(), DESKTOP.1.into());
+                while shown.recv().await.expect("the client goes on") != desktop {}
             };
             tokio::select! {
                 () = done => {}
                 end = &mut client => panic!("the client ended: {end:?}"),
-                () = tokio::time::sleep(Duration::from_secs(60)) => panic!("it takes too long"),
+                () = tokio::time::sleep(Duration::from_secs(20)) => panic!("it takes too long"),
             }
             assert!(!client.is_finished());
             seen

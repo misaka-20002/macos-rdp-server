@@ -17,6 +17,7 @@ const OPENING: Duration = Duration::from_secs(10);
 /// A picture that the client doesn't confirm for this long doesn't hold up the next ones.
 const UNSEEN: Duration = Duration::from_secs(1);
 const F12: u8 = 0x58;
+const ENTER: u8 = 0x1C;
 
 /// The client's side.
 pub trait Client {
@@ -63,6 +64,8 @@ pub struct Stage<C> {
     /// The first picture of this desktop, until it is confirmed.
     first: Option<u32>,
     slowest: Duration,
+    /// Of the mouse, since the page is there.
+    moves: u32,
     ctrl: bool,
     alt: bool,
 }
@@ -84,6 +87,7 @@ impl<C: Client> Stage<C> {
             silent: false,
             first: None,
             slowest: Duration::ZERO,
+            moves: 0,
             ctrl: false,
             alt: false,
         }
@@ -128,6 +132,7 @@ impl<C: Client> Stage<C> {
 
     fn page(&mut self, message: &str) {
         self.change(On::Page);
+        self.moves = 0;
         if let Some(client) = &mut self.client {
             client.page(message);
         }
@@ -254,6 +259,10 @@ impl<C: Client> Stage<C> {
             }
             return;
         }
+        if self.on == On::Page && code == ENTER && down {
+            info!("Enter on the page");
+            return self.open();
+        }
         self.input(ToAgent::Key { code, extended, down });
     }
 
@@ -264,13 +273,11 @@ impl<C: Client> Stage<C> {
             MouseButton::Middle => Some(Button::Middle),
             _ => None,
         };
+        if self.on == On::Page {
+            return self.mouse_on_page(event);
+        }
         match *event {
             MouseEvent::Move { x, y } => self.input(ToAgent::Move { x, y }),
-            MouseEvent::Button { x, y, button: MouseButton::Left, pressed: false }
-                if self.on == On::Page && self.client.as_ref().is_some_and(|client| client.is_button(x, y)) =>
-            {
-                self.open();
-            }
             MouseEvent::Button { x, y, button: which, pressed: down } => {
                 if let Some(button) = button(which) {
                     self.input(ToAgent::Click { x, y, button, down });
@@ -279,6 +286,23 @@ impl<C: Client> Stage<C> {
             MouseEvent::VerticalScroll { value } => self.input(ToAgent::Wheel { x: 0, y: value }),
             MouseEvent::HorizontalScroll { value } => self.input(ToAgent::Wheel { x: value, y: 0 }),
             _ => {}
+        }
+    }
+
+    /// Pressing the button is enough: not every client tells of the release at the same place.
+    fn mouse_on_page(&mut self, event: &MouseEvent) {
+        if matches!(event, MouseEvent::Move { .. } | MouseEvent::RelMove { .. }) {
+            self.moves += 1;
+            if self.moves == 1 {
+                info!(?event, "the mouse moves on the page");
+            }
+            return;
+        }
+        let hit = matches!(*event, MouseEvent::Button { x, y, button: MouseButton::Left, pressed: true }
+            if self.client.as_ref().is_some_and(|client| client.is_button(x, y)));
+        info!(?event, hit, moves = self.moves, "the mouse on the page");
+        if hit {
+            self.open();
         }
     }
 
@@ -335,7 +359,7 @@ mod tests {
         FromAgent::Picture { show, width: 800, height: 600, key }
     }
 
-    const CLICK: MouseEvent = MouseEvent::Button { x: 5, y: 5, button: MouseButton::Left, pressed: false };
+    const CLICK: MouseEvent = MouseEvent::Button { x: 5, y: 5, button: MouseButton::Left, pressed: true };
 
     #[tokio::test(start_paused = true)]
     async fn the_page_stays_until_the_desktop_is_there() {
