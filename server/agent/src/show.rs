@@ -2,7 +2,7 @@
 //! sent last, however many pictures were left out before.
 
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -34,6 +34,8 @@ const LARGEST: (u16, u16) = (4096, 2304);
 
 /// How long a new display may take to be known everywhere.
 const APPEARS: Duration = Duration::from_secs(2);
+/// When the capture of a display that was new starts again, see [`Shown::doubtful`].
+const SETTLED: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 struct Pipeline {
@@ -68,6 +70,12 @@ struct Shown {
     /// The display that is captured.
     display: u32,
     size: (u16, u16),
+    /// How many pictures macOS has given.
+    pictures: Arc<AtomicU32>,
+    since: Instant,
+    /// The display was made just before, beside another one. The client then saw an empty desktop, while its input went
+    /// to the right one, until the capture started again (macOS 27.3.1). Why isn't known.
+    doubtful: bool,
 }
 
 impl Drop for Shown {
@@ -123,7 +131,7 @@ fn find_display(id: u32) -> Result<SCDisplay> {
 }
 
 /// Sends a display in this size.
-fn start(show: u32, id: u32, (width, height): (u16, u16), pipeline: SharedPipeline, to: &Outgoing) -> Result<Shown> {
+fn start(show: u32, (id, new): (u32, bool), (width, height): (u16, u16), pipeline: SharedPipeline, to: &Outgoing) -> Result<Shown> {
     let display = find_display(id)?;
     let mut encoder = Encoder::new(width, height, FPS, BITRATE, 60.0)?;
     let encoded = encoder.take_receiver().context("no output")?;
@@ -153,6 +161,8 @@ fn start(show: u32, id: u32, (width, height): (u16, u16), pipeline: SharedPipeli
     let filter = SCContentFilter::create().with_display(&display).with_excluding_windows(&[]).build();
     let stopped = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&stopped);
+    let pictures = Arc::new(AtomicU32::new(0));
+    let count = Arc::clone(&pictures);
     let failed = ErrorHandler::new(move |error| {
         warn!(?error, "macOS stopped the capture");
         flag.store(true, Ordering::Relaxed);
@@ -164,13 +174,15 @@ fn start(show: u32, id: u32, (width, height): (u16, u16), pipeline: SharedPipeli
                 return;
             }
             if let Some(picture) = sample.image_buffer() {
+                count.fetch_add(1, Ordering::Relaxed);
                 lock(&pipeline).send(|flow| flow.picture(picture));
             }
         },
         SCStreamOutputType::Screen,
     );
     stream.start_capture().map_err(|error| anyhow!("the capture doesn't start: {error:?}"))?;
-    Ok(Shown { stream, stopped, display: id, size: (width, height) })
+    let doubtful = new && CGDisplay::active_displays().is_ok_and(|displays| displays.len() > 1);
+    Ok(Shown { stream, stopped, display: id, size: (width, height), pictures, since: Instant::now(), doubtful })
 }
 
 pub struct ThisDesktop {
@@ -202,9 +214,10 @@ impl ThisDesktop {
     fn stop(&mut self) {
         self.starting = None;
         self.pipeline = SharedPipeline::default();
-        if self.shown.take().is_some() {
+        if let Some(shown) = self.shown.take() {
             self.client.stop();
-            info!("the desktop isn't shown any more");
+            let (pictures, seconds) = (shown.pictures.load(Ordering::Relaxed), shown.since.elapsed().as_secs());
+            info!(pictures, seconds, "the desktop isn't shown any more");
         }
         if let Some(mut awake) = self.awake.take() {
             let _ = awake.kill();
@@ -237,7 +250,7 @@ impl Desktop for ThisDesktop {
             let display = if login_window || crate::console::on_console() {
                 fit_or_main(&screen, asked, size, !login_window)
             } else {
-                Ok(CGDisplay::main().id)
+                Ok((CGDisplay::main().id, false))
             };
             let shown = display.and_then(|display| start(show, display, size, pipeline, &to));
             info!(show, ?size, ok = shown.is_ok(), ms = since.elapsed().as_millis(), "the capture started");
@@ -268,6 +281,7 @@ impl Desktop for ThisDesktop {
         lock(&self.pipeline).send(Flow::lost);
         anyhow::ensure!(!shown.stopped.load(Ordering::Relaxed), "macOS stopped the capture");
         anyhow::ensure!(shown.display == CGDisplay::main().id, "another display is the main one now");
+        anyhow::ensure!(!shown.doubtful || shown.since.elapsed() < SETTLED, "its display was new; capturing it again");
         Ok(())
     }
 

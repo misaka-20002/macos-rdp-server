@@ -75,8 +75,9 @@ impl Screen {
         self.display.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Makes the display, or changes its size, and makes it the main one. Gives its ID. May take seconds.
-    pub fn fit(&self, asked: u32, size: (u16, u16), windows: bool) -> Result<u32> {
+    /// Makes the display, or changes its size, and makes it the main one. Gives its ID, and
+    /// whether it is new. May take seconds.
+    pub fn fit(&self, asked: u32, size: (u16, u16), windows: bool) -> Result<(u32, bool)> {
         let since = Instant::now();
         let mut display = self.display();
         self.still_wanted(asked)?;
@@ -111,7 +112,7 @@ impl Screen {
                 info!(windows, "brought the windows to the client's display");
             });
         }
-        Ok(id)
+        Ok((id, made))
     }
 
     /// The windows go to another display.
@@ -127,10 +128,10 @@ impl Screen {
 }
 
 /// The display to show: one of the client's own if it works.
-pub fn fit_or_main(screen: &Screen, asked: u32, size: (u16, u16), windows: bool) -> Result<u32> {
+pub fn fit_or_main(screen: &Screen, asked: u32, size: (u16, u16), windows: bool) -> Result<(u32, bool)> {
     screen.fit(asked, size, windows).or_else(|error| {
         screen.still_wanted(asked)?;
         warn!(error = format!("{error:#}"), "no display of the client's own; showing the main one");
-        Ok(CGDisplay::main().id)
+        Ok((CGDisplay::main().id, false))
     })
 }
