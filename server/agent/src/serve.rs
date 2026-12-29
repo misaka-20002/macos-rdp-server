@@ -212,7 +212,8 @@ impl<D: Desktop> Agent<D> {
             return;
         }
         let Err(error) = self.desktop.check() else { return };
-        let since = self.failed.map_or(now, |(since, _)| since);
+        // One from long ago is over: the pictures came again since.
+        let since = self.failed.filter(|(_, last)| now - *last < TRIES).map_or(now, |(since, _)| since);
         let reason = format!("{error:#}");
         warn!(reason, "the desktop can't be shown");
         if now - since > TRIES {
@@ -441,6 +442,24 @@ mod tests {
         }
         assert!((15..25).contains(&s.did.borrow().len()));
         assert_eq!(s.service.try_recv().unwrap().0, FromAgent::Failed { show: 1, reason: "no screen".into() });
+        assert!(s.service.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_from_long_ago_doesn_t_count() {
+        let mut s = setup(false);
+        s.agent.handle(Event::Orders(control::ToAgent::Permit { permit: 1 }));
+        s.agent.handle(show(1));
+        for works in [false, true, false] {
+            s.agent.desktop.works = works;
+            for _ in 0..100 {
+                tokio::time::advance(TICK * 2).await;
+                s.agent.check();
+                if !works {
+                    break;
+                }
+            }
+        }
         assert!(s.service.try_recv().is_err());
     }
 

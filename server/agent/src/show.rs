@@ -1,26 +1,29 @@
-//! Captures the Mac's main display, encodes it and sends it. What is on the screen when the client has caught up is
+//! Captures the client's display, encodes it and sends it. What is on the screen when the client has caught up is
 //! sent last, however many pictures were left out before.
 
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context as _, Result};
 use core_graphics::display::CGDisplay;
 use link::control::Pin;
-use link::{FromAgent, ToAgent, IN_FLIGHT};
+use link::{FromAgent, ToAgent};
 use screencapturekit::cm::CMSampleBuffer;
 use screencapturekit::cv::CVPixelBuffer;
 use screencapturekit::prelude::{
     CMTime, PixelFormat, SCContentFilter, SCStream, SCStreamConfiguration, SCStreamOutputType,
 };
-use screencapturekit::shareable_content::SCShareableContent;
+use screencapturekit::shareable_content::{SCDisplay, SCShareableContent};
 use screencapturekit::stream::delegate_trait::ErrorHandler;
 use tracing::{info, warn};
 
 use crate::client::Client;
+use crate::screen::{fit_or_main, Screen};
 use crate::videotoolbox::{EncodedFrame, Encoder};
+use agent::flow::Flow;
 use agent::serve::{Desktop, Outgoing, Wanted};
 
 const FPS: u32 = 60;
@@ -28,39 +31,37 @@ const BITRATE: u32 = 30_000_000;
 /// What H.264 level 5.2 and mstsc can show.
 const LARGEST: (u16, u16) = (4096, 2304);
 
+/// How long a new display may take to be known everywhere.
+const APPEARS: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
 struct Pipeline {
-    encoder: Encoder,
-    /// Pictures that the client hasn't seen.
-    in_flight: usize,
-    /// The newest one that had to wait.
-    waiting: Option<CVPixelBuffer>,
+    /// None until the capture starts.
+    encoder: Option<Encoder>,
+    flow: Flow<CVPixelBuffer>,
 }
 
 impl Pipeline {
-    fn picture(&mut self, picture: CVPixelBuffer) {
-        if self.in_flight >= IN_FLIGHT {
-            self.waiting = Some(picture);
-            return;
-        }
-        self.waiting = None;
-        match self.encoder.encode_pixel_buffer(&picture, false) {
-            Ok(()) => self.in_flight += 1,
-            Err(error) => warn!(error = format!("{error:#}"), "can't encode a picture"),
+    /// What `next` gives goes to the encoder.
+    fn send(&mut self, next: impl FnOnce(&mut Flow<CVPixelBuffer>) -> Option<CVPixelBuffer>) {
+        let (Some(picture), Some(encoder)) = (next(&mut self.flow), &mut self.encoder) else { return };
+        if let Err(error) = encoder.encode_pixel_buffer(&picture, false) {
+            warn!(error = format!("{error:#}"), "can't encode a picture");
         }
     }
+}
 
-    fn seen(&mut self) {
-        self.in_flight = self.in_flight.saturating_sub(1);
-        if let Some(picture) = self.waiting.take() {
-            self.picture(picture);
-        }
-    }
+/// Of the capture that runs or is about to. The client's answers count from its first picture on, which comes before
+/// the capture is known to have started.
+type SharedPipeline = Arc<Mutex<Pipeline>>;
+
+fn lock(pipeline: &SharedPipeline) -> MutexGuard<'_, Pipeline> {
+    pipeline.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// A desktop that is being sent.
 struct Shown {
     stream: SCStream,
-    pipeline: Arc<Mutex<Pipeline>>,
     /// macOS stopped the capture.
     stopped: Arc<AtomicBool>,
     /// The display that is captured.
@@ -98,14 +99,31 @@ fn annex_b(frame: &EncodedFrame) -> Vec<u8> {
     out
 }
 
-fn start(show: u32, (width, height): (u16, u16), to: &Outgoing) -> Result<Shown> {
-    let main = CGDisplay::main();
-    let content = SCShareableContent::get().map_err(|error| anyhow!("{error:?} (is Screen Recording allowed?)"))?;
-    let display = content.displays().into_iter().find(|display| display.display_id() == main.id);
-    let display = display.context("no main display")?;
-    // The encoder takes even sizes only.
-    let (width, height) = (width.min(LARGEST.0) & !1, height.min(LARGEST.1) & !1);
+/// The encoder takes even sizes only.
+fn picture_size((width, height): (u16, u16)) -> (u16, u16) {
+    (width.min(LARGEST.0) & !1, height.min(LARGEST.1) & !1)
+}
 
+fn find_display(id: u32) -> Result<SCDisplay> {
+    let since = Instant::now();
+    loop {
+        // Only the displays matter here, and a list of all windows can take macOS seconds.
+        let content = SCShareableContent::create()
+            .with_exclude_desktop_windows(true)
+            .with_on_screen_windows_only(true)
+            .get()
+            .map_err(|error| anyhow!("{error:?} (is Screen Recording allowed?)"))?;
+        if let Some(display) = content.displays().into_iter().find(|display| display.display_id() == id) {
+            return Ok(display);
+        }
+        anyhow::ensure!(since.elapsed() < APPEARS, "macOS doesn't let display {id} be captured");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Sends a display in this size.
+fn start(show: u32, id: u32, (width, height): (u16, u16), pipeline: SharedPipeline, to: &Outgoing) -> Result<Shown> {
+    let display = find_display(id)?;
     let mut encoder = Encoder::new(width, height, FPS, BITRATE, 60.0)?;
     let encoded = encoder.take_receiver().context("no output")?;
     let to = to.clone();
@@ -118,7 +136,7 @@ fn start(show: u32, (width, height): (u16, u16), to: &Outgoing) -> Result<Shown>
             }
         }
     })?;
-    let pipeline = Arc::new(Mutex::new(Pipeline { encoder, in_flight: 0, waiting: None }));
+    lock(&pipeline).encoder = Some(encoder);
 
     let config = SCStreamConfiguration::new()
         .with_width(width.into())
@@ -139,26 +157,27 @@ fn start(show: u32, (width, height): (u16, u16), to: &Outgoing) -> Result<Shown>
         flag.store(true, Ordering::Relaxed);
     });
     let mut stream = SCStream::new_with_delegate(&filter, &config, failed);
-    let pictures = Arc::clone(&pipeline);
     stream.add_output_handler(
         move |sample: CMSampleBuffer, _| {
             if sample.frame_status().is_some_and(|status| !status.has_content()) {
                 return;
             }
             if let Some(picture) = sample.image_buffer() {
-                pictures.lock().unwrap_or_else(PoisonError::into_inner).picture(picture);
+                lock(&pipeline).send(|flow| flow.picture(picture));
             }
         },
         SCStreamOutputType::Screen,
     );
     stream.start_capture().map_err(|error| anyhow!("the capture doesn't start: {error:?}"))?;
-    Ok(Shown { stream, pipeline, stopped, display: main.id, size: (width, height) })
+    Ok(Shown { stream, stopped, display: id, size: (width, height) })
 }
 
 pub struct ThisDesktop {
     shown: Option<Shown>,
     /// The capture starts on a thread of its own: macOS may take long, and a lock must not wait for that.
     starting: Option<(Wanted, Receiver<Result<Shown>>)>,
+    pipeline: SharedPipeline,
+    screen: Screen,
     client: Client,
     /// Keeps the display on.
     awake: Option<Child>,
@@ -166,7 +185,28 @@ pub struct ThisDesktop {
 
 impl ThisDesktop {
     pub fn new(options: &[String]) -> Result<Self> {
-        Ok(Self { shown: None, starting: None, client: Client::new(options)?, awake: None })
+        Ok(Self {
+            shown: None,
+            starting: None,
+            pipeline: SharedPipeline::default(),
+            screen: Screen::default(),
+            client: Client::new(options)?,
+            awake: None,
+        })
+    }
+
+    /// The display stays.
+    fn stop(&mut self) {
+        self.starting = None;
+        self.pipeline = SharedPipeline::default();
+        if self.shown.take().is_some() {
+            self.client.stop();
+            info!("the desktop isn't shown any more");
+        }
+        if let Some(mut awake) = self.awake.take() {
+            let _ = awake.kill();
+            let _ = awake.wait();
+        }
     }
 }
 
@@ -178,17 +218,25 @@ fn at_login_window() -> bool {
 
 impl Desktop for ThisDesktop {
     fn show(&mut self, wanted: &Wanted, to: &Outgoing) {
-        self.hide();
+        self.stop();
         let _ = Command::new("/usr/bin/caffeinate").args(["-u", "-t", "1"]).spawn().map(|mut child| {
             std::thread::spawn(move || child.wait());
         });
         let me = std::process::id().to_string();
         self.awake = Command::new("/usr/bin/caffeinate").args(["-d", "-w", &me]).spawn().ok();
-        let (show, size, to) = (wanted.show, wanted.size, to.clone());
+        let (show, size, to) = (wanted.show, picture_size(wanted.size), to.clone());
+        let (pipeline, screen, asked) = (Arc::clone(&self.pipeline), self.screen.clone(), self.screen.ask());
+        let login_window = at_login_window();
         let (done, started) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let since = std::time::Instant::now();
-            let shown = start(show, size, &to);
+            let since = Instant::now();
+            // Off the screen, a new display would go to the person who is on it.
+            let display = if login_window || crate::console::on_console() {
+                fit_or_main(&screen, asked, size, !login_window)
+            } else {
+                Ok(CGDisplay::main().id)
+            };
+            let shown = display.and_then(|display| start(show, display, size, pipeline, &to));
             info!(show, ?size, ok = shown.is_ok(), ms = since.elapsed().as_millis(), "the capture started");
             // If nobody wants it any more, it ends here.
             let _ = done.send(shown);
@@ -203,7 +251,7 @@ impl Desktop for ThisDesktop {
                     let wanted = *wanted;
                     self.starting = None;
                     let shown = shown?;
-                    self.client.start(shown.size, wanted.keyboard, wanted.fingers);
+                    self.client.start(shown.display, shown.size, wanted.keyboard, wanted.fingers);
                     self.shown = Some(shown);
                 }
                 Err(TryRecvError::Empty) => return Ok(()),
@@ -214,21 +262,17 @@ impl Desktop for ThisDesktop {
             }
         }
         let shown = self.shown.as_ref().context("nothing is shown")?;
+        lock(&self.pipeline).send(Flow::lost);
         anyhow::ensure!(!shown.stopped.load(Ordering::Relaxed), "macOS stopped the capture");
         anyhow::ensure!(shown.display == CGDisplay::main().id, "another display is the main one now");
         Ok(())
     }
 
     fn hide(&mut self) {
-        self.starting = None;
-        if self.shown.take().is_some() {
-            self.client.stop();
-            info!("the desktop isn't shown any more");
-        }
-        if let Some(mut awake) = self.awake.take() {
-            let _ = awake.kill();
-            let _ = awake.wait();
-        }
+        self.stop();
+        // Its touch screen is for this display.
+        self.client.left();
+        self.screen.remove();
     }
 
     fn lock(&mut self) {
@@ -283,9 +327,7 @@ impl Desktop for ThisDesktop {
     }
 
     fn seen(&mut self) {
-        if let Some(shown) = &self.shown {
-            shown.pipeline.lock().unwrap_or_else(PoisonError::into_inner).seen();
-        }
+        lock(&self.pipeline).send(Flow::seen);
     }
 
     fn input(&mut self, message: &ToAgent) {

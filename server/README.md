@@ -2,7 +2,8 @@
 
 The first two stages of [the design](../docs/main-service-design.zh.md): several people share the Mac, each with their own
 desktop, one at a time. Whoever comes sees a page, asks for the Mac if someone uses it, and gets to their desktop in the
-same connection. Picture, keyboard, mouse and touch screen, no other devices yet. The server to use is still
+same connection. The desktop has the size of the client's window. Picture, keyboard, mouse and touch screen, no other
+devices yet. The server to use is still
 `../macrdp-kerberos`.
 
 | Folder | What it is |

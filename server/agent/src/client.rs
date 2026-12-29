@@ -20,7 +20,8 @@ pub struct Client {
     keyboard: SharedKeyboardLayout,
     input: MacInputHandler,
     release: InputRelease,
-    touch: Option<Box<dyn RdpeiHandler>>,
+    /// The client's touch screen, and the display that it is for.
+    touch: Option<(u32, Box<dyn RdpeiHandler>)>,
 }
 
 fn button(button: Button) -> MouseButton {
@@ -71,23 +72,24 @@ impl Client {
         Ok(Self { size, keyboard, release: input.release_handle(), input, touch: None })
     }
 
-    /// The desktop is shown to a client, in this size.
-    pub fn start(&mut self, size: (u16, u16), keyboard: Keyboard, fingers: u16) {
+    /// The desktop is shown to a client: this display, which is the main one, in this size.
+    pub fn start(&mut self, display: u32, size: (u16, u16), keyboard: Keyboard, fingers: u16) {
         self.size.set(size);
         self.keyboard.klid.store(keyboard.layout, Ordering::Relaxed);
         self.keyboard.mac_client.store(keyboard.mac, Ordering::Relaxed);
         input::modifier_reset_handle().store(true, Ordering::Relaxed);
-        // It stays plugged in between two shows: macOS needs a moment for a new one.
-        if fingers > 0 && self.touch.is_none() {
+        // It stays plugged in as long as it can: macOS needs a moment for a new one.
+        if fingers > 0 && self.touch.as_ref().is_none_or(|(on, _)| *on != display) {
+            self.touch = None;
             let mut touch = touch::handler(self.input.touch_input());
             touch.cs_ready(CsReadyPdu::new(CsReadyFlags::empty(), RdpInputProtocolVersion::V100, fingers));
-            self.touch = Some(Box::new(touch));
+            self.touch = Some((display, Box::new(touch)));
         }
     }
 
     /// Lets go of everything that is held.
     pub fn stop(&mut self) {
-        if let Some(touch) = &mut self.touch {
+        if let Some((_, touch)) = &mut self.touch {
             touch.close();
         }
         self.release.release_all("the desktop isn't shown any more");
@@ -130,7 +132,7 @@ impl Client {
                 }
             }
             ToAgent::Fingers(ref fingers) => {
-                if let Some(touch) = &mut self.touch {
+                if let Some((_, touch)) = &mut self.touch {
                     let frame = TouchFrame::new(0, fingers.iter().map(contact).collect());
                     touch.touch(TouchEventPdu::new(0, vec![frame]));
                 }

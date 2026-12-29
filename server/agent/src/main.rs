@@ -25,6 +25,10 @@ mod capture;
 mod client;
 #[cfg(target_os = "macos")]
 #[allow(dead_code, unused_imports)]
+#[path = "../../../macrdp-kerberos/src/command.rs"]
+mod command;
+#[cfg(target_os = "macos")]
+#[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/config_bool.rs"]
 mod config_bool;
 #[cfg(target_os = "macos")]
@@ -54,12 +58,18 @@ mod keyboard_layout;
 mod login_sessions;
 #[cfg(target_os = "macos")]
 #[allow(dead_code, unused_imports)]
+#[path = "../../../macrdp-kerberos/src/main_display.rs"]
+mod main_display;
+#[cfg(target_os = "macos")]
+#[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/monitor_layout.rs"]
 mod monitor_layout;
 #[cfg(target_os = "macos")]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/runloop_thread.rs"]
 mod runloop_thread;
+#[cfg(target_os = "macos")]
+mod screen;
 #[cfg(target_os = "macos")]
 mod show;
 #[cfg(target_os = "macos")]
@@ -83,13 +93,15 @@ mod type_pin;
 #[path = "../../../macrdp-kerberos/src/videotoolbox.rs"]
 mod videotoolbox;
 #[cfg(target_os = "macos")]
+#[allow(dead_code, unused_imports)]
+#[path = "../../../macrdp-kerberos/src/virtual_display/mod.rs"]
 mod virtual_display;
 #[cfg(target_os = "macos")]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/virtual_hid.rs"]
 mod virtual_hid;
 #[cfg(target_os = "macos")]
-use for_macrdp::{boost_thread_qos, multi_monitor, time_limits, RESYNC_AUDIO, RESYNC_VIDEO};
+use for_macrdp::{boost_thread_qos, multi_monitor, shield, time_limits, RESYNC_AUDIO, RESYNC_VIDEO};
 
 /// What the shared parts want of the rest of macrdp.
 #[cfg(target_os = "macos")]
@@ -105,6 +117,17 @@ mod for_macrdp {
     pub mod multi_monitor {
         /// It stays empty: only the main display is shown.
         pub type ActiveMonitors = std::sync::Arc<std::sync::Mutex<Option<(crate::monitor_layout::Layout, Vec<u32>)>>>;
+    }
+
+    /// The Mac's own screens aren't covered.
+    pub mod shield {
+        pub fn show(_: &[u32]) -> anyhow::Result<u16> {
+            anyhow::bail!("not used here")
+        }
+
+        pub fn hide() -> anyhow::Result<()> {
+            Ok(())
+        }
     }
 
     pub mod time_limits {
@@ -125,12 +148,27 @@ fn log_to_file() {
     }
 }
 
+/// The shared parts start this program for what macOS wants to be done in a process of its own.
+#[cfg(target_os = "macos")]
+fn helper() -> Option<i32> {
+    let mut args = std::env::args().skip(1);
+    let what = args.next()?;
+    let mut next = || args.next().unwrap_or_default();
+    match what.as_str() {
+        input_source::NEXT_ARG => Some(input_source::run_next()),
+        virtual_display::SELECT_MODE_ARG => Some(virtual_display::run_select_mode_helper(&next())),
+        virtual_display::ARRANGE_ARG => {
+            Some(virtual_display::run_arrange_helper(&next(), next() == virtual_display::FOR_SESSION_ARG))
+        }
+        _ => None,
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    // `input` starts this program for one shortcut.
     #[cfg(target_os = "macos")]
-    if std::env::args().nth(1).as_deref() == Some(input_source::NEXT_ARG) {
-        std::process::exit(input_source::run_next());
+    if let Some(code) = helper() {
+        std::process::exit(code);
     }
     log_to_file();
     tracing_subscriber::fmt()
