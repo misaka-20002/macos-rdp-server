@@ -58,15 +58,22 @@ pub fn lock_at_end() -> bool {
 }
 
 /// The server is about to exit, and the black windows with it: lock the Mac
-/// first, as at the end of a session. Waits for macOS a few seconds at most.
+/// first, as at the end of a session. Waits for macOS some seconds at most.
 pub fn lock_before_exit() {
-    if !ACTIVE.load(Ordering::Relaxed) || !LOCK_AT_END.load(Ordering::Relaxed) {
+    let shared = crate::session_lock::is_open();
+    if !shared && !(ACTIVE.load(Ordering::Relaxed) && LOCK_AT_END.load(Ordering::Relaxed)) {
         return;
     }
     let (done, result) = std::sync::mpsc::channel();
     // On a thread of its own, in case macOS doesn't come back from a call.
-    let _ = std::thread::Builder::new().spawn(move || done.send(lock()));
-    match result.recv_timeout(LOCK_TIMEOUT + Duration::from_secs(1)) {
+    let hide = if shared {
+        crate::session_lock::hide
+    } else {
+        lock
+    };
+    let _ = std::thread::Builder::new().spawn(move || done.send(hide()));
+    // Twice: for the lock, then for the login window.
+    match result.recv_timeout(LOCK_TIMEOUT * (1 + u32::from(shared)) + Duration::from_secs(1)) {
         Ok(true) => tracing::info!("the Mac is locked before the server exits"),
         _ => tracing::error!("the server exits, but the Mac didn't lock"),
     }
@@ -76,10 +83,10 @@ pub fn lock_before_exit() {
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(target_os = "macos")]
-use macos::lock;
+pub use macos::lock;
 
 #[cfg(not(target_os = "macos"))]
-fn lock() -> bool {
+pub fn lock() -> bool {
     false
 }
 
@@ -395,7 +402,7 @@ mod macos {
     }
 
     /// Lock the Mac and wait until it is. False if it doesn't.
-    pub(super) fn lock() -> bool {
+    pub fn lock() -> bool {
         if virtual_display::screen_is_locked() == Some(true) {
             return true;
         }

@@ -15,6 +15,14 @@ client ── TLS, Kerberos ──> macrdp --front-door ── session.sock ─�
 - **Each account's server** runs in that person's login session and doesn't listen on the network. It takes clients
   from `~/Library/Application Support/macrdp/session.sock`, and only from root or the account itself.
 
+## Privacy
+
+- When a session ends, for whatever reason, that person's desktop is locked, and their programs go on running. This
+  can't be turned off. If macOS doesn't lock, the Mac goes to its login window instead.
+- After a dropped connection the client also comes back to the lock screen. Unlocking takes the Mac account's password.
+- If the server itself crashes or is killed, nothing locks the desktop.
+- While a session runs, the Mac's own screen shows it, unless **Black screens** (`--blank-mac-while-connected`) is on.
+
 ## Who may log on
 
 `--users` names a file with one person per line. It must belong to root with mode 0600. Changes count from the next

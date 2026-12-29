@@ -70,6 +70,7 @@ mod relay_socket;
 #[cfg(target_os = "macos")]
 mod runloop_thread;
 mod security_key;
+mod session_lock;
 mod session_socket;
 mod shield;
 mod side_thread;
@@ -588,7 +589,8 @@ struct Args {
     relay_socket: bool,
 
     /// Serve this Mac account behind the front door (`macrdp --front-door`): take the clients that it has logged on,
-    /// through a private Unix socket, instead of listening on --bind. No password is asked for or kept.
+    /// through a private Unix socket, instead of listening on --bind. No password is asked for or kept. The desktop is locked whenever a session
+    /// ends, whatever --lock-on-disconnect says.
     #[arg(long, conflicts_with_all = ["password", "keychain", "password_file", "skip_auth", "auto_unlock",
         "kerberos_keytab", "relay_socket", "enable_udp_multitransport", "enable_lossy_audio"])]
     session_socket: bool,
@@ -5094,6 +5096,9 @@ async fn async_main() -> Result<()> {
     let mut hooks: Vec<Box<dyn ironrdp_server::ConnectionHandler>> = Vec::new();
     if args.blank_mac_while_connected {
         hooks.push(Box::new(control::TakenBackHook));
+    }
+    if args.session_socket {
+        hooks.push(Box::new(session_lock::SessionLockHook::default()));
     }
     // Loopback is exempt from the guard only when nothing but local programs
     // can reach the server. A relay can name 127.0.0.1 as the client (HAProxy

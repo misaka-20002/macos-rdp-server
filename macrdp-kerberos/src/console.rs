@@ -8,11 +8,16 @@
 //! captured on the display that macOS gave it.
 
 #[cfg(target_os = "macos")]
-pub use macos::{event_tap, on_console};
+pub use macos::{event_tap, on_console, switch_to_login_window};
 
 #[cfg(not(target_os = "macos"))]
 pub fn on_console() -> bool {
     true
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn switch_to_login_window() -> bool {
+    false
 }
 
 #[cfg(target_os = "macos")]
@@ -72,5 +77,37 @@ mod macos {
         } else {
             CGEventTapLocation::Session
         }
+    }
+
+    /// Show the Mac's login window, as "Login Window..." in the user menu does. This desktop goes on behind it.
+    /// True once it is off the screen.
+    pub fn switch_to_login_window() -> bool {
+        let gone = || ask() == Some(false);
+        if gone() {
+            return true;
+        }
+        // SAFETY: loads a system library and looks up a function that takes nothing and returns a status.
+        let status = unsafe {
+            let path = c"/System/Library/PrivateFrameworks/login.framework/Versions/Current/login";
+            let library = libc::dlopen(path.as_ptr(), libc::RTLD_LAZY);
+            if library.is_null() {
+                return false;
+            }
+            let function = libc::dlsym(library, c"SACSwitchToLoginWindow".as_ptr());
+            if function.is_null() {
+                tracing::warn!("login window: SACSwitchToLoginWindow not found");
+                return false;
+            }
+            std::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn() -> i32>(function)()
+        };
+        tracing::info!(status, "login window requested");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !gone() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        true
     }
 }
