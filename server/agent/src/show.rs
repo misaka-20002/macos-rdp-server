@@ -16,9 +16,9 @@ use screencapturekit::shareable_content::SCShareableContent;
 use screencapturekit::stream::delegate_trait::ErrorHandler;
 use tracing::{info, warn};
 
-use crate::input::Input;
+use crate::client::Client;
 use crate::videotoolbox::{EncodedFrame, Encoder};
-use crate::{Desktop, Outgoing};
+use crate::{Desktop, Outgoing, Wanted};
 
 const FPS: u32 = 60;
 const BITRATE: u32 = 30_000_000;
@@ -147,19 +147,20 @@ fn start(show: u32, size: Option<(u16, u16)>, to: &Outgoing) -> Result<(Shown, (
 
 pub struct ThisDesktop {
     shown: Option<Shown>,
-    input: Input,
+    client: Client,
     /// Keeps the display on.
     awake: Option<Child>,
 }
 
 impl ThisDesktop {
-    pub fn new() -> Self {
-        Self { shown: None, input: Input::new(), awake: None }
+    pub fn new(options: &[String]) -> Result<Self> {
+        Ok(Self { shown: None, client: Client::new(options)?, awake: None })
     }
 }
 
 impl Desktop for ThisDesktop {
-    fn show(&mut self, show: u32, size: Option<(u16, u16)>, to: &Outgoing) -> Result<()> {
+    fn show(&mut self, wanted: &Wanted, to: &Outgoing) -> Result<()> {
+        let Wanted { show, size, keyboard, fingers } = *wanted;
         self.hide();
         let _ = Command::new("/usr/bin/caffeinate").args(["-u", "-t", "1"]).spawn().map(|mut child| child.wait());
         let me = std::process::id().to_string();
@@ -168,13 +169,13 @@ impl Desktop for ThisDesktop {
         let (shown, size) = start(show, size, to)?;
         info!(show, ?size, ms = started.elapsed().as_millis(), "showing the desktop");
         self.shown = Some(shown);
-        self.input.set_size(size);
+        self.client.start(size, keyboard, fingers);
         Ok(())
     }
 
     fn hide(&mut self) {
-        self.input.release_all();
         if self.shown.take().is_some() {
+            self.client.stop();
             info!("the desktop isn't shown any more");
         }
         if let Some(mut awake) = self.awake.take() {
@@ -184,6 +185,7 @@ impl Desktop for ThisDesktop {
     }
 
     fn lock(&mut self) {
+        self.client.left();
         let path = c"/System/Library/PrivateFrameworks/login.framework/Versions/Current/login";
         // SAFETY: a system library that stays loaded, and a function without arguments.
         let status = unsafe {
@@ -209,7 +211,7 @@ impl Desktop for ThisDesktop {
 
     fn input(&mut self, message: &ToAgent) {
         if self.shown.is_some() {
-            self.input.post(message);
+            self.client.post(message);
         }
     }
 }

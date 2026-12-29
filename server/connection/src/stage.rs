@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use ironrdp_server::{KeyboardEvent, MouseButton, MouseEvent};
-use link::{Button, FromAgent, ToAgent};
+use link::{Button, Finger, FromAgent, Keyboard, ToAgent};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::Instant;
 use tracing::{info, warn};
@@ -18,6 +18,8 @@ const OPENING: Duration = Duration::from_secs(10);
 const UNSEEN: Duration = Duration::from_secs(1);
 const F12: u8 = 0x58;
 const ENTER: u8 = 0x1C;
+/// Extended, with Ctrl and Alt. mstsc sends it for Ctrl+Alt+End.
+const DELETE: u8 = 0x53;
 
 /// The client's side.
 pub trait Client {
@@ -64,6 +66,9 @@ pub struct Stage<C> {
     /// The first picture of this desktop, until it is confirmed.
     first: Option<u32>,
     slowest: Duration,
+    keyboard: Keyboard,
+    /// Of the client's touch screen.
+    fingers: u16,
     /// Of the mouse, since the page is there.
     moves: u32,
     ctrl: bool,
@@ -87,6 +92,8 @@ impl<C: Client> Stage<C> {
             silent: false,
             first: None,
             slowest: Duration::ZERO,
+            keyboard: Keyboard::default(),
+            fingers: 0,
             moves: 0,
             ctrl: false,
             alt: false,
@@ -108,6 +115,17 @@ impl<C: Client> Stage<C> {
         self.since = Instant::now();
         self.unseen.clear();
         self.first = None;
+    }
+
+    /// A client connects. Its touch screen tells of itself later.
+    pub fn set_keyboard(&mut self, keyboard: Keyboard) {
+        self.keyboard = keyboard;
+        self.fingers = 0;
+    }
+
+    pub fn set_fingers(&mut self, fingers: u16) {
+        info!(fingers, "the client has a touch screen");
+        self.fingers = fingers;
     }
 
     pub fn client_came(&mut self, client: C) {
@@ -143,7 +161,12 @@ impl<C: Client> Stage<C> {
             return;
         }
         self.show += 1;
-        self.tell(ToAgent::Show { show: self.show, size: self.size });
+        self.tell(ToAgent::Show {
+            show: self.show,
+            size: self.size,
+            keyboard: self.keyboard,
+            fingers: self.fingers,
+        });
         self.change(On::Opening);
     }
 
@@ -246,14 +269,14 @@ impl<C: Client> Stage<C> {
             KeyboardEvent::Released { code, extended } => (code, extended, false),
             KeyboardEvent::UnicodePressed(unit) => return self.input(ToAgent::Unicode { unit, down: true }),
             KeyboardEvent::UnicodeReleased(unit) => return self.input(ToAgent::Unicode { unit, down: false }),
-            KeyboardEvent::Synchronize(_) => return,
+            KeyboardEvent::Synchronize(flags) => return self.input(ToAgent::Locks { flags: flags.bits() }),
         };
         match code {
             0x1D => self.ctrl = down,
             0x38 => self.alt = down,
             _ => {}
         }
-        if self.on == On::Desktop && code == F12 && self.ctrl && self.alt {
+        if self.on == On::Desktop && (code == F12 || code == DELETE && extended) && self.ctrl && self.alt {
             if down {
                 self.close("");
             }
@@ -271,6 +294,8 @@ impl<C: Client> Stage<C> {
             MouseButton::Left => Some(Button::Left),
             MouseButton::Right => Some(Button::Right),
             MouseButton::Middle => Some(Button::Middle),
+            MouseButton::X1 => Some(Button::Back),
+            MouseButton::X2 => Some(Button::Forward),
             _ => None,
         };
         if self.on == On::Page {
@@ -283,9 +308,31 @@ impl<C: Client> Stage<C> {
                     self.input(ToAgent::Click { x, y, button, down });
                 }
             }
+            MouseEvent::RelMove { x, y } => self.input(ToAgent::Nudge { x, y, button: None }),
+            MouseEvent::ButtonRel { x, y, button: which, pressed } => {
+                self.input(ToAgent::Nudge { x, y, button: button(which).map(|button| (button, pressed)) });
+            }
             MouseEvent::VerticalScroll { value } => self.input(ToAgent::Wheel { x: 0, y: value }),
             MouseEvent::HorizontalScroll { value } => self.input(ToAgent::Wheel { x: value, y: 0 }),
             _ => {}
+        }
+    }
+
+    pub fn touch(&mut self, fingers: Vec<Finger>) {
+        if self.on != On::Page {
+            return self.input(ToAgent::Fingers(fingers));
+        }
+        let on_button = |finger: &Finger| {
+            let at = u16::try_from(finger.x).ok().zip(u16::try_from(finger.y).ok());
+            at.is_some_and(|(x, y)| self.client.as_ref().is_some_and(|client| client.is_button(x, y)))
+        };
+        // On lifting, so that the desktop doesn't get the end of this touch.
+        if let Some(finger) = fingers.iter().find(|finger| !finger.down && !finger.canceled) {
+            let hit = on_button(finger);
+            info!(x = finger.x, y = finger.y, hit, "a tap on the page");
+            if hit {
+                self.open();
+            }
         }
     }
 
@@ -362,10 +409,34 @@ mod tests {
     const CLICK: MouseEvent = MouseEvent::Button { x: 5, y: 5, button: MouseButton::Left, pressed: true };
 
     #[tokio::test(start_paused = true)]
+    async fn fingers_open_the_desktop_and_then_reach_it() {
+        let (mut stage, mut agents, _log) = stage(1, None);
+        stage.set_keyboard(Keyboard { layout: 0x804, mac: false });
+        stage.set_fingers(5);
+        let finger = |down| vec![Finger { id: 1, x: 5, y: 5, down, canceled: false }];
+        stage.touch(finger(true));
+        assert_eq!(told(&mut agents[0]), []);
+        stage.touch(finger(false));
+        let keyboard = Keyboard { layout: 0x804, mac: false };
+        assert_eq!(told(&mut agents[0]), [ToAgent::Show { show: 1, size: Some((800, 600)), keyboard, fingers: 5 }]);
+        // Not before the desktop is there.
+        stage.touch(finger(true));
+        assert_eq!(told(&mut agents[0]), []);
+        stage.agent_says(0, picture(1, true), &[1]);
+        stage.touch(finger(true));
+        assert_eq!(told(&mut agents[0]), [ToAgent::Fingers(finger(true))]);
+        // mstsc's Ctrl+Alt+End.
+        for (code, extended) in [(0x1D, false), (0x38, false), (DELETE, true)] {
+            stage.key(&KeyboardEvent::Pressed { code, extended });
+        }
+        assert_eq!(told(&mut agents[0]).last(), Some(&ToAgent::Hide));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn the_page_stays_until_the_desktop_is_there() {
         let (mut stage, mut agents, log) = stage(1, None);
         stage.mouse(&CLICK);
-        assert_eq!(told(&mut agents[0]), [ToAgent::Show { show: 1, size: Some((800, 600)) }]);
+        assert_eq!(told(&mut agents[0]), [ToAgent::Show { show: 1, size: Some((800, 600)), keyboard: Keyboard::default(), fingers: 0 }]);
         // It couldn't be decoded without a key frame.
         stage.agent_says(0, picture(1, false), &[1]);
         assert_eq!(*log.borrow(), ["page"]);
@@ -394,7 +465,7 @@ mod tests {
         stage.agent_says(0, picture(1, true), &[2]);
         // The next one is the other agent's, and only its pictures count.
         stage.mouse(&CLICK);
-        assert_eq!(told(&mut agents[1]), [ToAgent::Show { show: 2, size: Some((800, 600)) }]);
+        assert_eq!(told(&mut agents[1]), [ToAgent::Show { show: 2, size: Some((800, 600)), keyboard: Keyboard::default(), fingers: 0 }]);
         stage.agent_says(0, picture(1, true), &[3]);
         stage.agent_says(0, picture(2, true), &[4]);
         stage.key(&KeyboardEvent::Pressed { code: 0x1E, extended: false });

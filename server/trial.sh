@@ -13,6 +13,7 @@ LABEL=$ID.trial
 # Started by launchd, it would wait for a permission to read the folder Downloads, if the project is there.
 RUN="$HOME/Library/Caches/$ID.trial-connection"
 SOCKET="$HOME/Library/Caches/$ID.trial.sock" LOGS="$HOME/Library/Logs"
+INSTALLED="/Applications/macOS RDP Server.app"
 SETTINGS="$HOME/Library/Application Support/macOS RDP Server"
 
 build() {
@@ -38,7 +39,15 @@ PLIST
     codesign --force -s "$identity" --identifier "$LABEL.connection" "$OUT/connection"
     codesign --force -s "$identity" "$APP"
     team="$(codesign -dv "$APP" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
-    codesign --force --options library -s "$identity" \
+    # The virtual touch screen needs an entitlement, which macOS takes only with the installed app's profile.
+    local entitled=()
+    rm -f "$OUT/entitlements" "$APP/Contents/embedded.provisionprofile"
+    if [ -e "$INSTALLED/Contents/embedded.provisionprofile" ]; then
+        cp "$INSTALLED/Contents/embedded.provisionprofile" "$APP/Contents/"
+        codesign -d --entitlements "$OUT/entitlements" --xml "$INSTALLED" 2>/dev/null
+        entitled=(--entitlements "$OUT/entitlements")
+    fi
+    codesign --force --options library -s "$identity" ${entitled[@]+"${entitled[@]}"} \
         -r="designated => anchor apple generic and identifier \"$ID\" and certificate leaf[subject.OU] = \"$team\"" "$APP"
     codesign --verify --strict "$APP"
     echo "built $OUT"
@@ -54,12 +63,17 @@ stop() {
     launchctl remove "$LABEL" 2>/dev/null || true
     # Without the service, the agent locks the desktop if it was shown. It gets a moment for that.
     sleep 1
-    pkill -U "$(id -u)" -xf "$APP/Contents/MacOS/agent $SOCKET" || true
+    pkill -U "$(id -u)" -f "^$APP/Contents/MacOS/agent $SOCKET" || true
     rm -f "$RUN"
 }
 
 start() {
-    local address user names kdc arguments
+    local address user names kdc arguments option keys=()
+    # Those for the keyboard and the mouse, as in the installed server.
+    for option in map-ctrl-to-cmd windows-shortcuts unminimize-on-switch alt-tab-switch alt-backtick-switch \
+        alt-space-spotlight alt-q-quit reverse-scroll; do
+        ! grep -qxe "--$option" "$SETTINGS/arguments" || keys+=("--$option")
+    done
     address="$(ipconfig getifaddr "$(route -n get default | awk '/interface:/{print $2}')"):3392"
     user="$(setting --kerberos-user)" names="$(setting --kerberos-names)" kdc="$(setting --kerberos-kdc)"
     arguments=(--listen "$address" --keytab "$SETTINGS/macrdp.keytab" --cert-dir "$SETTINGS/trial-cert" --agent "$SOCKET")
@@ -69,7 +83,7 @@ start() {
     stop
     cp "$OUT/connection" "$RUN"
     # By "open", so that macOS asks about the app's permissions and not about those of the terminal.
-    open -n -g --stderr "$LOGS/macrdp-trial-agent.log" "$APP" --args "$SOCKET"
+    open -n -g --stderr "$LOGS/macrdp-trial-agent.log" "$APP" --args "$SOCKET" ${keys[@]+"${keys[@]}"}
     launchctl submit -l "$LABEL" -e "$LOGS/macrdp-trial.log" -- "$RUN" "${arguments[@]}" "$@"
     echo "started on $address; logs: $LOGS/macrdp-trial.log and macrdp-trial-agent.log"
 }

@@ -15,6 +15,14 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.5"
 core-foundation = "0.10"
 core-graphics = { version = "0.24", features = ["highsierra"] }
+foreign-types = "0.5"
+# Only for the types that the shared input code takes.
+ironrdp-pdu = "0.11"
+ironrdp-server = "0.14"
+objc2 = "0.5"
+objc2-app-kit = { version = "0.2", features = ["NSCursor", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSGraphics", "NSGraphicsContext", "NSPasteboard", "NSPasteboardItem", "NSWorkspace", "NSRunningApplication", "libc"] }
+objc2-foundation = { version = "0.2", features = ["NSURL", "NSString", "NSBundle", "NSError", "NSDictionary", "NSNotification", "NSOperation", "block2"] }
 screencapturekit = { version = "2.1", features = ["async"] }

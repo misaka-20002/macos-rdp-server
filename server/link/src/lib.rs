@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 /// Both sides have to have the same.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 const MAX_VALUE: usize = 64 * 1024;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -20,13 +20,36 @@ pub enum Button {
     Left,
     Right,
     Middle,
+    Back,
+    Forward,
+}
+
+/// The client's keyboard, as Windows numbers the layouts. 0 if it isn't known.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Keyboard {
+    pub layout: u32,
+    /// Of a Mac, so its keys need no translation.
+    pub mac: bool,
+}
+
+/// A finger on the client's touch screen.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Finger {
+    pub id: u8,
+    /// It may leave the picture.
+    pub x: i32,
+    pub y: i32,
+    pub down: bool,
+    /// It lifted, but it meant nothing.
+    pub canceled: bool,
 }
 
 /// From the connection service to an agent.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ToAgent {
-    /// Send the desktop from now on, `size` pixels large, or as large as it is. `show` is new each time.
-    Show { show: u32, size: Option<(u16, u16)> },
+    /// Send the desktop from now on, `size` pixels large, or as large as it is. `show` is new each time. `fingers` is
+    /// how many the client's touch screen takes, or 0.
+    Show { show: u32, size: Option<(u16, u16)>, keyboard: Keyboard, fingers: u16 },
     /// Send nothing more. Keys that are still down are let go.
     Hide,
     /// The client is gone: hide and lock the desktop.
@@ -37,9 +60,15 @@ pub enum ToAgent {
     Key { code: u8, extended: bool, down: bool },
     /// A UTF-16 unit, from a client's on-screen keyboard.
     Unicode { unit: u16, down: bool },
+    /// Num Lock and the like, as RDP's TS_SYNC flags.
+    Locks { flags: u8 },
     /// Positions are pixels of the pictures.
     Move { x: u16, y: u16 },
     Click { x: u16, y: u16, button: Button, down: bool },
+    /// The mouse went this far, and maybe a button changed there.
+    Nudge { x: i32, y: i32, button: Option<(Button, bool)> },
+    /// All fingers that changed at the same time.
+    Fingers(Vec<Finger>),
     /// 120 is one notch. Up and right are positive.
     Wheel { x: i16, y: i16 },
 }

@@ -25,15 +25,20 @@ impl ServerEventSender for Touch {
 
 impl RdpeiServerFactory for Touch {
     fn build_server(&self) -> RdpeiServer {
-        let handler = Handler {
-            input: self.0.clone(),
-            screens: BTreeMap::new(),
-            fingers: BTreeMap::new(),
-            gestures: Gestures::default(),
-            native: false,
-        };
-        RdpeiServer::new(Box::new(Side::new(SideThread::new("touch", 1000), handler)))
+        RdpeiServer::new(Box::new(handler(self.0.clone())))
     }
+}
+
+/// What takes the fingers of one client.
+pub fn handler(input: TouchInput) -> impl RdpeiHandler {
+    let handler = Handler {
+        input,
+        screens: BTreeMap::new(),
+        fingers: BTreeMap::new(),
+        gestures: Gestures::default(),
+        native: false,
+    };
+    Side::new(SideThread::new("touch", 1000), handler)
 }
 
 impl RdpeiHandler for Side<Handler> {

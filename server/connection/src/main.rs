@@ -11,8 +11,9 @@ use std::time::Duration;
 
 use anyhow::Result;
 use clap::Parser;
+use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
 use ironrdp_server::{
-    ConnectionHandler, DesktopSize, DisplayContext, DisplayUpdate, KeyboardEvent, MouseEvent, PostConnectionAction,
+    ConnectionHandler, ConnectionInfo, DesktopSize, DisplayContext, DisplayUpdate, KeyboardEvent, MouseEvent, PostConnectionAction,
     RdpServer, RdpServerDisplay, RdpServerDisplayUpdates, RdpServerInputHandler, ServerError, ServerResult,
 };
 use link::FromAgent;
@@ -30,6 +31,7 @@ mod stage;
 #[cfg(test)]
 mod tests;
 mod tls;
+mod touch;
 
 use graphics::Graphics;
 use stage::{Cycle, Stage};
@@ -41,6 +43,10 @@ pub enum Event {
     Seen { number: u32, silent: bool },
     Key(KeyboardEvent),
     Mouse(MouseEvent),
+    /// One connects, with this keyboard.
+    Client(link::Keyboard),
+    TouchScreen { fingers: u16 },
+    Touch(Vec<link::Finger>),
     Agent { agent: usize, message: FromAgent, bytes: Vec<u8> },
     AgentGone(usize),
 }
@@ -154,6 +160,14 @@ impl ConnectionHandler for Watch {
         true
     }
 
+    fn on_connection_info(&mut self, info: &ConnectionInfo) {
+        let mac = info
+            .client_general_capabilities
+            .as_ref()
+            .is_some_and(|general| general.major_platform_type == MajorPlatformType::OSX);
+        let _ = self.events.send(Event::Client(link::Keyboard { layout: info.keyboard_layout, mac }));
+    }
+
     fn on_disconnected(&mut self, peer: SocketAddr, duration: Duration, error: Option<&ServerError>) -> PostConnectionAction {
         info!(%peer, number = self.clients, seconds = duration.as_secs(), ?error, "the client is gone");
         let _ = self.events.send(Event::Left);
@@ -185,6 +199,7 @@ fn server(listen: SocketAddr, security: Security, events: &UnboundedSender<Event
         .with_input_handler(Input(events.clone()))
         .with_display_handler(Display(size))
         .with_gfx_factory(Some(Box::new(graphics)))
+        .with_rdpei_factory(Some(Box::new(touch::Factory(events.clone()))))
         .with_connection_handler(Some(Box::new(Watch { events: events.clone(), clients: 0 })))
         .with_honor_client_desktop_size(Some(DesktopSize { width: 4096, height: 2304 }))
         .build();
@@ -213,6 +228,9 @@ async fn direct(mut stage: Stage<Graphics>, own_size: bool, mut events: Unbounde
             Some(Event::Left) => stage.client_left(),
             Some(Event::Seen { number, silent }) => stage.seen(number, silent),
             Some(Event::Key(event)) => stage.key(&event),
+            Some(Event::Client(keyboard)) => stage.set_keyboard(keyboard),
+            Some(Event::TouchScreen { fingers }) => stage.set_fingers(fingers),
+            Some(Event::Touch(fingers)) => stage.touch(fingers),
             Some(Event::Mouse(event)) => stage.mouse(&event),
             Some(Event::Agent { agent, message, bytes }) => stage.agent_says(agent, message, &bytes),
             Some(Event::AgentGone(agent)) => stage.agent_gone(agent),

@@ -75,8 +75,8 @@ pub fn draw(size: (u16, u16), message: &str) -> Vec<u8> {
     let title = Rect { x: left, y: 28 * s, w: width, h: 40 * s };
     text::draw(&mut canvas, title, "连接服务 · Connection service", 20.0 * points, true, INK, false);
     let below = Rect { x: left, y: 76 * s, w: width, h: 120 * s };
-    let hint = "这一页来自连接服务，不是桌面。在桌面上按 Ctrl+Alt+F12 回到这里。\n\
-                This page comes from the service, not from a desktop. Ctrl+Alt+F12 on the desktop leads back here.";
+    let hint = "这一页来自连接服务，不是桌面。在桌面上按 Ctrl+Alt+End 回到这里。\n\
+                This page comes from the service, not from a desktop. Ctrl+Alt+End on the desktop leads back here.";
     let message = if message.is_empty() { hint.to_owned() } else { format!("{message}\n{hint}") };
     text::draw(&mut canvas, below, &message, 13.0 * points, false, INK, false);
     let button = Rect { x: button.x - card.x, y: button.y - card.y, ..button };
