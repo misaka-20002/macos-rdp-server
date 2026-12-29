@@ -2151,8 +2151,33 @@ pub(crate) mod macos {
         /// Stops the capture. Dropping a `DisplayStream` doesn't: the crate's
         /// `SCStream` drop only releases its reference, and a capture left
         /// running keeps its slot (leaked streams starve capture).
+        ///
+        /// Doesn't wait for long: macOS never confirms the stop to a program whose app was moved or replaced meanwhile,
+        /// and the thread that serves clients would hang here.
         pub(crate) fn stop(&self) {
-            let _ = self.stream.stop_capture();
+            const PATIENCE: std::time::Duration = std::time::Duration::from_secs(2);
+            let stream = self.stream.clone();
+            let (done, stopped) = std::sync::mpsc::channel();
+            let started = std::thread::Builder::new().name("macrdp-capture-stop".into()).spawn(move || {
+                let _ = stream.stop_capture();
+                let _ = done.send(());
+            });
+            if started.is_ok() && stopped.recv_timeout(PATIENCE).is_err() {
+                tracing::warn!("macOS doesn't confirm that the capture stopped; going on without that");
+            }
+        }
+
+        /// [`Self::start`] on a thread of its own, because it blocks until macOS confirms.
+        pub(crate) async fn start_aside(display: &SCDisplay, config: &SCStreamConfiguration) -> Result<Self> {
+            let (display, config) = (display.clone(), config.clone());
+            let (started, start) = tokio::sync::oneshot::channel();
+            std::thread::Builder::new().name("macrdp-capture-start".into()).spawn(move || {
+                // Nobody waits for it any more if the client left.
+                if let Err(Ok(unwanted)) = started.send(Self::start(&display, &config)) {
+                    unwanted.stop();
+                }
+            })?;
+            start.await?.map_err(|e| anyhow!("SCStream::start_capture failed: {e:?}"))
         }
 
         pub(crate) fn start(
@@ -2759,22 +2784,25 @@ pub(crate) mod macos {
             // framebuffer. Only a size matching neither (explicit
             // --width/--height that asks SCK to scale) forces full frames,
             // because then dirty-rects arrive in source coords and misalign.
-            let mode = core_graphics::display::CGDisplay::new(display.display_id()).display_mode();
-            let (backing_w, backing_h) =
-                if crate::virtual_display::is_hidpi_virtual_display(display.display_id()) {
-                    // `CGDisplayCopyDisplayMode` returns nothing for a virtual
-                    // display, so the HiDPI vd's 2× backing is derived here.
-                    (native_w.saturating_mul(2), native_h.saturating_mul(2))
-                } else {
-                    mode.as_ref()
-                        .and_then(|m| {
-                            Some((
-                                u16::try_from(m.pixel_width()).ok()?,
-                                u16::try_from(m.pixel_height()).ok()?,
-                            ))
-                        })
-                        .unwrap_or((native_w, native_h))
-                };
+            let ((backing_w, backing_h), display_hz) = {
+                let mode = core_graphics::display::CGDisplay::new(display.display_id()).display_mode();
+                let backing =
+                    if crate::virtual_display::is_hidpi_virtual_display(display.display_id()) {
+                        // `CGDisplayCopyDisplayMode` returns nothing for a virtual
+                        // display, so the HiDPI vd's 2× backing is derived here.
+                        (native_w.saturating_mul(2), native_h.saturating_mul(2))
+                    } else {
+                        mode.as_ref()
+                            .and_then(|m| {
+                                Some((
+                                    u16::try_from(m.pixel_width()).ok()?,
+                                    u16::try_from(m.pixel_height()).ok()?,
+                                ))
+                            })
+                            .unwrap_or((native_w, native_h))
+                    };
+                (backing, mode.map_or(0.0, |m| m.refresh_rate()))
+            };
             // See `capture_scaling_mode`: full frames when SCK scales (configured
             // size matches neither native points nor backing pixels), and
             // letterbox vs stretch on the auto-size path.
@@ -2816,7 +2844,6 @@ pub(crate) mod macos {
                      encoder (--capture-nv12, experimental)"
                 );
             }
-            let display_hz = mode.map_or(0.0, |m| m.refresh_rate());
             let frame_cap = sck_needs_frame_cap(fps, display_hz);
             tracing::debug!(display_hz, fps, frame_cap, "SCK frame cap");
             let min_frame_interval = if frame_cap {
@@ -2869,8 +2896,7 @@ pub(crate) mod macos {
                 tracing::debug!(color_matrix = ?config.color_matrix(), "capture: NV12 colour matrix");
             }
 
-            let stream = DisplayStream::start(display, &config)
-                .map_err(|e| anyhow!("SCStream::start_capture failed: {e:?}"))?;
+            let stream = DisplayStream::start_aside(display, &config).await?;
 
             // Cursor scale = session framebuffer px ÷ display backing px.
             // SkyLight hands the cursor back at the display's backing pixels;
@@ -3334,7 +3360,7 @@ pub(crate) mod macos {
 
     impl Drop for ScreenCaptureUpdates {
         fn drop(&mut self) {
-            let _ = self.stream.stream.stop_capture();
+            self.stream.stop();
             // On a virtual-display session the cursor was last posted into the
             // virtual display's region of the global coordinate space, which is
             // off every physical panel. The virtual display outlives this
