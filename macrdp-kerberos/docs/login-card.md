@@ -1,18 +1,55 @@
 # Logging in to the Mac without its password
 
-**An experiment.** The card works in tests on Linux. Whether macOS takes it at its login window is still to be tried.
-
 On Windows a Kerberos ticket for Remote Desktop also opens the desktop. macOS lets only the Mac account's password or a
 smart card do that. So the server has a smart card of its own in software (`src/login_card`): a PIV card, which macOS
 supports without another driver, in the virtual reader of [smart-card redirection](smart-card-redirection.md)
-(`ifd-handler`). It is to be in the reader only while someone who logged on with Kerberos logs in to their account,
-with a new PIN each time that the server types in.
+(`ifd-handler`). Behind the [front door](several-users.md) it works like this (`src/unlock.rs`):
 
-Each Mac account has a card with keys of its own, in `/Library/Application Support/macOS RDP Server/login-cards`, which
-only root can read. Whoever can read them can log in to these accounts. A card opens an account only after macOS has
-paired the two. The account's password goes on working.
+1. The client logs on with Kerberos, and the front door passes it on to the login window or to its person's locked
+   desktop.
+2. The front door puts that person's card into the reader, with a new PIN.
+3. The server there types the PIN. macOS logs the person in, or unlocks the desktop.
+4. The card goes out after some seconds.
 
-## The trial
+If something fails, the client is at the login window or the lock screen as before, and the password works.
+
+**State:** on macOS 27.3.1 the card, put in by hand, logged in and unlocked over Remote Desktop. The automatic part is
+tested on Linux only.
+
+## Turning it on
+
+1. Install the reader, once for the Mac:
+
+   ```
+   packaging/install-ifd-handler.sh --no-usb
+   ```
+
+   macOS may ask you to allow it in System Settings > General > Login Items & Extensions.
+2. Give each account its card. Do it at a desktop that is on the Mac's screen, because macOS asks for the PIN there. The
+   command shows the PIN.
+
+   ```
+   sudo "/Applications/macOS RDP Server.app/Contents/MacOS/macrdp" --login-card pair <account>
+   ```
+
+   This also stops macOS from offering to pair unknown smart cards, or it would do that in everybody's desktop while a
+   card is in.
+3. macOS may ask for the password of the login keychain after the next login. It then opens with the card as well.
+
+`--login-card unpair <account>` takes it back.
+
+## Security
+
+- Each account has a card with keys of its own, in `/Library/Application Support/macOS RDP Server/login-cards`, which
+  only root can read. Whoever can read them can log in to these accounts, and open their login keychains.
+- While the card is in, whoever knows its PIN can also use it for other things that macOS accepts it for, such as
+  administrator rights. The PIN goes to the server at the login window, which runs as root, or to the one in the
+  person's own account, so a malicious program in that account could catch it in these seconds.
+- The front door types a PIN only while the client is connected, never into an open desktop, and twice at most. If the
+  client leaves meanwhile, the desktop is locked again.
+- After a restart, FileVault still takes a password at the Mac itself.
+
+## Trying the card by hand
 
 It keeps the card of one test account in the reader until it is stopped, and shows its PIN. For everyone at the Mac who
 knows the PIN, the card opens the account while it is there.
@@ -43,7 +80,6 @@ over Remote Desktop but is at the Mac itself, that is the likely reason. See `ig
 To undo it:
 
 ```
-sudo sc_auth unpair -u <test account>
+sudo target/release/macrdp --login-card unpair <test account>
 packaging/install-ifd-handler.sh --uninstall
-sudo rm -r "/Library/Application Support/macOS RDP Server/login-cards"
 ```

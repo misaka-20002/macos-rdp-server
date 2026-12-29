@@ -54,6 +54,8 @@ mod keyboard_layout;
 mod last_size;
 mod local_socket;
 mod login_card;
+mod type_pin;
+mod unlock;
 mod lock_activity;
 mod logging;
 mod main_display;
@@ -2973,6 +2975,7 @@ fn main() -> Result<()> {
             Some(policy::KEYS_ARG) => std::process::exit(policy::run_keys()),
             Some(front_door::ARG) => return front_door::main(argv),
             Some(login_card::TRIAL_ARG) => return login_card::trial(argv),
+            Some(login_card::MANAGE_ARG) => return login_card::manage(argv),
             Some(kerberos::CHECK_ARG) => std::process::exit(kerberos::run_check(argv)),
             Some(system_extension::MANAGE_ARG) => {
                 let action = argv.next().unwrap_or_default();

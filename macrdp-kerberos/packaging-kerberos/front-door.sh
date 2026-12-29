@@ -142,3 +142,5 @@ echo "To add one: sudo dseditgroup -o edit -a <Mac account> -t user $GROUP"
 echo
 echo "One more step, so that nobody else is asked: choose Login Window... in this Mac's user menu, connect once with"
 echo "Remote Desktop, and click Allow when macOS asks whether the server may record the screen."
+echo
+echo "To log people in without the password of their Mac account, see docs/login-card.md."

@@ -5,7 +5,7 @@
 //! [`waiting_room`](crate::waiting_room), and that person is asked ([`crate::takeover`]).
 //!
 //! Only a person at the login window can bring a desktop back to the screen, so every change goes through it, and takes
-//! the password of the Mac account. A client's connection can't move between the servers behind the front door: it is
+//! the password of the Mac account, or its virtual smart card ([`crate::unlock`]). A client's connection can't move between the servers behind the front door: it is
 //! closed, and the client connects again by itself.
 
 use std::cell::RefCell;
@@ -23,7 +23,7 @@ use crate::console::Screen;
 use crate::rights::Users;
 use crate::takeover::{self, Reply, Request};
 use crate::waiting_room::{l, Page, Room};
-use crate::{local_socket, session_socket};
+use crate::{local_socket, session_socket, unlock};
 
 const POLL: Duration = Duration::from_millis(500);
 /// How long a server may take to start after a login or at the login window.
@@ -57,6 +57,10 @@ pub trait Mac {
     fn account_of(&self, client: &ClientPrincipal, named: &Users) -> Result<String>;
     fn login_window(&self) -> Destination;
     async fn request(&self, to: &Destination, request: &Request) -> Result<Reply>;
+    /// Whether that person has a smart card that opens their desktop.
+    fn has_card(&self, person: &Person) -> bool;
+    /// Puts that card into the reader.
+    async fn card(&self, person: &Person) -> Result<Box<dyn unlock::Card>>;
 }
 
 pub struct ThisMac;
@@ -82,6 +86,14 @@ impl Mac for ThisMac {
 
     async fn request(&self, to: &Destination, request: &Request) -> Result<Reply> {
         takeover::request(&to.folder.join(takeover::SOCKET_NAME), to.uid, request).await
+    }
+
+    fn has_card(&self, person: &Person) -> bool {
+        crate::login_card::exists(person.uid)
+    }
+
+    async fn card(&self, person: &Person) -> Result<Box<dyn unlock::Card>> {
+        Ok(Box::new(crate::login_card::insert(&person.account, person.uid).await?))
     }
 }
 
@@ -140,6 +152,8 @@ pub struct Passed<M: Mac + 'static> {
     turns: Rc<Turns<M>>,
     /// At the login window.
     login: Option<u64>,
+    /// Ends with this.
+    _client: Rc<()>,
 }
 
 impl<M: Mac + 'static> Drop for Passed<M> {
@@ -221,7 +235,11 @@ impl<M: Mac + 'static> Turns<M> {
         if login.is_none() {
             self.state.borrow_mut().served.insert(person.uid, Instant::now());
         }
-        Passed { turns: Rc::clone(self), login }
+        let client = Rc::new(());
+        // Not a part of the session: a login ends that, and the card has to stay a little longer.
+        let (turns, turn, person, there) = (Rc::clone(self), turn.clone(), person.clone(), Rc::downgrade(&client));
+        tokio::task::spawn_local(async move { unlock::open(&turns.mac, &turn, &person, there).await });
+        Passed { turns: Rc::clone(self), login, _client: client }
     }
 
     /// Waits until the screen shows something else than what the client was passed on to.
@@ -315,6 +333,15 @@ impl<M: Mac + 'static> Turns<M> {
             (
                 l("正在准备您的桌面", "Preparing your desktop"),
                 l("准备好后会自动重新连接。", "You are connected again when it is ready."),
+            )
+        } else if self.mac.has_card(person) {
+            (
+                l("正在打开登录界面", "Opening the login window"),
+                l(
+                    "准备好后会自动重新连接并登录，请不要按键。如果没有自动登录，请选择您的 Mac 账户并输入密码。",
+                    "You are connected again and logged in when it is ready; don't press any keys. If that doesn't \
+                     happen, choose your Mac account there and enter its password.",
+                ),
             )
         } else {
             (
@@ -464,6 +491,35 @@ mod tests {
         login_window_runs: Cell<bool>,
         own_server_runs: Cell<bool>,
         requests: RefCell<Vec<(u32, Request)>>,
+        /// Bob's card, once he has one.
+        card: Option<Rc<FakeCard>>,
+    }
+
+    /// Takes the second PIN.
+    #[derive(Default)]
+    struct FakeCard {
+        pins: Cell<u8>,
+        inside: Cell<bool>,
+    }
+
+    struct Inside(Rc<FakeCard>);
+
+    impl unlock::Card for Inside {
+        fn pin(&self) -> crate::takeover::Pin {
+            crate::takeover::Pin("123456".to_owned())
+        }
+        fn was_read(&self) -> bool {
+            true
+        }
+        fn was_opened(&self) -> bool {
+            self.0.pins.get() >= 2
+        }
+    }
+
+    impl Drop for Inside {
+        fn drop(&mut self) {
+            self.0.inside.set(false);
+        }
     }
 
     fn person(uid: u32, account: &str) -> Screen {
@@ -478,6 +534,7 @@ mod tests {
             login_window_runs: Cell::new(true),
             own_server_runs: Cell::new(true),
             requests: RefCell::default(),
+            card: None,
         }))
     }
 
@@ -502,6 +559,19 @@ mod tests {
                 anyhow::ensure!(runs.get(), "no server");
                 return Ok(Reply::Ready { in_use: !self.0.locked.get() });
             }
+            if *request == Request::Locked {
+                return Ok(if self.0.locked.get() || to.uid == 0 { Reply::Locked } else { Reply::Open });
+            }
+            if let Request::Unlock { .. } = request {
+                let card = self.0.card.as_ref().unwrap();
+                assert!(card.inside.get());
+                card.pins.set(card.pins.get() + 1);
+                if card.pins.get() == 2 {
+                    self.0.locked.set(false);
+                    *self.0.screen.borrow_mut() = person(502, "bob");
+                }
+                return Ok(Reply::Failed);
+            }
             self.0.requests.borrow_mut().push((to.uid, request.clone()));
             sleep(Duration::from_millis(100)).await;
             let Some(answer) = self.0.answer.get() else { std::future::pending().await };
@@ -509,6 +579,14 @@ mod tests {
                 *self.0.screen.borrow_mut() = Screen::LoginWindow;
             }
             Ok(answer)
+        }
+        fn has_card(&self, person: &Person) -> bool {
+            person.uid == 502 && self.0.card.is_some()
+        }
+        async fn card(&self, _person: &Person) -> Result<Box<dyn unlock::Card>> {
+            let card = self.0.card.as_ref().unwrap();
+            card.inside.set(true);
+            Ok(Box::new(Inside(Rc::clone(card))))
         }
     }
 
@@ -608,6 +686,40 @@ mod tests {
         assert!(timeout(Duration::from_secs(60), turns.over(&Turn::LoginWindow, &bob())).await.is_err());
         *mac.0.screen.borrow_mut() = person(502, "bob");
         timeout(Duration::from_secs(1), turns.over(&Turn::LoginWindow, &bob())).await.unwrap();
+    }
+
+    /// At the login window and at the lock screen, unless the client leaves at once or the desktop is open.
+    #[tokio::test(start_paused = true)]
+    async fn a_card_opens_the_desktop_of_its_person() {
+        for (turn, locked, leaves, pins) in [
+            (Turn::LoginWindow, true, false, 2),
+            (Turn::Own, true, false, 2),
+            (Turn::Own, true, true, 0),
+            (Turn::Own, false, false, 0),
+        ] {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let card = Rc::new(FakeCard::default());
+                    let Ok(mut inner) = Rc::try_unwrap(mac().0) else { panic!() };
+                    inner.card = Some(Rc::clone(&card));
+                    inner.locked.set(locked);
+                    let at_login = turn == Turn::LoginWindow;
+                    inner.screen = RefCell::new(if at_login { Screen::LoginWindow } else { person(502, "bob") });
+                    let turns = Turns::new(Fake(Rc::new(inner)));
+                    let client = turns.passed(&turn, &bob());
+                    if leaves {
+                        drop(client);
+                    } else {
+                        // Long enough for the PINs. A login ends the session.
+                        sleep(Duration::from_secs(11)).await;
+                        assert_eq!(card.inside.get(), pins > 0, "{turn:?}");
+                        drop(client);
+                    }
+                    sleep(Duration::from_secs(40)).await;
+                    assert_eq!((card.pins.get(), card.inside.get()), (pins, false), "{turn:?}");
+                })
+                .await;
+        }
     }
 
     /// Bob's client is gone after his login, or comes back in time.

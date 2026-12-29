@@ -1,5 +1,5 @@
 //! What the front door asks of an account's server besides taking a client: whether it is there, to let another person
-//! have the Mac's screen, and to lock the desktop. One request and one answer per connection, each a line of JSON, over
+//! have the Mac's screen, to lock the desktop, and to unlock it for its person ([`crate::unlock`]). One request and one answer per connection, each a line of JSON, over
 //! a private Unix socket next to [`crate::session_socket`]'s. Hanging up withdraws the request.
 //!
 //! As on Windows, the person at the desktop is asked. If they don't answer in [`ANSWER_TIME`], the other person gets
@@ -33,6 +33,27 @@ pub enum Request {
     TakeOver { name: String },
     /// Lock the desktop, unless a client has it.
     Lock,
+    /// Whether the client is at a locked desktop, or at the login window.
+    Locked,
+    /// Type the PIN of the card in the reader there.
+    Unlock { pin: Pin },
+}
+
+/// The PIN of the virtual smart card. It isn't in the log.
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct Pin(pub String);
+
+impl std::fmt::Debug for Pin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("(PIN)")
+    }
+}
+
+impl Drop for Pin {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -44,6 +65,10 @@ pub enum Reply {
     Hidden,
     /// The person at the desktop said no.
     Declined,
+    /// To `Locked`.
+    Locked,
+    /// To `Locked` and `Unlock`.
+    Open,
     Failed,
 }
 
@@ -82,6 +107,8 @@ pub trait Desktop: Send + Sync + 'static {
     fn ask(&self, name: &str, withdrawn: &AtomicBool) -> Option<bool>;
     fn show_login_window(&self) -> bool;
     fn lock(&self) -> bool;
+    /// Types the PIN and Return.
+    fn type_pin(&self, pin: &str) -> bool;
     /// Tells this desktop's client that another person took over.
     fn disconnect(&self);
 }
@@ -95,6 +122,10 @@ fn answer(desktop: &impl Desktop, request: &Request, withdrawn: &AtomicBool) -> 
             true => Reply::Hidden,
             false => Reply::Failed,
         },
+        Request::Locked if !desktop.has_client() || !desktop.on_screen() => Reply::Failed,
+        Request::Locked if desktop.locked() => Reply::Locked,
+        Request::Locked => Reply::Open,
+        Request::Unlock { pin } => unlock(desktop, &pin.0),
         Request::TakeOver { name } => {
             if !desktop.on_screen() {
                 return Reply::Hidden;
@@ -119,6 +150,33 @@ fn answer(desktop: &impl Desktop, request: &Request, withdrawn: &AtomicBool) -> 
             Reply::Failed
         }
     }
+}
+
+fn unlock(desktop: &impl Desktop, pin: &str) -> Reply {
+    const POLL: Duration = Duration::from_millis(100);
+    if !desktop.has_client() || !desktop.on_screen() {
+        return Reply::Failed;
+    }
+    // Never into an open desktop.
+    if !desktop.locked() {
+        return Reply::Open;
+    }
+    if !desktop.type_pin(pin) {
+        return Reply::Failed;
+    }
+    for _ in 0..50 {
+        std::thread::sleep(POLL);
+        if !desktop.locked() {
+            // The client may have left while the PIN was typed. The lock at its end found the desktop locked then.
+            std::thread::sleep(POLL * 10);
+            if !desktop.has_client() {
+                desktop.lock();
+                return Reply::Failed;
+            }
+            return Reply::Open;
+        }
+    }
+    Reply::Failed
 }
 
 /// `name` as the dialog may show it. It comes from the network, by way of the domain.
@@ -164,7 +222,7 @@ async fn serve_one(stream: UnixStream, desktop: Arc<impl Desktop>, one_at_a_time
     let mut stream = BufReader::new(stream);
     let request: Request = tokio::time::timeout(READ_TIMEOUT, read_line(&mut stream)).await.context("no request")??;
     let _turn = match request {
-        Request::Ping => None,
+        Request::Ping | Request::Locked => None,
         _ => Some(one_at_a_time.lock().await),
     };
     let withdrawn = Arc::new(AtomicBool::new(false));
@@ -180,7 +238,7 @@ async fn serve_one(stream: UnixStream, desktop: Arc<impl Desktop>, one_at_a_time
             answering.await?
         }
     };
-    if request != Request::Ping {
+    if !matches!(request, Request::Ping | Request::Locked) {
         info!(?request, ?reply, "control socket: answered");
     }
     let mut line = serde_json::to_vec(&reply)?;
@@ -201,9 +259,10 @@ impl Desktop for ThisDesktop {
         crate::console::on_console()
     }
 
+    /// The server that runs as root is the one at the login window.
     #[cfg(target_os = "macos")]
     fn locked(&self) -> bool {
-        crate::virtual_display::screen_is_locked() == Some(true)
+        crate::health::runs_as_root() || crate::virtual_display::screen_is_locked() == Some(true)
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -212,7 +271,8 @@ impl Desktop for ThisDesktop {
     }
 
     fn has_client(&self) -> bool {
-        crate::session_lock::is_open()
+        // Nothing keeps count at the login window. The front door does.
+        crate::health::runs_as_root() || crate::session_lock::is_open()
     }
 
     #[cfg(target_os = "macos")]
@@ -231,6 +291,10 @@ impl Desktop for ThisDesktop {
 
     fn lock(&self) -> bool {
         crate::session_lock::hide()
+    }
+
+    fn type_pin(&self, pin: &str) -> bool {
+        crate::type_pin::type_pin(pin)
     }
 
     fn disconnect(&self) {
@@ -357,6 +421,8 @@ mod tests {
 
     #[derive(Clone, Copy, Default)]
     struct Fake {
+        /// The PIN opens it, and then the client is gone.
+        leaves: bool,
         off_screen: bool,
         locked: bool,
         has_client: bool,
@@ -380,10 +446,15 @@ mod tests {
             !self.0.off_screen
         }
         fn locked(&self) -> bool {
-            self.0.locked
+            self.0.locked && !self.1.lock().unwrap().contains(&"PIN")
         }
         fn has_client(&self) -> bool {
-            self.0.has_client
+            self.0.has_client && !(self.0.leaves && self.1.lock().unwrap().contains(&"PIN"))
+        }
+        fn type_pin(&self, pin: &str) -> bool {
+            assert_eq!(pin, "123456");
+            self.did("PIN");
+            true
         }
         fn ask(&self, _name: &str, withdrawn: &AtomicBool) -> Option<bool> {
             self.did("ask");
@@ -431,6 +502,25 @@ mod tests {
         assert_eq!(run(Fake::default(), Request::Lock), (Reply::Hidden, vec!["lock"]));
         let used = Fake { has_client: true, ..Fake::default() };
         assert_eq!(run(used, Request::Lock), (Reply::Failed, vec![]));
+    }
+
+    #[test]
+    fn the_pin_is_typed_only_at_a_lock_screen_with_a_client() {
+        let unlock = || Request::Unlock { pin: Pin("123456".to_owned()) };
+        let locked = Fake { has_client: true, locked: true, ..Fake::default() };
+        assert_eq!(run(locked, Request::Locked), (Reply::Locked, vec![]));
+        assert_eq!(run(locked, unlock()), (Reply::Open, vec!["PIN"]));
+        let open = Fake { locked: false, ..locked };
+        assert_eq!(run(open, Request::Locked), (Reply::Open, vec![]));
+        assert_eq!(run(open, unlock()), (Reply::Open, vec![]));
+        for nobody in [Fake { has_client: false, ..locked }, Fake { off_screen: true, ..locked }] {
+            assert_eq!(run(nobody, Request::Locked), (Reply::Failed, vec![]));
+            assert_eq!(run(nobody, unlock()), (Reply::Failed, vec![]));
+        }
+        assert_eq!(run(Fake { leaves: true, ..locked }, unlock()), (Reply::Failed, vec!["PIN", "lock"]));
+        assert!(!format!("{:?}", unlock()).contains("123"));
+        let line = serde_json::to_string(&unlock()).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), unlock());
     }
 
     #[test]

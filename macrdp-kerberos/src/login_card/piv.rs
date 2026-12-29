@@ -199,6 +199,10 @@ pub struct Card {
     keychain_certificate: Vec<u8>,
     tries: u8,
     verified: bool,
+    /// The certificate for logging in was read since the card was made.
+    pub was_read: bool,
+    /// The right PIN was given since then.
+    pub was_opened: bool,
     selected: bool,
     /// The parts of a chained command that have come.
     chained: Zeroizing<Vec<u8>>,
@@ -219,6 +223,8 @@ impl Card {
             pin: padded,
             tries: TRIES,
             verified: false,
+            was_read: false,
+            was_opened: false,
             selected: false,
             chained: Zeroizing::default(),
             rest: Vec::new(),
@@ -276,7 +282,10 @@ impl Card {
             }
             _ if !self.selected => Err(UNKNOWN_COMMAND),
             (0xCB, 0x3F, 0xFF) => match read_tlv(&command.data) {
-                Some((0x5C, tag, _)) => self.object(tag).ok_or(NOT_FOUND),
+                Some((0x5C, tag, _)) => {
+                    self.was_read |= tag == [0x5F, 0xC1, 5];
+                    self.object(tag).ok_or(NOT_FOUND)
+                }
                 _ => Err(WRONG_DATA),
             },
             (0x20, p1, 0x80) => self.verify(p1, &command.data).map(|()| Vec::new()),
@@ -342,6 +351,7 @@ impl Card {
         }
         self.tries = TRIES;
         self.verified = true;
+        self.was_opened = true;
         Ok(())
     }
 
@@ -430,7 +440,9 @@ mod tests {
         let sign = [b"\x00\x87\x11\x9A\x26\x7C\x24\x82\x00\x81\x20".as_slice(), &[5; 32], b"\x00"].concat();
         assert_eq!(card.command(&sign), [0x69, 0x82]);
         assert_eq!(card.command(b"\x00\x20\x00\x80"), [0x63, 0xC3]);
+        assert_eq!((card.was_read, card.was_opened), (true, false));
         assert_eq!(card.command(PIN), [0x90, 0]);
+        assert!(card.was_opened);
         assert_eq!(card.command(b"\x00\x20\x00\x80"), [0x90, 0]);
         let answer = card.command(&sign);
         let (answer, [0x90, 0]) = answer.split_at(answer.len() - 2) else { panic!("{answer:x?}") };

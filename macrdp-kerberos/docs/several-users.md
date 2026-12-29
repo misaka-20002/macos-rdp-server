@@ -34,7 +34,8 @@ client ── TLS, Kerberos ──> macrdp --front-door ──┬── session.
 - After each of these steps the client's connection breaks off once and the client connects again by itself, because
   a connection can't move from one server to another. The Remote Desktop client of Windows does that. One that
   doesn't has to be connected again by hand.
-- Nothing but a person at the login window can open a desktop, so people type the password of their Mac account there.
+- Nothing but a person at the login window can open a desktop, so people type the password of their Mac account there,
+  unless they have a [login card](login-card.md), which logs them in by itself.
 
 ## Privacy
 
@@ -43,7 +44,8 @@ client ── TLS, Kerberos ──> macrdp --front-door ──┬── session.
 - A desktop behind the login window opens only with its account's password, so it isn't locked as well. If the Mac
   can't switch to its login window, the desktop is locked and the other person is refused.
 - A desktop that someone opened at the login window from a client is locked if no client comes for it in a minute.
-- After a dropped connection the client also comes back to the lock screen. Unlocking takes the Mac account's password.
+- After a dropped connection the client also comes back to the lock screen. Unlocking takes the Mac account's password or the
+  login card.
 - If the server itself crashes or is killed, nothing locks the desktop.
 - While a session runs, the Mac's own screen shows it, unless **Black screens** (`--blank-mac-while-connected`) is on.
 

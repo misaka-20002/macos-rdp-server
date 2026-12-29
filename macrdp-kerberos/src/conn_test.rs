@@ -3300,6 +3300,12 @@ impl crate::turns::Mac for FakeMac {
     ) -> anyhow::Result<crate::takeover::Reply> {
         anyhow::bail!("no server")
     }
+    fn has_card(&self, _person: &crate::turns::Person) -> bool {
+        false
+    }
+    async fn card(&self, _person: &crate::turns::Person) -> anyhow::Result<Box<dyn crate::unlock::Card>> {
+        anyhow::bail!("no card")
+    }
 }
 
 /// Alice's account has the right to log on. Bob's hasn't. Mallory has no account.
