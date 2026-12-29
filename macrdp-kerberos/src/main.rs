@@ -4988,7 +4988,8 @@ async fn async_main() -> Result<()> {
         Box::new(touch::Touch(input_handler.touch_input()))
             as Box<dyn ironrdp_server::RdpeiServerFactory>
     });
-    let cliprdr: Box<dyn ironrdp_server::CliprdrServerFactory> = {
+    // Not made at all with --no-clipboard: the Mac's login window has no clipboard to open.
+    let cliprdr = (!args.no_clipboard).then(|| -> Box<dyn ironrdp_server::CliprdrServerFactory> {
         #[cfg(target_os = "macos")]
         {
             Box::new(clipboard::MacCliprdr::new(
@@ -5000,7 +5001,7 @@ async fn async_main() -> Result<()> {
         {
             Box::new(clipboard::MacCliprdr::new())
         }
-    };
+    });
     // The app's audio driver has the speaker and the microphone.
     let audio_driver = (args.remote_speaker || args.enable_microphone_redirection)
         && system_extension::install(system_extension::Extension::Microphone);
@@ -5215,7 +5216,7 @@ async fn async_main() -> Result<()> {
         .with_hybrid(tls, spki_der)
         .with_input_handler(input_handler)
         .with_display_handler(display)
-        .with_cliprdr_factory((!args.no_clipboard).then_some(cliprdr))
+        .with_cliprdr_factory(cliprdr)
         .with_sound_factory(Some(sound))
         .with_rdpdr_drive_factory(rdpdr_factory)
         .with_urbdrc_factory(usb_factory)
