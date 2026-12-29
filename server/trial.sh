@@ -167,6 +167,9 @@ on() {
         touch "$LOGS/agent-$person.log"
         chown "$person" "$LOGS/agent-$person.log"
     done
+    # launchd opens it as the job's account, which can't make files there.
+    touch "$LOGS/connection.log"
+    chown "$uid" "$LOGS/connection.log"
 
     [ ! -f "$FRONT_DOOR/users" ] || users=(--users "$FRONT_DOOR/users")
     file="/Library/LaunchDaemons/$MANAGER.plist"
