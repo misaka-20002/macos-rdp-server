@@ -70,9 +70,9 @@ struct Args {
     /// Apple's license doesn't cover that for Windows PCs.
     #[arg(long)]
     off_screen_desktops: bool,
-    /// Tell a client that waited to connect again now, as a Remote Desktop Connection Broker does. Otherwise its
+    /// Tell a client that waited to connect again now, as a Remote Desktop Connection Broker does. With "false" its
     /// connection breaks off, and the Remote Desktop client of Windows takes about 10 seconds to connect again.
-    #[arg(long)]
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
     redirect_clients: bool,
 }
 
@@ -468,6 +468,17 @@ pub async fn serve_for_test<S, M: Mac + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clients_are_redirected_unless_turned_off() {
+        let redirects = |more: &[&str]| {
+            let args = ["door", "--kerberos-keytab", "k", "--cert-dir", "c"];
+            Args::try_parse_from(args.iter().chain(more)).unwrap().redirect_clients
+        };
+        assert!(redirects(&[]));
+        assert!(redirects(&["--redirect-clients", "--off-screen-desktops"]));
+        assert!(!redirects(&["--redirect-clients=false"]));
+    }
 
     #[test]
     fn system_accounts_and_unknown_ones_get_no_session() {

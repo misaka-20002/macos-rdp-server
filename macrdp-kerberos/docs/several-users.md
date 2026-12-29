@@ -34,9 +34,9 @@ client ── TLS, Kerberos ──> macrdp --front-door ──┬── session.
 - After each of these steps the client's connection breaks off once and the client connects again by itself, because
   a connection can't move from one server to another. The Remote Desktop client of Windows does that. One that
   doesn't has to be connected again by hand.
-- mstsc takes about 10 seconds to connect again. With `--redirect-clients`, after the files of `front-door.sh on`, the
-  front door tells it to do that now, as a Remote Desktop Connection Broker does. This is new: a client may ask for the
-  password again.
+- mstsc takes about 10 seconds to connect again by itself, so after a page the front door tells it to do that now, as a
+  Remote Desktop Connection Broker does. If a client can't cope with that, `--redirect-clients=false` after the files of
+  `front-door.sh on` turns it off.
 - Nothing but a person at the login window can open a desktop, so people type the password of their Mac account there,
   unless they have a [login card](login-card.md). That logs them in while the client still says that it is connecting,
   so it connects once and never sees the login window. It works for a desktop that is still running. Someone who

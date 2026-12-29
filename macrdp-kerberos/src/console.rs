@@ -56,17 +56,19 @@ pub fn moving() -> bool {
     STARTED_ON.get().is_some_and(|started| *started != on_console())
 }
 
-/// Waits until this session has been on the Mac's screen, or off it, for some seconds while it was the other way
-/// round before (`before`). Someone passing through the login window doesn't count.
+/// Waits until this session is on the Mac's screen if it was off it before (`before`), or the other way round. It has to
+/// be off it for some seconds, because someone passing through the login window doesn't count. It gets there only when
+/// its person logs in, whose client is waiting.
 pub async fn moved(before: bool) {
     wait_for_move(before, on_console).await;
 }
 
 async fn wait_for_move(before: bool, on_console: impl Fn() -> bool) {
-    const SECONDS: u32 = 3;
+    const POLL: std::time::Duration = std::time::Duration::from_millis(250);
+    let needed = if before { 12 } else { 1 };
     let mut seen = 0;
-    while seen < SECONDS {
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    while seen < needed {
+        tokio::time::sleep(POLL).await;
         seen = if on_console() == before { 0 } else { seen + 1 };
     }
 }
@@ -77,14 +79,25 @@ mod tests {
 
     /// Off for two seconds, back, then off for good.
     #[tokio::test(start_paused = true)]
-    async fn only_a_move_that_lasts_counts() {
+    async fn only_a_move_off_the_screen_that_lasts_counts() {
         let asked = Cell::new(0);
         super::wait_for_move(true, || {
             asked.set(asked.get() + 1);
-            !(matches!(asked.get(), 2 | 3) || asked.get() >= 6)
+            !(matches!(asked.get(), 2..=9) || asked.get() >= 12)
         })
         .await;
-        assert_eq!(asked.get(), 8);
+        assert_eq!(asked.get(), 23);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_desktop_that_comes_to_the_screen_counts_at_once() {
+        let asked = Cell::new(0);
+        super::wait_for_move(false, || {
+            asked.set(asked.get() + 1);
+            asked.get() == 4
+        })
+        .await;
+        assert_eq!(asked.get(), 4);
     }
 }
 
