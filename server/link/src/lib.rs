@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 /// Both sides have to have the same.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 const MAX_VALUE: usize = 64 * 1024;
 /// A copied picture of a large screen is not compressed.
@@ -83,6 +83,10 @@ pub enum ToAgent {
     Sound,
     /// For as long as the desktop is shown.
     Clipboard(clipboard::Message),
+    /// From the client's microphone: 16 bits at 44.1 kHz.
+    Microphone { stereo: bool },
+    /// A picture of the client's camera, in H.264 (Annex B).
+    Camera { width: u32, height: u32 },
     /// The client's drives, which come with this as a list of [`drive::Drive`]. For as long as the desktop is shown.
     Drives,
     /// The client's printers, which come with this as a list of [`printer::Printer`]. For as long as the desktop is shown.

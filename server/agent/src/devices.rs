@@ -5,7 +5,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ironrdp_cliprdr::backend::{CliprdrBackend, CliprdrBackendFactory as _};
-use ironrdp_server::{ServerEvent, ServerEventSender as _};
+use ironrdp_rdpsnd::pdu::{AudioFormat, WaveFormat};
+use ironrdp_server::{AudinSampleSink, CameraSampleSink, ServerEvent, ServerEventSender as _};
 use link::clipboard::Message;
 use link::drive::Refusal;
 use link::FromAgent;
@@ -103,6 +104,10 @@ pub struct Devices {
     asks: Asks,
     drives: Option<Drives>,
     printers: Option<Printers>,
+    /// With the number of channels.
+    microphone: Option<(Box<dyn AudinSampleSink>, u16)>,
+    /// With the size of its pictures.
+    camera: Option<(Box<dyn CameraSampleSink>, (u32, u32))>,
 }
 
 impl Devices {
@@ -114,7 +119,7 @@ impl Devices {
         let drives = drives.and_then(|made| made.inspect_err(|error| warn!(%error, "no drives")).ok());
         let printers = if login_window { None } else { alone("printers", Printers::new) };
         let printers = printers.and_then(|made| made.inspect_err(|error| warn!(%error, "no printers")).ok());
-        Self { clipboard, sound: None, asks: Asks::new(), drives, printers }
+        Self { clipboard, sound: None, asks: Asks::new(), drives, printers, microphone: None, camera: None }
     }
 
     pub fn clipboard(&mut self, message: Message, bytes: Vec<u8>, permit: u32, to: &Outgoing) {
@@ -177,9 +182,46 @@ impl Devices {
         });
     }
 
+    /// The work is done on a thread of its own, as for the camera.
+    pub fn microphone(&mut self, stereo: bool, sound: &[u8]) {
+        let channels = if stereo { 2 } else { 1 };
+        if self.microphone.as_ref().is_none_or(|(_, now)| *now != channels) {
+            // The installed app brings the driver.
+            let mut microphone = self.microphone.take().map(|(microphone, _)| microphone).or_else(|| crate::audin::sink(true));
+            if let Some(microphone) = &mut microphone {
+                microphone.on_format(&AudioFormat {
+                    format: WaveFormat::PCM,
+                    n_channels: channels,
+                    n_samples_per_sec: 44_100,
+                    n_avg_bytes_per_sec: 88_200 * u32::from(channels),
+                    n_block_align: 2 * channels,
+                    bits_per_sample: 16,
+                    data: None,
+                });
+            }
+            self.microphone = microphone.map(|microphone| (microphone, channels));
+        }
+        if let Some((microphone, _)) = &mut self.microphone {
+            microphone.on_data(sound);
+        }
+    }
+
+    pub fn camera(&mut self, size: (u32, u32), picture: &[u8]) {
+        if self.camera.as_ref().is_none_or(|(_, now)| *now != size) {
+            let mut camera = self.camera.take().map_or_else(crate::camera::sink, |(camera, _)| camera);
+            camera.on_media_type(crate::camera::FORMAT_H264, size.0, size.1);
+            self.camera = Some((camera, size));
+        }
+        if let Some((camera, _)) = &mut self.camera {
+            camera.on_sample(picture);
+        }
+    }
+
     /// The desktop isn't shown any more.
     pub fn client_goes(&mut self) {
         self.sound = None;
+        self.microphone = None;
+        self.camera = None;
         self.asks.client_goes();
         if let Some(printers) = &mut self.printers {
             if alone("printers", || printers.client_goes()).is_none() {

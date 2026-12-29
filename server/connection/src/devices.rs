@@ -12,6 +12,7 @@ use link::printer::Printer;
 use link::{FromAgent, ToAgent};
 use tokio::sync::mpsc::{Sender, UnboundedSender};
 
+use crate::camera::Camera;
 use crate::clipboard::Clipboard;
 use crate::drives::Drives;
 use crate::printers::Printers;
@@ -29,6 +30,8 @@ pub enum Event {
     Minimized(Arc<AtomicBool>),
     HasDrives(RdpdrHandle, Vec<Drive>),
     HasPrinters(RdpdrHandle, Vec<Printer>),
+    Microphone { stereo: bool, sound: Vec<u8> },
+    Camera { width: u32, height: u32, picture: Vec<u8> },
 }
 
 #[derive(Default)]
@@ -39,6 +42,7 @@ pub struct Devices {
     sound: Sound,
     drives: Drives,
     printers: Printers,
+    camera: Camera,
 }
 
 impl Devices {
@@ -50,6 +54,14 @@ impl Devices {
             Event::Minimized(minimized) => self.sound.minimized = Some(minimized),
             Event::HasDrives(client, drives) => self.drives.opens(client, drives, self.desktop.as_ref()),
             Event::HasPrinters(client, printers) => self.printers.opens(client, printers, self.desktop.as_ref()),
+            Event::Microphone { stereo, sound } => {
+                if let Some(desktop) = &self.desktop {
+                    let _ = desktop.send((ToAgent::Microphone { stereo }, sound));
+                }
+            }
+            Event::Camera { width, height, picture } => {
+                self.camera.sees(width, height, picture, self.desktop.as_ref());
+            }
         }
     }
 
@@ -60,6 +72,7 @@ impl Devices {
             self.sound.desktop_comes(agent);
             self.drives.desktop_comes(agent);
             self.printers.desktop_comes(agent);
+            self.camera.desktop_comes(agent);
             self.desktop = Some(agent.clone());
         }
     }

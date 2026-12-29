@@ -41,41 +41,46 @@ impl MacAudin {
 
 impl AudinServerFactory for MacAudin {
     fn build_processor(&self) -> AudinServer {
-        // Sink selection:
-        //  * `MACRDP_MIC_DUMP=1` → WAV dump under `$TMPDIR` (debug: play it back to
-        //    verify the decode; the audio analogue of `MACRDP_CAMERA_DUMP`).
-        //    Overrides the feed.
-        //  * with the app's own microphone driver → `DriverSink`.
-        //  * otherwise (macOS) → `SharedMemSink`, feeding the "macrdp Microphone"
-        //    plug-in. It creates nothing until the client negotiates the mic, so a
-        //    connection that never gets that far (including an unauthenticated
-        //    one — the channel can't open before the session is connected) leaves
-        //    no trace.
-        //  * non-macOS → `None` (there is no virtual mic to feed).
-        let sink: Option<Box<dyn AudinSampleSink>> = if mic_dump_enabled() {
-            tracing::info!(
-                "mic: MACRDP_MIC_DUMP set — dumping received PCM to WAV, NOT feeding the virtual mic"
-            );
-            Some(Box::new(WavDumpSink::new()))
-        } else {
-            #[cfg(target_os = "macos")]
-            if self.driver {
-                Some(Box::<driver_sink::DriverSink>::default())
-            } else {
-                Some(Box::new(shm_sink::SharedMemSink::new()))
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                None
-            }
-        };
-        let sink = sink.map(|sink| {
-            // Two seconds or so of sound.
-            let sink = Side::new(SideThread::new("microphone", 200), sink);
-            Box::new(SideSink { sink, format: None }) as Box<dyn AudinSampleSink>
-        });
-        AudinServer::new(sink)
+        AudinServer::new(sink(self.driver))
     }
+}
+
+/// Plays the sound on the Mac's virtual microphone, on a thread of its own.
+#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+pub fn sink(driver: bool) -> Option<Box<dyn AudinSampleSink>> {
+    // Sink selection:
+    //  * `MACRDP_MIC_DUMP=1` → WAV dump under `$TMPDIR` (debug: play it back to
+    //    verify the decode; the audio analogue of `MACRDP_CAMERA_DUMP`).
+    //    Overrides the feed.
+    //  * with the app's own microphone driver → `DriverSink`.
+    //  * otherwise (macOS) → `SharedMemSink`, feeding the "macrdp Microphone"
+    //    plug-in. It creates nothing until the client negotiates the mic, so a
+    //    connection that never gets that far (including an unauthenticated
+    //    one — the channel can't open before the session is connected) leaves
+    //    no trace.
+    //  * non-macOS → `None` (there is no virtual mic to feed).
+    let sink: Option<Box<dyn AudinSampleSink>> = if mic_dump_enabled() {
+        tracing::info!(
+            "mic: MACRDP_MIC_DUMP set — dumping received PCM to WAV, NOT feeding the virtual mic"
+        );
+        Some(Box::new(WavDumpSink::new()))
+    } else {
+        #[cfg(target_os = "macos")]
+        if driver {
+            Some(Box::<driver_sink::DriverSink>::default())
+        } else {
+            Some(Box::new(shm_sink::SharedMemSink::new()))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    };
+    sink.map(|sink| {
+        // Two seconds or so of sound.
+        let sink = Side::new(SideThread::new("microphone", 200), sink);
+        Box::new(SideSink { sink, format: None }) as Box<dyn AudinSampleSink>
+    })
 }
 
 struct SideSink {

@@ -69,6 +69,7 @@ dependencies = [
  "image",
  "ironrdp-cliprdr",
  "ironrdp-core",
+ "ironrdp-dvc",
  "ironrdp-pdu",
  "ironrdp-rdpsnd",
  "ironrdp-server",

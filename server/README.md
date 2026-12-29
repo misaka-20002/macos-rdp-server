@@ -3,17 +3,17 @@
 The first stages of [the design](../docs/main-service-design.zh.md): several people share the Mac, each with their own
 desktop, one at a time. Whoever comes sees a page, asks for the Mac if someone uses it, and gets to their desktop in the
 same connection. The desktop has the size of the client's window. Picture, keyboard, mouse, touch screen,
-clipboard (with files), sound, the client's drives and printers; no other devices yet. The server to use is still `../macrdp-kerberos`.
+clipboard (with files), sound, the client's drives, printers, microphone and camera; not yet its security key. The server to use is still `../macrdp-kerberos`.
 
 | Folder | What it is |
 | --- | --- |
 | `connection` | Has the clients' connections and speaks RDP, in an account of its own. Shows a page, or the desktop of an agent. Decides nothing |
 | `manager` | Knows who uses the Mac and decides who is next: `turns.rs`, which does nothing by itself and is tested on a simulated Mac. Runs as root, without network |
-| `agent` | One in each login session and one at the login window: the desktop as H.264, keyboard, mouse, clipboard, sound, the client's drives as volumes and its printers as print queues, the question to the person there, locking. Doesn't speak RDP. Shares macrdp's code by path and by two links in `agent/src` |
+| `agent` | One in each login session and one at the login window: the desktop as H.264, keyboard, mouse, clipboard, sound, the client's drives as volumes and its printers as print queues, its microphone and camera, the question to the person there, locking. Doesn't speak RDP. Shares macrdp's code by path and by two links in `agent/src` |
 | `link` | What they say to each other |
 | `clip` | Between the clipboard messages of `link` and IronRDP's clipboard channel, for the service and the agent |
 
-Clipboard, sound, drives and printers belong to the desktop that the client sees (`connection/src/devices.rs`). While it sees a page, the
+Clipboard, sound, drives, printers, microphone and camera belong to the desktop that the client sees (`connection/src/devices.rs`). While it sees a page, the
 client's clipboard holds nothing of the Mac. The login window has none of them. The sound comes from the installed app's
 "Remote Audio" speaker, or else is captured from macOS. One of them failing leaves the rest as it was.
 

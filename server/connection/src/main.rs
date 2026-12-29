@@ -33,9 +33,11 @@ use tracing::{info, warn};
 #[allow(dead_code)]
 #[path = "../../../macrdp-kerberos/src/allowed_user.rs"]
 mod allowed_user;
+mod camera;
 mod clipboard;
 mod devices;
 mod drives;
+mod microphone;
 mod printers;
 mod rdpdr;
 mod graphics;
@@ -228,6 +230,8 @@ fn server(address: SocketAddr, security: Security, who: &Who, ready: Arc<Notify>
         .with_cliprdr_factory(Some(Box::new(clipboard::Factory { events: events.clone(), to_client: None })))
         .with_sound_factory(Some(Box::new(sound::Factory { events: events.clone(), to_client: None })))
         .with_rdpdr_drive_factory(Some(Box::new(rdpdr::Factory(events.clone()))))
+        .with_audin_factory(Some(Box::new(microphone::Factory(events.clone()))))
+        .with_camera_factory(Some(Box::new(camera::Factory { events: events.clone(), to_client: None })))
         .with_rdpei_factory(Some(Box::new(touch::Factory(events.clone()))))
         .with_connection_handler(Some(Box::new(watch)))
         .with_honor_client_desktop_size(Some(LARGEST))

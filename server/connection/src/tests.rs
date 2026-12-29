@@ -15,7 +15,7 @@ use ironrdp_cliprdr::pdu::{ClipboardFormat, ClipboardFormatId, FormatDataRespons
 use ironrdp_cliprdr::CliprdrClient;
 use ironrdp_connector::{ClientConnector, Config, Credentials, DesktopSize as ClientSize};
 use ironrdp_displaycontrol::client::DisplayControlClient;
-use ironrdp_dvc::DrdynvcClient;
+use ironrdp_dvc::{encode_dvc_messages, DrdynvcClient, DvcClientProcessor, DvcEncode, DvcMessage, DvcProcessor};
 use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler as ClientHandler, Surface};
 use ironrdp_egfx::decode::{DecodedFrame, DecoderResult, H264Decoder};
 use ironrdp_pdu::PduResult;
@@ -270,6 +270,53 @@ fn config(name: &str) -> Config {
     }
 }
 
+/// A message of the microphone's channel.
+struct Audin(Vec<u8>);
+
+impl ironrdp_core::Encode for Audin {
+    fn encode(&self, dst: &mut ironrdp_core::WriteCursor<'_>) -> ironrdp_core::EncodeResult<()> {
+        ironrdp_core::ensure_size!(in: dst, size: self.0.len());
+        dst.write_slice(&self.0);
+        Ok(())
+    }
+    fn name(&self) -> &'static str {
+        "Audin"
+    }
+    fn size(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl DvcEncode for Audin {}
+
+/// The client's microphone. True once the server has opened it.
+struct Microphone(bool);
+
+ironrdp_core::impl_as_any!(Microphone);
+
+impl DvcProcessor for Microphone {
+    fn channel_name(&self) -> &str {
+        "AUDIO_INPUT"
+    }
+    fn start(&mut self, _: u32) -> PduResult<Vec<DvcMessage>> {
+        Ok(vec![])
+    }
+    fn process(&mut self, _: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
+        let answer = match payload[0] {
+            // It has the version and the formats of the server.
+            1 | 2 => payload.to_vec(),
+            3 => {
+                self.0 = true;
+                vec![4, 0, 0, 0, 0]
+            }
+            other => panic!("not expected: {other}"),
+        };
+        Ok(vec![Box::new(Audin(answer))])
+    }
+}
+
+impl DvcClientProcessor for Microphone {}
+
 /// Connects, and does what the server says until the connection ends.
 async fn client(
     name: &str,
@@ -297,7 +344,7 @@ async fn client(
         .with_redirected_printer(RdpdrPrinter::new(8, name.into(), "Microsoft Print to PDF".into()));
     let gfx = GraphicsPipelineClient::new(Box::new(Watches(shown)), Some(Box::new(Gray)));
     let mut connector = ClientConnector::new(config(name), (Ipv4Addr::LOCALHOST, 0).into())
-        .with_static_channel(DrdynvcClient::new().with_dynamic_channel(gfx).with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new()))))
+        .with_static_channel(DrdynvcClient::new().with_dynamic_channel(gfx).with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new()))).with_dynamic_channel(Microphone(false)))
         .with_static_channel(channel)
         .with_static_channel(sound)
         .with_static_channel(drive);
@@ -341,6 +388,7 @@ async fn client(
     let copies = tokio::time::sleep(Duration::from_millis(100));
     tokio::pin!(copies);
     let mut copied = false;
+    let mut speaks = tokio::time::interval(Duration::from_millis(20));
     loop {
         let outputs = tokio::select! {
             () = &mut copies, if !copied => {
@@ -348,6 +396,13 @@ async fn client(
                 let clipboard = stage.get_svc_processor_mut::<CliprdrClient>().unwrap();
                 let messages = clipboard.initiate_copy(&[ClipboardFormat::new(text)])?;
                 vec![ActiveStageOutput::ResponseFrame(stage.process_svc_processor_messages(messages)?)]
+            }
+            _ = speaks.tick() => {
+                let microphone = stage.get_dvc::<Microphone>().filter(|channel| channel.processor().0);
+                let Some(channel) = microphone.map(|channel| channel.channel_id()) else { continue };
+                let sound = [&[6], name.as_bytes()].concat();
+                let messages = encode_dvc_messages(channel, vec![Box::new(Audin(sound))], ironrdp_svc::ChannelFlags::empty())?;
+                vec![ActiveStageOutput::ResponseFrame(stage.encode_dvc_messages(messages)?)]
             }
             Some((message, bytes)) = clipboard.recv() => {
                 let clipboard = stage.get_svc_processor_mut::<CliprdrClient>().unwrap();
@@ -479,6 +534,8 @@ struct FakeDesktop {
     mac: TheMac,
     uid: u32,
     shown: Option<(u32, Outgoing)>,
+    /// It has read the file, and does the next thing when it hears its person.
+    read: bool,
 }
 
 impl FakeDesktop {
@@ -555,7 +612,7 @@ impl Desktop for FakeDesktop {
                 };
                 (FromAgent::Clipboard { permit, message }, bytes)
             }
-            // It reads a file of its own person, and makes a folder then.
+            // It reads a file of its own person, and makes a folder once it hears them.
             ToAgent::Drives => {
                 let name = person(self.uid).name;
                 assert_eq!(serde_json::from_slice::<Vec<Drive>>(&bytes).unwrap(), [Drive { id: 7, name }]);
@@ -564,6 +621,14 @@ impl Desktop for FakeDesktop {
             }
             ToAgent::Worked { ask: 0, refused: None } => {
                 assert_eq!(bytes, person(self.uid).name.as_bytes());
+                self.read = true;
+                return;
+            }
+            ToAgent::Microphone { .. } => {
+                assert_eq!(bytes, person(self.uid).name.as_bytes());
+                if !std::mem::take(&mut self.read) {
+                    return;
+                }
                 let work = Work::CreateFolder { folder: format!("\\{}", self.uid) };
                 (FromAgent::Work { permit, ask: 1, drive: 7, work }, vec![])
             }
@@ -594,7 +659,7 @@ impl Someone {
         Self { shown, keys, client: tokio::task::spawn_local(client(name, address, to, pressed)) }
     }
 
-    /// Presses Return on every page until the desktop is there, with its clipboard, sound, drive and printer. Nobody else's may show
+    /// Presses Return on every page until the desktop is there, with its clipboard, sound, drive, printer and microphone. Nobody else's may show
     /// on the way.
     async fn gets_to(&mut self, uid: u32, mac: &TheMac) {
         let mut presses = tokio::time::interval(Duration::from_millis(50));
@@ -687,7 +752,7 @@ async fn two_people_change_ten_times() -> Result<()> {
             for next in &mut mac.lock().unwrap().next {
                 next.push_back(uid);
             }
-            let (folder, desktop) = (folder.clone(), FakeDesktop { mac: Arc::clone(&mac), uid, shown: None });
+            let (folder, desktop) = (folder.clone(), FakeDesktop { mac: Arc::clone(&mac), uid, shown: None, read: false });
             tokio::task::spawn_local(async move {
                 agent::serve::run(&Places::new(&folder), me, me, desktop).await;
             });

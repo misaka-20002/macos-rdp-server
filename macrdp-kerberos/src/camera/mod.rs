@@ -90,7 +90,7 @@ impl LogCadence {
 }
 
 /// MS-RDPECAM `CAM_MEDIA_FORMAT` for H.264.
-const FORMAT_H264: u8 = 0x01;
+pub const FORMAT_H264: u8 = 0x01;
 
 /// Opt-in decode diagnostics (`MACRDP_CAMERA_DUMP=1`): write the raw H.264 elementary
 /// stream (~10 MiB cap) plus the first few decoded frames as PNG to `$TMPDIR`, and
@@ -264,13 +264,18 @@ impl RdCameraServerFactory for MacCamera {
     }
 
     fn build_sample_sink(&self) -> Option<Box<dyn CameraSampleSink>> {
-        // Two seconds or so of pictures.
-        let thread = SideThread::new("camera", 60);
-        Some(Box::new(SideSink {
-            sink: Side::new(thread, CameraSink::new()),
-            gaps: Gaps::default(),
-        }))
+        Some(sink())
     }
+}
+
+/// Shows the pictures as the Mac's camera, on a thread of its own.
+pub fn sink() -> Box<dyn CameraSampleSink> {
+    // Two seconds or so of pictures.
+    let thread = SideThread::new("camera", 60);
+    Box::new(SideSink {
+        sink: Side::new(thread, CameraSink::new()),
+        gaps: Gaps::default(),
+    })
 }
 
 type MediaType = (u8, u32, u32);

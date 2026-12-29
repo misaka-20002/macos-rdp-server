@@ -27,6 +27,10 @@ mod ask_dialog;
 mod asks;
 #[cfg(target_os = "macos")]
 #[allow(dead_code, unused_imports)]
+#[path = "../../../macrdp-kerberos/src/audin/mod.rs"]
+mod audin;
+#[cfg(target_os = "macos")]
+#[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/audio.rs"]
 mod audio;
 #[cfg(target_os = "macos")]
@@ -37,6 +41,10 @@ mod audio_driver;
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/audio_stale.rs"]
 mod audio_stale;
+#[cfg(target_os = "macos")]
+#[allow(dead_code, unused_imports)]
+#[path = "../../../macrdp-kerberos/src/camera/mod.rs"]
+mod camera;
 #[cfg(target_os = "macos")]
 mod capture;
 #[cfg(target_os = "macos")]
