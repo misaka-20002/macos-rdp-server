@@ -36,7 +36,9 @@ Windows shows the desktop about 10 seconds after it connects, without connecting
 
    This also stops macOS from offering to pair unknown smart cards, or it would do that in everybody's desktop while a
    card is in.
-3. macOS may ask for the password of the login keychain after the next login. It then opens with the card as well.
+3. The first login to a new account takes its password at the login window, which also makes its login keychain. The card
+   works from the second one on.
+4. macOS may ask for the password of the login keychain after the next login. It then opens with the card as well.
 
 `--login-card unpair <account>` takes it back.
 

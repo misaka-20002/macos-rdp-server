@@ -79,7 +79,7 @@ pub trait Mac {
     /// Starts the server of someone who is logged in.
     async fn start_server(&self, uid: u32) -> Result<()>;
     async fn request(&self, to: &Destination, request: &Request) -> Result<Reply>;
-    /// Whether that person has a smart card that opens their desktop.
+    /// Whether that person has a smart card that opens their desktop now.
     fn has_card(&self, person: &Person) -> bool;
     /// Puts that card into the reader.
     async fn card(&self, person: &Person) -> Result<Box<dyn unlock::Card>>;
@@ -127,7 +127,7 @@ impl Mac for ThisMac {
     }
 
     fn has_card(&self, person: &Person) -> bool {
-        crate::login_card::exists(person.uid)
+        crate::login_card::exists(person.uid) && crate::login_card::had_password(&person.account)
     }
 
     async fn card(&self, person: &Person) -> Result<Box<dyn unlock::Card>> {
