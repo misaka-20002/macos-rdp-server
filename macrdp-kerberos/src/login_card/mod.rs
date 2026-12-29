@@ -166,21 +166,6 @@ pub fn exists(uid: u32) -> bool {
     Path::new(CARDS).join(uid.to_string()).exists()
 }
 
-/// Whether the account has a login keychain, which the first login with a password makes. If the first login is with a
-/// card, macOS stops before the desktop and asks for that password.
-pub fn had_password(account: &str) -> bool {
-    match crate::local_socket::account(account) {
-        Ok(Some((_, home))) => has_keychain(&home),
-        _ => true,
-    }
-}
-
-fn has_keychain(home: &Path) -> bool {
-    let keychain = home.join("Library/Keychains/login.keychain-db");
-    // If it can't be seen, it isn't known to be missing.
-    !matches!(keychain.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
-}
-
 /// What macOS shows for the card.
 fn name(account: &str) -> String {
     format!("Remote Desktop {account}")
@@ -312,16 +297,6 @@ fn unpair(account: &str, uid: u32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_first_login_has_no_keychain_yet() {
-        let home = std::env::temp_dir().join(format!("macrdp-home-{}", std::process::id()));
-        assert!(!has_keychain(&home));
-        std::fs::create_dir_all(home.join("Library/Keychains")).unwrap();
-        std::fs::write(home.join("Library/Keychains/login.keychain-db"), "").unwrap();
-        assert!(has_keychain(&home));
-        std::fs::remove_dir_all(&home).unwrap();
-    }
 
     #[tokio::test]
     async fn the_driver_finds_the_card_while_it_is_in_the_reader() {

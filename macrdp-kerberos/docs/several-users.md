@@ -36,9 +36,12 @@ client ── TLS, Kerberos ──> macrdp --front-door ──┬── session.
   doesn't has to be connected again by hand.
 - Nothing but a person at the login window can open a desktop, so people type the password of their Mac account there,
   unless they have a [login card](login-card.md). That logs them in while the client still says that it is connecting,
-  so it connects once and never sees the login window.
-
-- macOS may ask something between a login and the desktop. The client gets to see that, and connects again when the desktop is there.
+  so it connects once and never sees the login window. It works for a desktop that is still running. Someone who
+  isn't logged in yet types the password.
+- macOS may ask something between a login and the desktop. The client gets to see that, and connects again when the
+  desktop is there.
+- macOS can't lock a session whose login stopped before the desktop. If no client has been there for a minute, or someone
+  else wants the Mac, the front door ends it.
 - An account's server starts at the login. If it doesn't answer for some seconds, for example because the person logged in
   before the front door was turned on, the front door starts it.
 - If a Mac account was deleted while it was logged in, its login session goes on, and macOS gives its user ID to the next

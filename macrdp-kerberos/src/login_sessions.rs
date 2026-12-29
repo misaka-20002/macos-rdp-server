@@ -62,6 +62,33 @@ pub async fn start_server(uid: u32) -> Result<()> {
     Ok(())
 }
 
+/// Whether the desktop of a user has started. macOS says that someone is logged in some time before that. True if it
+/// can't be known.
+#[cfg(target_os = "macos")]
+pub fn has_desktop(uid: u32) -> bool {
+    /// From sys/proc_info.h: the processes of an effective user ID.
+    const PROC_UID_ONLY: u32 = 4;
+    let mut pids = vec![0 as libc::pid_t; 4096];
+    // SAFETY: writes at most the given number of bytes.
+    let bytes = unsafe {
+        libc::proc_listpids(PROC_UID_ONLY, uid, pids.as_mut_ptr().cast(), std::mem::size_of_val(&pids[..]) as i32)
+    };
+    let Ok(bytes @ 1..) = usize::try_from(bytes) else { return true };
+    pids.truncate(bytes / size_of::<libc::pid_t>());
+    pids.iter().any(|pid| {
+        let mut name = [0u8; 64];
+        // SAFETY: as above.
+        let length = unsafe { libc::proc_name(*pid, name.as_mut_ptr().cast(), name.len() as u32) };
+        // A person can quit the Finder, and the Dock starts again by itself.
+        matches!(name.get(..length.max(0) as usize), Some(b"Dock" | b"Finder"))
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn has_desktop(_uid: u32) -> bool {
+    true
+}
+
 /// The identifier of this app, which the names of its launchd jobs start with.
 #[cfg(target_os = "macos")]
 fn app_id() -> Option<String> {

@@ -3391,6 +3391,9 @@ impl crate::turns::Mac for FakeMac {
             _ => Reply::Hidden,
         })
     }
+    fn has_desktop(&self, _uid: u32) -> bool {
+        true
+    }
     fn has_card(&self, _person: &crate::turns::Person) -> bool {
         self.3.is_some()
     }
