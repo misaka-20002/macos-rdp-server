@@ -292,6 +292,8 @@ pub struct ConnectionInfo {
     /// The session the client asked to reconnect to in its GCC Client Cluster Data (MS-RDPBCGR 2.2.1.3.5), as a
     /// client redirected by a Server Redirection PDU does.
     pub redirected_session_id: Option<u32>,
+    /// (macrdp 42) The client follows a Server Redirection PDU: REDIRECTION_SUPPORTED in its Client Cluster Data.
+    pub supports_redirection: bool,
     /// See [`ironrdp_acceptor::AcceptorResult::password_cookie`].
     pub password_cookie: Option<rdp::client_info::PasswordCookie>,
     /// See [`ironrdp_acceptor::AcceptorResult::client_info_flags`].
@@ -340,6 +342,7 @@ impl ConnectionInfo {
             monitor_layout: None,
             routing_token: None,
             redirected_session_id: None,
+            supports_redirection: false, // (macrdp 42)
             password_cookie: None,
             client_info_flags: rdp::client_info::ClientInfoFlags::empty(),
             alternate_shell: String::new(),
@@ -7123,6 +7126,10 @@ impl RdpServer {
                                 .contains(ironrdp_pdu::gcc::RedirectionFlags::REDIRECTED_SESSION_FIELD_VALID)
                         })
                         .map(|cluster| cluster.redirected_session_id),
+                    // (macrdp 42)
+                    supports_redirection: result.client_cluster_data.as_ref().is_some_and(|cluster| {
+                        cluster.flags.contains(ironrdp_pdu::gcc::RedirectionFlags::REDIRECTION_SUPPORTED)
+                    }),
                     password_cookie: result.password_cookie.clone(),
                     client_info_flags: result.client_info_flags,
                     alternate_shell: result.alternate_shell.clone(),

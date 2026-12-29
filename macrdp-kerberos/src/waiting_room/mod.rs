@@ -2,17 +2,20 @@
 //! page with a message and buttons, and tells the front door which one was chosen.
 //!
 //! A session can't move to another server. When the desktop is ready, the front door closes the connection, and the
-//! client connects again by itself, as it does after a network failure.
+//! client connects again by itself, as it does after a network failure. mstsc takes about 10 seconds for that. With
+//! [`Room::redirect`], it is told to connect again, as by a Remote Desktop Connection Broker.
 
 use std::num::{NonZeroU16, NonZeroUsize};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
+use ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu;
 use ironrdp_server::{
     BitmapUpdate, ConnectionHandler, ConnectionInfo, DesktopSize, DisplayContext, DisplayUpdate,
     ErrorInfoDisconnectHandle, KeyboardEvent, MouseButton, MouseEvent, PixelFormat, RdpServer, RdpServerDisplay,
-    RdpServerDisplayUpdates, RdpServerInputHandler, ServerAutoReconnect, ServerResult, TransportTls,
+    RdpServerDisplayUpdates, RdpServerInputHandler, ServerAutoReconnect, ServerRedirectionHandle, ServerResult,
+    TransportTls,
 };
 use tokio::io::DuplexStream;
 use tokio::sync::{mpsc, watch, Notify};
@@ -48,13 +51,27 @@ struct Shared {
     page: watch::Receiver<Page>,
     /// The client has a session.
     there: Arc<Notify>,
+    /// The client can be redirected.
+    follows: Arc<AtomicBool>,
 }
 
 pub struct Room {
     page: watch::Sender<Page>,
     chosen: mpsc::UnboundedReceiver<usize>,
     disconnect: Option<ErrorInfoDisconnectHandle>,
+    redirect: Option<ServerRedirectionHandle>,
     there: Arc<Notify>,
+    follows: Arc<AtomicBool>,
+}
+
+/// Where a redirected client goes: without an address, it connects to the same server again. It then sends back the
+/// load-balancing information, which nothing reads.
+fn back_here() -> ServerRedirectionPdu {
+    ServerRedirectionPdu {
+        // 127.0.0.1, port 3389
+        load_balance_info: Some(b"Cookie: msts=16777343.15629.0000\r\n".to_vec()),
+        ..ServerRedirectionPdu::default()
+    }
 }
 
 impl Room {
@@ -63,7 +80,9 @@ impl Room {
     pub fn for_test() -> (Self, watch::Receiver<Page>, mpsc::UnboundedSender<usize>) {
         let (page, shown) = watch::channel(Page::default());
         let (choose, chosen) = mpsc::unbounded_channel();
-        (Self { page, chosen, disconnect: None, there: Arc::default() }, shown, choose)
+        let room =
+            Self { page, chosen, disconnect: None, redirect: None, there: Arc::default(), follows: Arc::default() };
+        (room, shown, choose)
     }
 
     pub fn show(&mut self, page: Page) {
@@ -88,7 +107,13 @@ impl Room {
         self.end(ProtocolIndependentCode::RpcInitiatedDisconnect);
     }
 
-    /// The same, as soon as the client is there: a session can't end before. It says that this person may not log on
+    /// Tells the client to connect again now. False if it doesn't follow that.
+    pub fn redirect(&self) -> bool {
+        self.follows.load(Ordering::Relaxed)
+            && self.redirect.as_ref().is_some_and(|handle| handle.redirect(back_here()).is_ok())
+    }
+
+    /// The same as [`Self::close`], as soon as the client is there: a session can't end before. It says that this person may not log on
     /// remotely.
     pub async fn refuse(&self) {
         self.there.notified().await;
@@ -111,8 +136,10 @@ pub fn open(
     let (page_tx, page) = watch::channel(Page::default());
     let (chosen_tx, chosen) = mpsc::unbounded_channel();
     let there = Arc::new(Notify::new());
+    let follows = Arc::new(AtomicBool::new(false));
     let shared = Arc::new(Shared {
         there: Arc::clone(&there),
+        follows: Arc::clone(&follows),
         keyboard: AtomicU32::new(0),
         size: Mutex::new((1024, 768)),
         page,
@@ -133,7 +160,14 @@ pub fn open(
         .with_auto_reconnect_cookie(cookie)
         .build();
     server.set_credentials(None);
-    let room = Room { page: page_tx, chosen, disconnect: Some(server.error_info_disconnect_handle()), there };
+    let room = Room {
+        page: page_tx,
+        chosen,
+        disconnect: Some(server.error_info_disconnect_handle()),
+        redirect: Some(server.server_redirection_handle()),
+        there,
+        follows,
+    };
     (room, async move { server.run_connection_with(stream, TransportTls::Authenticated).await })
 }
 
@@ -142,6 +176,7 @@ struct Language(Arc<Shared>);
 impl ConnectionHandler for Language {
     fn on_connection_info(&mut self, info: &ConnectionInfo) {
         self.0.keyboard.store(info.keyboard_layout, Ordering::Relaxed);
+        self.0.follows.store(info.supports_redirection, Ordering::Relaxed);
         self.0.there.notify_one();
     }
 }
@@ -380,7 +415,7 @@ mod tests {
 
     fn shared(buttons: usize) -> (watch::Sender<Page>, Arc<Shared>) {
         let (tx, page) = watch::channel(Page { buttons: vec![l("是", "Yes"); buttons], ..Page::default() });
-        (tx, Arc::new(Shared { keyboard: AtomicU32::new(0x0804), size: Mutex::new((1024, 768)), page, there: Arc::default() }))
+        (tx, Arc::new(Shared { keyboard: AtomicU32::new(0x0804), size: Mutex::new((1024, 768)), page, there: Arc::default(), follows: Arc::default() }))
     }
 
     #[test]
@@ -408,6 +443,21 @@ mod tests {
             all.push(button);
         }
         assert_eq!(all, [0, 1, 0, 1]);
+    }
+
+    /// The client must send back what it got, and the server that it connects to must accept that.
+    #[test]
+    fn a_redirection_names_no_server_and_a_routing_token_that_is_valid() {
+        let redirection = back_here();
+        assert_eq!((&redirection.target_net_address, &redirection.target_fqdn), (&None, &None));
+        let mut request = vec![3, 0, 0, 0, 0, 0xE0, 0, 0, 0, 0, 0];
+        request.extend(redirection.load_balance_info.unwrap());
+        request.extend([1, 0, 8, 0, 3, 0, 0, 0]);
+        request[3] = request.len() as u8;
+        request[4] = request[3] - 5;
+        let request: ironrdp_pdu::x224::X224<ironrdp_pdu::nego::ConnectionRequest> =
+            ironrdp_core::decode(&request).unwrap();
+        assert!(request.0.protocol.contains(ironrdp_pdu::nego::SecurityProtocol::HYBRID));
     }
 
     #[test]

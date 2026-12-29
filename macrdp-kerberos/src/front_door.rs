@@ -70,6 +70,10 @@ struct Args {
     /// Apple's license doesn't cover that for Windows PCs.
     #[arg(long)]
     off_screen_desktops: bool,
+    /// Tell a client that waited to connect again now, as a Remote Desktop Connection Broker does. Otherwise its
+    /// connection breaks off, and the Remote Desktop client of Windows takes about 10 seconds to connect again.
+    #[arg(long)]
+    redirect_clients: bool,
 }
 
 /// Where the server of a Mac account takes its clients.
@@ -143,6 +147,7 @@ struct FrontDoor<M: Mac + 'static> {
     users: Option<PathBuf>,
     turns: std::rc::Rc<Turns<M>>,
     off_screen_desktops: bool,
+    redirect_clients: bool,
     /// The login lockout and the audit log, as in a server without a front door.
     guard: Mutex<Option<Box<dyn ConnectionHandler>>>,
 }
@@ -337,6 +342,9 @@ impl<M: Mac + 'static> FrontDoor<M> {
         if end == End::Leave {
             room.close();
             let _ = tokio::time::timeout(Duration::from_secs(5), session).await;
+        } else if self.redirect_clients && room.redirect() {
+            info!(account = person.account, "told the client to connect again");
+            let _ = tokio::time::timeout(Duration::from_secs(3), session).await;
         }
         // Otherwise the connection just breaks off, which is what makes a client connect again.
     }
@@ -375,6 +383,7 @@ async fn run(args: Args) -> Result<()> {
         users: args.users,
         turns: Turns::new(ThisMac),
         off_screen_desktops: args.off_screen_desktops,
+        redirect_clients: args.redirect_clients,
         guard: Mutex::new(auth_guard::AuthGuardHandler::from_env(args.bind.ip().is_loopback())),
     });
     info!(addr = %args.bind, "front door: accepting connections");
@@ -443,8 +452,16 @@ pub async fn serve_for_test<S, M: Mac + 'static>(
     S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
 {
     let turns = Turns::new(mac);
-    let door =
-        FrontDoor { config, tls, public_key, users, turns, off_screen_desktops: false, guard: Mutex::new(guard) };
+    let door = FrontDoor {
+        config,
+        tls,
+        public_key,
+        users,
+        turns,
+        off_screen_desktops: false,
+        redirect_clients: false,
+        guard: Mutex::new(guard),
+    };
     door.serve(stream, ([192, 0, 2, 7], 50123).into(), ([192, 0, 2, 1], 3389).into(), ()).await;
 }
 
