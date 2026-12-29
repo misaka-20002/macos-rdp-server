@@ -107,7 +107,7 @@ After an update of the app, or to change the list, run the copy of the script in
 sudo bash "/Library/Application Support/macOS RDP Server/front-door/front-door.sh" on <keytab> [<list of users>]
 ```
 
-An app without a developer certificate needs `ANY_TEAM=1` after `sudo`. `front-door.sh off` removes all of it.
+An app without a developer certificate needs `ANY_TEAM=1` after `sudo`. `front-door.sh off` removes all of it except the certificate, so that clients still know the Mac the next time.
 
 ## Limits
 

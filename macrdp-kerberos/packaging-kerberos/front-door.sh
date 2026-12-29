@@ -7,8 +7,8 @@
 # The list is for people whose Mac account Platform SSO didn't link to them. Without it, the one from before counts.
 # "on" installs the front door on port 3389, which runs as root, and starts the server in every account at login. A
 # server at the Mac's login window lets clients log in there.
-# Run it again after an update of the app, or to change the list. "off" removes all of that; the group and
-# people's own settings stay.
+# Run it again after an update of the app, or to change the list. "off" removes all of that; the group,
+# the certificate that clients know and people's own settings stay.
 # After the first time, run the copy that only root can change:
 #   sudo bash "/Library/Application Support/macOS RDP Server/front-door/front-door.sh" on ...
 # It takes only an app signed by the same developer team as before. ANY_TEAM=1 accepts another one, and an app without
@@ -41,7 +41,9 @@ off)
     stop
     rm -f "$LOGIN"
     stop_login
-    rm -rf "$DAEMON" "$AGENT" "$D"
+    rm -f "$DAEMON" "$AGENT"
+    # Clients remember the certificate, and an open connection doesn't reconnect to another one (error 0x907).
+    [ ! -d "$D" ] || find "$D" -mindepth 1 -maxdepth 1 ! -name cert -exec rm -rf {} +
     echo "removed; run start.sh in an account to let clients connect to it directly again"
     exit 0 ;;
 on) [ $# -ge 2 ] || usage ;;
