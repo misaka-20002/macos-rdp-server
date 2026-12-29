@@ -44,7 +44,8 @@ command again after an update of the app or to change the list. `front-door.sh o
   another person uses the desktop on the screen. The keyboard, clipboard and sound there are still to be tried.
 - Such a desktop has one display, with the size that macOS gave it. It can't get a virtual display of its own, because
   macOS gives that to the desktop on the screen.
-- Touch acts as the mouse there. Whether a virtual touch screen would work is to be tested, with
-  `MACRDP_TOUCH_OFF_SCREEN=1`. If it doesn't, the fingers land on the desktop on the screen.
+- Touch acts as the mouse there. A virtual touch screen is tied to a display by the display's UUID, and macOS gave such
+  a desktop a display with the same UUID as the one on the screen. In a test the fingers landed on the desktop on the
+  screen.
 - Kerberos only, and no UDP.
 - It can't be used together with the managed setting `AllowedUser`, which allows one person.

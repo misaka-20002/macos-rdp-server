@@ -97,15 +97,7 @@ mod macos {
         }
     }
 
-    pub struct Device {
-        device: DeviceRef,
-        /// It may be used while this session is off the Mac's screen.
-        off_screen: bool,
-    }
-
-    /// For tests: whether a touch screen that names its display works in a session off the Mac's
-    /// screen isn't known yet. If not, the fingers land on another person's desktop.
-    const TOUCH_OFF_SCREEN: &str = "MACRDP_TOUCH_OFF_SCREEN";
+    pub struct Device(DeviceRef);
 
     // SAFETY: IOHIDUserDevice's functions may be called from any thread; this
     // type only adds the one reference that `drop` gives up.
@@ -114,14 +106,12 @@ mod macos {
 
     impl Device {
         /// `received` gets the reports that macOS sends to the device. `None` when macOS refuses,
-        /// and off the Mac's screen, where the device could act on another person's desktop.
+        /// and off the Mac's screen, where the device would act on another person's desktop.
         pub fn new(
             description: &Description<'_>,
             received: impl Fn(&[u8]) + Send + 'static,
         ) -> Option<Self> {
-            let off_screen = description.display_uuid.is_some()
-                && crate::config_bool::env(TOUCH_OFF_SCREEN, false);
-            if !off_screen && !crate::console::on_console() {
+            if !crate::console::on_console() {
                 return None;
             }
             let number = |n: i32| CFNumber::from(n).as_CFType();
@@ -178,18 +168,18 @@ mod macos {
                 });
                 IOHIDUserDeviceSetCancelHandler(device, &release);
                 IOHIDUserDeviceActivate(device);
-                Some(Self { device, off_screen })
+                Some(Self(device))
             }
         }
 
         pub fn send(&self, report: &[u8]) {
-            if !self.off_screen && !crate::console::on_console() {
+            if !crate::console::on_console() {
                 return;
             }
             // SAFETY: the device lives until `drop`, and copies the report.
             let status = unsafe {
                 IOHIDUserDeviceHandleReportWithTimeStamp(
-                    self.device,
+                    self.0,
                     mach_absolute_time(),
                     report.as_ptr(),
                     report.len() as isize,
@@ -204,7 +194,7 @@ mod macos {
     impl Drop for Device {
         fn drop(&mut self) {
             // SAFETY: canceled once, here; the cancel handler releases it.
-            unsafe { IOHIDUserDeviceCancel(self.device) }
+            unsafe { IOHIDUserDeviceCancel(self.0) }
         }
     }
 }

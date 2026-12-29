@@ -2,8 +2,9 @@
 //!
 //! macOS can keep a second person's desktop running off the screen (fast user switching, Screen
 //! Sharing). There, events posted at the HID level don't reach this session, and virtual HID devices
-//! may act on the desktop on the screen, which is another person's. New virtual displays go to that
-//! desktop. So off the screen, input is posted to this session only, and the session is
+//! act on the desktop on the screen, which is another person's. So does a touch screen that names its
+//! display: this session's display can have the same UUID as the one on the screen. New virtual
+//! displays go to that desktop. So off the screen, input is posted to this session only, and the session is
 //! captured on the display that macOS gave it.
 
 #[cfg(target_os = "macos")]
