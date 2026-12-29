@@ -105,6 +105,9 @@ async fn read_line<T: for<'a> Deserialize<'a>>(from: &mut BufReader<UnixStream>)
 /// How long a client may take to get to a desktop that was opened for it.
 const CLIENT_TIME: Duration = Duration::from_secs(10);
 
+/// How long the client of someone who gives the Mac away may take to leave.
+const LAST_WORDS: Duration = Duration::from_millis(500);
+
 /// What requests act on. The real one is [`ThisDesktop`].
 pub trait Desktop: Send + Sync + 'static {
     /// Whether the server takes clients.
@@ -158,9 +161,17 @@ fn answer(desktop: &impl Desktop, request: &Request, withdrawn: &AtomicBool) -> 
             if withdrawn.load(Ordering::Relaxed) {
                 return Reply::Failed;
             }
+            // First, because the session breaks off when its display goes off the screen. The client would connect
+            // again at once if it didn't know why.
+            desktop.disconnect();
+            for _ in 0..LAST_WORDS.as_millis() / 20 {
+                if !desktop.has_client() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // Getting back to the desktop takes the account's password after this.
             if desktop.show_login_window() {
-                // Getting back to the desktop takes the account's password now.
-                desktop.disconnect();
                 return Reply::Hidden;
             }
             // The other person must not get an open desktop.
@@ -538,13 +549,13 @@ mod tests {
     fn the_person_at_the_desktop_decides() {
         let take_over = || Request::TakeOver { name: "Bob".to_owned() };
         let yes = Fake { says: Some(true), ..Fake::default() };
-        assert_eq!(run(yes, take_over()), (Reply::Hidden, vec!["ask", "login window", "disconnect"]));
+        assert_eq!(run(yes, take_over()), (Reply::Hidden, vec!["ask", "disconnect", "login window"]));
         let no = Fake { says: Some(false), ..Fake::default() };
         assert_eq!(run(no, take_over()), (Reply::Declined, vec!["ask"]));
         let locked = Fake { locked: true, ..Fake::default() };
-        assert_eq!(run(locked, take_over()), (Reply::Hidden, vec!["login window", "disconnect"]));
+        assert_eq!(run(locked, take_over()), (Reply::Hidden, vec!["disconnect", "login window"]));
         let stuck = Fake { stuck: true, ..yes };
-        assert_eq!(run(stuck, take_over()), (Reply::Failed, vec!["ask", "login window", "lock"]));
+        assert_eq!(run(stuck, take_over()), (Reply::Failed, vec!["ask", "disconnect", "login window", "lock"]));
         let away = Fake { off_screen: true, ..Fake::default() };
         assert_eq!(run(away, take_over()), (Reply::Hidden, vec![]));
     }
