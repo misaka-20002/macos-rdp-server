@@ -250,6 +250,8 @@ struct ConnectionContext {
     /// protocol error and hard-disconnects ~2 s after activation (observed
     /// live 2026-07-04).
     egfx_declined: Arc<AtomicBool>,
+    /// `--progressive`: the picture of a client without AVC420. `is_ready` stays false, since there is no H.264.
+    progressive: Option<crate::progressive::Progressive>,
     /// Drop-to-latest throttle counters for the push pipeline. `submitted` is
     /// bumped by `submit_bgra` (capture thread) per frame handed to VT;
     /// `shipped` is bumped by the ship thread per frame pulled back out and
@@ -2049,6 +2051,8 @@ pub struct Gfx {
     /// tiles, and a quiet screen's text tiles are sent again with ClearCodec.
     /// See `crate::refine`.
     lossless_text: bool,
+    /// `--progressive`: a client without AVC420 gets RemoteFX Progressive. See `crate::progressive`.
+    progressive: bool,
     /// The refinement frame that is being ZGFX-compressed and not sent yet.
     /// Lock order: this, then ctx (released again), then a pipeline.
     refine_job: Arc<Mutex<Option<RefineJob>>>,
@@ -2402,6 +2406,7 @@ impl Gfx {
             adaptive_seed_rtt_ms,
             reactivate_request: Arc::new(AtomicU32::new(0)),
             lossless_text: false,
+            progressive: false,
             refine_job: Arc::new(Mutex::new(None)),
         }
     }
@@ -2759,6 +2764,14 @@ impl Gfx {
             let Some(ctx) = guard.as_mut() else {
                 return Ok(false); // no active connection
             };
+            if let Some(progressive) = &ctx.progressive {
+                let FrameInput::Bgra { bgra, stride, .. } = frame else {
+                    // Capture switches to BGRA, see `wants_bgra`. Plain bitmaps aren't allowed any more.
+                    return Ok(true);
+                };
+                progressive.offer(bgra, stride, self.desktop_size.get(), request_keyframe);
+                return Ok(true);
+            }
             if !ctx.is_ready {
                 return Ok(false); // channel not negotiated yet (or non-EGFX client)
             }
@@ -4237,13 +4250,41 @@ impl Gfx {
         Ok(())
     }
 
-    /// Whether this connection's H.264 pipeline is up.
+    /// Whether this connection's graphics pipeline is up.
     pub(crate) fn pipeline_ready(&self) -> bool {
         self.ctx
             .lock()
             .unwrap()
             .as_ref()
-            .is_some_and(|ctx| ctx.is_ready)
+            .is_some_and(|ctx| ctx.is_ready || ctx.progressive.is_some())
+    }
+
+    /// `--progressive`
+    pub fn with_progressive(mut self, progressive: bool) -> Self {
+        self.progressive = progressive;
+        self
+    }
+
+    fn single_monitor(&self) -> bool {
+        self.session_layout.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+    }
+
+    /// Whether this connection's frames have to be BGRA: only H.264 takes NV12.
+    pub(crate) fn wants_bgra(&self) -> bool {
+        self.egfx_declined() || self.ctx.lock().unwrap().as_ref().is_some_and(|ctx| ctx.progressive.is_some())
+    }
+
+    /// Puts messages for the graphics channel in the server's queue.
+    fn message_sender(&self) -> crate::progressive::Send {
+        let sender = self.sender.clone();
+        Box::new(move |channel_id, messages| {
+            let messages = encode_dvc_messages(channel_id, messages, ChannelFlags::SHOW_PROTOCOL)
+                .map_err(|e| anyhow!("encode_dvc_messages failed: {e}"))?;
+            let sender = sender.lock().unwrap().clone().ok_or_else(|| anyhow!("server-event sender not set"))?;
+            sender
+                .send(ServerEvent::Egfx(EgfxServerMessage::SendMessages { messages }))
+                .map_err(|_| anyhow!("the server's event loop ended"))
+        })
     }
 
     /// Whether this connection's client declined the graphics pipeline (it
@@ -4263,7 +4304,9 @@ impl Gfx {
             .lock()
             .unwrap()
             .as_ref()
-            .is_some_and(|ctx| !ctx.is_ready && !ctx.egfx_declined.load(Ordering::Relaxed))
+            .is_some_and(|ctx| {
+                !ctx.is_ready && ctx.progressive.is_none() && !ctx.egfx_declined.load(Ordering::Relaxed)
+            })
     }
 
     /// Live client-driven resize (MS-RDPEDISP monitor layout — the client
@@ -4322,6 +4365,9 @@ impl Gfx {
             // session + ship thread now; surface_id=None makes the next
             // `submit_bgra` run `setup_locked` (which also rebuilds the
             // encoder and resets the throttle counters).
+            if let Some(progressive) = &ctx.progressive {
+                progressive.restart();
+            }
             ctx.encoder = None;
             ctx.surface_id = None;
             ctx.extras.clear();
@@ -4693,6 +4739,7 @@ impl Gfx {
     pub(crate) fn build_connection_server(&self) -> Option<(GfxDvcBridge, GfxServerHandle)> {
         let handler = Box::new(GfxHandler {
             ctx: self.ctx.clone(),
+            progressive: self.progressive.then(|| self.clone()),
         });
         // A fresh `GraphicsPipelineServer` per connection — its surface-id
         // allocator resets to 0, so every (re)connect creates surface id 0. This
@@ -4736,6 +4783,7 @@ impl Gfx {
             newer_egfx_client: false,
             egfx_up_to_v10_6: false,
             egfx_declined: egfx_declined.clone(),
+            progressive: None,
             submitted: Arc::new(AtomicU64::new(0)),
             shipped: Arc::new(AtomicU64::new(0)),
             dims: (0, 0),
@@ -4860,6 +4908,8 @@ fn describe_unparsed_capset(version: u32, data: &[u8], reason: &str) -> String {
 /// MUST NOT lock `server_handle` from these — the server mutex is already held.
 struct GfxHandler {
     ctx: Arc<Mutex<Option<ConnectionContext>>>,
+    /// `--progressive`: what starts it.
+    progressive: Option<Gfx>,
 }
 
 impl GraphicsPipelineHandler for GfxHandler {
@@ -4955,9 +5005,22 @@ impl GraphicsPipelineHandler for GfxHandler {
                 ctx.keyframe_all();
                 info!(?negotiated, "EGFX channel ready (H.264 active)");
             } else {
-                // `accept_capabilities` declines a client without AVC420, so
-                // upstream doesn't call `on_ready` for it; stay on legacy anyway.
+                // `accept_capabilities` took it for `--progressive`.
                 ctx.is_ready = false;
+                if let Some(progressive) = &ctx.progressive {
+                    // It advertised again, and has no surfaces now.
+                    progressive.show_again();
+                    return;
+                }
+                let Some(gfx) = &self.progressive else { return };
+                match crate::progressive::Progressive::start(ctx.server_handle.clone(), gfx.message_sender()) {
+                    Ok(progressive) => {
+                        ctx.progressive = Some(progressive);
+                        ctx.egfx_ever_ready = true;
+                        info!(?negotiated, "EGFX channel ready (RemoteFX Progressive)");
+                    }
+                    Err(error) => warn!(%error, "no picture for this client"),
+                }
             }
         }
     }
@@ -4978,6 +5041,9 @@ impl GraphicsPipelineHandler for GfxHandler {
             return true;
         }
         ctx.is_ready = false;
+        if self.progressive.as_ref().is_some_and(Gfx::single_monitor) {
+            return true;
+        }
         ctx.egfx_declined.store(true, Ordering::Relaxed);
         warn!(
             ?negotiated,
@@ -5183,6 +5249,7 @@ impl GraphicsPipelineHandler for GfxHandler {
                 "EGFX on_close: graphics channel closed (client disconnect/teardown)"
             );
             ctx.is_ready = false;
+            ctx.progressive = None;
             ctx.encoder = None;
             ctx.surface_id = None;
             ctx.extras.clear();
@@ -8563,6 +8630,7 @@ mod tests {
         let ready_at = Instant::now();
         GfxHandler {
             ctx: gfx.ctx.clone(),
+            progressive: None,
         }
         .on_ready(&avc_ready());
 
@@ -8755,6 +8823,7 @@ mod tests {
         }
         GfxHandler {
             ctx: gfx.ctx.clone(),
+            progressive: None,
         }
         .on_ready(&avc_ready());
 
@@ -8778,6 +8847,7 @@ mod tests {
         }
         GfxHandler {
             ctx: gfx.ctx.clone(),
+            progressive: None,
         }
         .on_ready(&avc_ready());
         {
@@ -8796,6 +8866,7 @@ mod tests {
         }
         GfxHandler {
             ctx: gfx.ctx.clone(),
+            progressive: None,
         }
         .on_ready(&avc_ready());
         assert_eq!(
@@ -8817,6 +8888,7 @@ mod tests {
             .start_clocks(built);
         GfxHandler {
             ctx: gfx.ctx.clone(),
+            progressive: None,
         }
         .on_ready(&avc_ready()); // client_supports_avc is false: declined
 
@@ -8843,6 +8915,7 @@ mod tests {
             .client_supports_avc = true;
         let mut handler = GfxHandler {
             ctx: gfx.ctx.clone(),
+            progressive: None,
         };
         assert!(handler.accept_capabilities(&avc_ready()));
         handler.on_ready(&avc_ready());
@@ -8854,6 +8927,7 @@ mod tests {
         let declined = gfx_with_context();
         let mut handler = GfxHandler {
             ctx: declined.ctx.clone(),
+            progressive: None,
         };
         assert!(!handler.accept_capabilities(&avc_ready())); // no AVC
         assert!(!declined.pipeline_ready());
@@ -8882,6 +8956,7 @@ mod tests {
         }
         let handler = || GfxHandler {
             ctx: gfx.ctx.clone(),
+            progressive: None,
         };
         handler().on_ready(&avc_ready());
         assert!(gfx.refine_due(Duration::from_millis(4)).is_some());
@@ -8917,6 +8992,7 @@ mod tests {
             .on_chunk_queued(7, Instant::now());
         let mut handler = GfxHandler {
             ctx: gfx.ctx.clone(),
+            progressive: None,
         };
         let acked = |gfx: &Gfx| {
             let guard = gfx.ctx.lock().unwrap();

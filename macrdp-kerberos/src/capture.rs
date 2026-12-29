@@ -2809,7 +2809,7 @@ pub(crate) mod macos {
 
             // A connection whose client already declined EGFX (a resize
             // rebuilds this) gets every frame as a bitmap: see `leave_nv12`.
-            let nv12 = capture_nv12 && gfx.as_ref().is_some_and(|g| !g.egfx_declined());
+            let nv12 = capture_nv12 && gfx.as_ref().is_some_and(|g| !g.wants_bgra());
             if nv12 {
                 tracing::info!(
                     "capture: ScreenCaptureKit delivers full-range BT.709 NV12 to the \
@@ -2964,7 +2964,7 @@ pub(crate) mod macos {
         /// phone-sized session it was visibly blurry. One-way; capture starts
         /// in NV12 because the capabilities arrive after it has started.
         async fn leave_nv12(&mut self) -> Result<()> {
-            if !self.nv12 || !self.gfx.as_ref().is_some_and(|g| g.egfx_declined()) {
+            if !self.nv12 || !self.gfx.as_ref().is_some_and(|g| g.wants_bgra()) {
                 return Ok(());
             }
             let display = match find_sck_display(self.display_id).await {

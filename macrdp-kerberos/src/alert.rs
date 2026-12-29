@@ -1,5 +1,6 @@
 //! Messages on the Mac's desktop, in Chinese or English like the settings app.
 
+#[cfg(not(target_os = "macos"))]
 use std::time::Duration;
 
 /// Shows a message with an OK button for `time` at most. Doesn't wait.

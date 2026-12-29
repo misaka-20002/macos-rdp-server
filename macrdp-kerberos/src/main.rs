@@ -63,6 +63,7 @@ mod password_logon;
 #[cfg(any(target_os = "macos", test))]
 mod permissions;
 mod policy;
+mod progressive;
 mod proxy_v2;
 mod rdpdr;
 mod reaper;
@@ -636,6 +637,11 @@ struct Args {
     /// macOS-only.
     #[arg(long = "no-h264", action = clap::ArgAction::SetFalse)]
     enable_h264: bool,
+
+    /// Send RemoteFX Progressive over the graphics pipeline to a client that can't decode H.264, as Windows does,
+    /// instead of plain bitmaps. Not with more than one monitor.
+    #[arg(long)]
+    progressive: bool,
 
     /// No-op: H.264 is on by default. Accepted so existing command lines keep
     /// working; --no-h264 turns H.264 off.
@@ -4908,6 +4914,7 @@ async fn async_main() -> Result<()> {
         )
         .with_session_layout(session_layout.clone())
         .with_lossless_text(lossless_text)
+        .with_progressive(args.progressive)
     });
 
     // On-change keyframes are off by default; --keyframe-on-change opts in.

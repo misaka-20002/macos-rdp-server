@@ -359,6 +359,9 @@ MACRDP_TCP_DROP_SECS=10   # config TCP_DROP_SECS: drop an RDP connection after
                           #   conversion or copy (14.3 → 3.3 ms CPU/frame at 3456x2168).
                           #   Frames sent as legacy bitmaps are converted back to BGRA.
                           #   Config key: CAPTURE_NV12.
+--progressive             # Send RemoteFX Progressive over the graphics pipeline to a client that
+                          #   can't decode H.264 (some phones), as Windows does, instead of plain
+                          #   bitmaps. Default OFF: not tried with a real client yet. One monitor.
 --no-lossless-text        # Do not send text losslessly (default ON, H.264
                           #   only): each H.264 frame updates only the changed 32-px
                           #   tiles, and 200 ms after the screen stops changing, the
