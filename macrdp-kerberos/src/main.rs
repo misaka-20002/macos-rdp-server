@@ -3745,9 +3745,11 @@ fn config_value(raw: &str) -> String {
 /// go to the desktop on the screen, so the options that need one are dropped (`console.rs`).
 fn use_own_display(args: &mut Args) {
     info!("this session isn't on the Mac's screen: using the display that macOS gave it");
-    args.hidpi |= args.virtual_display_hidpi.take().is_some();
+    let sharp = args.virtual_display_hidpi.take().is_some();
     if std::mem::take(&mut args.virtual_display) {
         (args.width, args.height) = (None, None);
+        // --hidpi would pin the size, and a phone would get a picture larger than its desktop, where taps go astray.
+        args.hidpi |= sharp && args.no_client_resolution;
     }
     for option in [
         &mut args.multi_monitor,
@@ -5711,7 +5713,8 @@ mod own_display_tests {
         .unwrap();
         super::use_own_display(&mut args);
         assert!(!args.virtual_display && !args.main_display_while_connected);
-        assert!(args.hidpi && args.virtual_display_hidpi.is_none());
+        // The size has to stay the client's.
+        assert!(!args.hidpi && args.virtual_display_hidpi.is_none());
         assert_eq!((args.width, args.height), (None, None));
     }
 }
