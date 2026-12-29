@@ -32,6 +32,7 @@
 
 use crate::optional::optional;
 use ironrdp_core::{Decode as _, Encode, EncodeResult, ReadCursor, WriteCursor, impl_as_any};
+use ironrdp_dvc::pdu::CreationStatus;
 use ironrdp_dvc::{DvcEncode, DvcMessage, DvcProcessor, DvcServerProcessor};
 use ironrdp_pdu::PduResult;
 use ironrdp_rdpsnd::pdu::{AudioFormat, WaveFormat};
@@ -396,7 +397,11 @@ impl DvcProcessor for AudinServer {
     }
 }
 
-impl DvcServerProcessor for AudinServer {}
+impl DvcServerProcessor for AudinServer {
+    fn creation_failed(&mut self, _channel_id: u32, _status: CreationStatus) {
+        info!("the client doesn't share its microphone: recording is off in its settings, or not allowed there");
+    }
+}
 
 /// Factory for the MS-RDPEAI processor. Unlike the camera/USB factories it needs no
 /// `ServerEventSender` — MS-RDPEAI is a single channel with no per-device open, so

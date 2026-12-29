@@ -493,6 +493,12 @@ impl DvcProcessor for RdCameraDeviceProcessor {
                     self.state = DeviceState::Done;
                     return Ok(Vec::new());
                 };
+                let offered: Vec<_> = body
+                    .chunks_exact(MEDIA_TYPE_DESC_LEN)
+                    .filter_map(|d| d.try_into().ok())
+                    .map(describe_media_type)
+                    .collect();
+                info!(offered = offered.join(", "), "MS-RDPECAM the camera's media types");
                 let d = describe_media_type(&chosen);
                 info!(
                     channel = %self.channel_name,
@@ -613,7 +619,7 @@ fn error_name(code: u32) -> &'static str {
 
 /// Choose the best decodable media type from a MediaTypeListResponse body (an
 /// array of 26-byte MEDIA_TYPE_DESCRIPTIONs). Prefer H264, then MJPG, then a raw
-/// format, then the first entry. Returns the chosen 26 bytes verbatim.
+/// format. Returns the chosen 26 bytes verbatim.
 fn pick_media_type(body: &[u8]) -> Option<[u8; MEDIA_TYPE_DESC_LEN]> {
     let count = body.len() / MEDIA_TYPE_DESC_LEN;
     if count == 0 {
@@ -633,17 +639,26 @@ fn pick_media_type(body: &[u8]) -> Option<[u8; MEDIA_TYPE_DESC_LEN]> {
             _ => 1,
         }
     };
-    let mut best: Option<(u8, [u8; MEDIA_TYPE_DESC_LEN])> = None; // (rank, desc)
-    for i in 0..count {
-        let d = entry(i);
-        let r = rank(d[0]);
-        if best.as_ref().map(|(br, _)| r > *br).unwrap_or(true) {
-            best = Some((r, d));
+    // Then the biggest picture that the Mac's virtual camera can show, or else the smallest bigger one, and then the
+    // most pictures a second, up to 30. The first of equal ones wins.
+    let rank = |d: &[u8; MEDIA_TYPE_DESC_LEN]| {
+        let at = |o: usize| u64::from(u32::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]));
+        let (width, height) = (at(1), at(5));
+        let fits = width <= 1280 && height <= 720;
+        let pixels = width * height;
+        let size = if fits { pixels } else { u64::MAX - pixels };
+        let rate = at(9).checked_div(at(13)).unwrap_or(0).min(30);
+        (rank(d[0]), fits, size, rate)
+    };
+    let mut best: Option<[u8; MEDIA_TYPE_DESC_LEN]> = None;
+    for d in (0..count).map(entry) {
+        if best.as_ref().is_none_or(|best| rank(&d) > rank(best)) {
+            best = Some(d);
         }
     }
     // Ensure the descriptor we START with carries DecodingRequired for a
     // compressed format (some clients leave it clear in the list entry).
-    best.map(|(_, mut d)| {
+    best.map(|mut d| {
         if matches!(d[0], format::H264 | format::MJPG) {
             d[25] |= FLAG_DECODING_REQUIRED;
         }
@@ -710,6 +725,23 @@ mod tests {
         d[1..5].copy_from_slice(&width.to_le_bytes());
         d[5..9].copy_from_slice(&height.to_le_bytes());
         d
+    }
+
+    #[test]
+    fn the_picture_is_as_big_as_the_mac_can_show() {
+        let size = |sizes: &[(u32, u32)]| {
+            let list = sizes.iter().flat_map(|(w, h)| media_type(format::H264, *w, *h));
+            let chosen = pick_media_type(&list.collect::<Vec<_>>()).unwrap();
+            u32::from_le_bytes(chosen[1..5].try_into().unwrap())
+        };
+        assert_eq!(size(&[(640, 360), (1920, 1080), (1280, 720), (960, 540)]), 1280);
+        assert_eq!(size(&[(2560, 1440), (1920, 1080)]), 1920);
+        // The rate decides between equal sizes.
+        let mut fast = media_type(format::H264, 640, 360);
+        fast[9..13].copy_from_slice(&30u32.to_le_bytes());
+        fast[13..17].copy_from_slice(&1u32.to_le_bytes());
+        let list = [media_type(format::H264, 640, 360), fast].concat();
+        assert_eq!(pick_media_type(&list).unwrap()[9], 30);
     }
 
     fn device_added(version: u8, device: &str, channel: &str) -> Vec<u8> {

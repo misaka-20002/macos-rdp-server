@@ -1,6 +1,8 @@
 //! The client's camera (MS-RDPECAM). The desktop that the client sees gets the pictures; while the client sees a page,
 //! nobody does.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use ironrdp_server::{CameraSampleSink, RdCameraServer, RdCameraServerFactory, ServerEvent, ServerEventSender};
 use link::ToAgent;
 use tokio::sync::mpsc::UnboundedSender;
@@ -29,12 +31,16 @@ impl RdCameraServerFactory for Factory {
     }
 
     fn build_sample_sink(&self) -> Option<Box<dyn CameraSampleSink>> {
-        Some(Box::new(Pictures { events: self.events.clone(), size: None }))
+        static CAMERAS: AtomicU32 = AtomicU32::new(1);
+        let camera = CAMERAS.fetch_add(1, Ordering::Relaxed);
+        Some(Box::new(Pictures { events: self.events.clone(), camera, size: None }))
     }
 }
 
 struct Pictures {
     events: ToHub,
+    /// Higher for each that comes.
+    camera: u32,
     /// None if they aren't H.264.
     size: Option<(u32, u32)>,
 }
@@ -52,7 +58,7 @@ impl CameraSampleSink for Pictures {
 
     fn on_sample(&mut self, picture: &[u8]) {
         if let Some((width, height)) = self.size {
-            self.events.send(FromClient::Device(Event::Camera { width, height, picture: picture.to_vec() }));
+            self.events.send(FromClient::Device(Event::Camera { camera: self.camera, width, height, picture: picture.to_vec() }));
         }
     }
 }
@@ -61,6 +67,8 @@ type Picture = (u32, u32, Vec<u8>);
 
 #[derive(Default)]
 pub struct Camera {
+    /// The Mac has only one: of several of the client, the one that came last.
+    camera: u32,
     /// The last one that needs none before it. The camera runs all the time, and a desktop that comes later can't
     /// show anything without it.
     start: Option<Picture>,
@@ -73,7 +81,11 @@ impl Camera {
         }
     }
 
-    pub fn sees(&mut self, width: u32, height: u32, picture: Vec<u8>, desktop: Option<&Agent>) {
+    pub fn sees(&mut self, camera: u32, (width, height): (u32, u32), picture: Vec<u8>, desktop: Option<&Agent>) {
+        if camera < self.camera {
+            return;
+        }
+        self.camera = camera;
         if starts(&picture) {
             self.start = Some((width, height, picture.clone()));
         }
@@ -101,11 +113,12 @@ mod tests {
         let (desktop, mut gets) = unbounded_channel();
         let mut camera = Camera::default();
         camera.desktop_comes(&desktop);
-        camera.sees(640, 480, START.to_vec(), None);
-        camera.sees(640, 480, NEXT.to_vec(), None);
+        camera.sees(2, (640, 480), START.to_vec(), None);
+        camera.sees(2, (640, 480), NEXT.to_vec(), None);
         assert!(gets.try_recv().is_err());
         camera.desktop_comes(&desktop);
-        camera.sees(640, 480, NEXT.to_vec(), Some(&desktop));
+        camera.sees(1, (320, 240), START.to_vec(), Some(&desktop));
+        camera.sees(2, (640, 480), NEXT.to_vec(), Some(&desktop));
         for picture in [START.to_vec(), NEXT.to_vec()] {
             assert_eq!(gets.try_recv().unwrap(), (ToAgent::Camera { width: 640, height: 480 }, picture));
         }

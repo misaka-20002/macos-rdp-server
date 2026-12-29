@@ -31,7 +31,7 @@ pub enum Event {
     HasDrives(RdpdrHandle, Vec<Drive>),
     HasPrinters(RdpdrHandle, Vec<Printer>),
     Microphone { stereo: bool, sound: Vec<u8> },
-    Camera { width: u32, height: u32, picture: Vec<u8> },
+    Camera { camera: u32, width: u32, height: u32, picture: Vec<u8> },
 }
 
 #[derive(Default)]
@@ -59,8 +59,8 @@ impl Devices {
                     let _ = desktop.send((ToAgent::Microphone { stereo }, sound));
                 }
             }
-            Event::Camera { width, height, picture } => {
-                self.camera.sees(width, height, picture, self.desktop.as_ref());
+            Event::Camera { camera, width, height, picture } => {
+                self.camera.sees(camera, (width, height), picture, self.desktop.as_ref());
             }
         }
     }
