@@ -32,6 +32,11 @@ fn main() {
     println!("cargo:rustc-link-lib=framework=IOUSBHost");
     println!("cargo:rustc-link-lib=framework=Foundation");
 
+    // Without this empty section the window server refuses parts of its API to a program at the Mac's login
+    // window ("not permitted to connect to or launch Window Server before login"). Apple's own Screen Sharing
+    // agent has it too.
+    println!("cargo:rustc-link-arg-bins=-Wl,-sectcreate,__CGPreLoginApp,__cgpreloginapp,/dev/null");
+
     // /usr/lib/swift holds most of Swift's stdlib on modern macOS — cheap to
     // include even though libswift_Concurrency.dylib lives only in the Xcode
     // toolchain on this version of macOS.

@@ -264,8 +264,13 @@ fn bind_argument(args: impl IntoIterator<Item = String>) -> Option<String> {
 }
 
 /// Run the app's start script, which waits for this process to end and then
-/// opens the app with the settings in use, on the same address.
+/// opens the app with the settings in use, on the same address. Not as root: that is the Mac's login window, where
+/// anyone could use the settings window that the script opens. launchd starts the server again there.
 fn start_app_again() {
+    // SAFETY: takes nothing and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
     let Some(script) = std::env::current_exe().ok().and_then(|e| start_script(&e)) else {
