@@ -55,7 +55,7 @@ bool MicrophoneDriver::init()
     return ivars->lock != nullptr && ivars->usersLock != nullptr && ivars->feed != nullptr && ivars->played != nullptr;
 }
 
-static void release(Device & device)
+static void forget(Device & device)
 {
     device.device.reset();
     device.stream.reset();
@@ -67,8 +67,8 @@ static void release(Device & device)
 void MicrophoneDriver::free()
 {
     if (ivars != nullptr) {
-        release(ivars->microphone);
-        release(ivars->speaker);
+        forget(ivars->microphone);
+        forget(ivars->speaker);
         ivars->volume.reset();
         ivars->mute.reset();
         delete ivars->feed;
@@ -222,7 +222,8 @@ kern_return_t IMPL(MicrophoneDriver, Start)
     ivars->ticksPerPeriod = 1e9 * kPeriod / MicrophoneFeed::kRate * timebase.denom / timebase.numer;
 
     auto queue = GetWorkQueue();
-    for (Device * device : {&ivars->microphone, &ivars->speaker}) {
+    Device * devices[] = {&ivars->microphone, &ivars->speaker};
+    for (Device * device : devices) {
         OSAction * tick = nullptr;
         if (result == kIOReturnSuccess && (result = CreateActionTick(0, &tick)) == kIOReturnSuccess) {
             result = addClock(this, queue.get(), *device, tick);
@@ -246,7 +247,8 @@ kern_return_t IMPL(MicrophoneDriver, Start)
 
 kern_return_t IMPL(MicrophoneDriver, Stop)
 {
-    for (Device * device : {&ivars->microphone, &ivars->speaker}) {
+    Device * devices[] = {&ivars->microphone, &ivars->speaker};
+    for (Device * device : devices) {
         if (device->timer) {
             device->timer->SetEnable(false);
         }
@@ -341,7 +343,7 @@ void MicrophoneDriver::Clear()
 static void devicesChanged(MicrophoneDriver * driver)
 {
     IOUserAudioObjectPropertySelector changed[] = {'dev#', 'ownd'}; // the devices, the objects
-    driver->PropertiesChanged(driver->GetObjectID(), changed, 2);
+    driver->PropertiesChanged(kIOUserAudioObjectIDDriver, changed, 2);
 }
 
 kern_return_t MicrophoneDriver::AddSpeaker()
