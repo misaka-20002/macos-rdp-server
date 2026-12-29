@@ -153,6 +153,7 @@ says otherwise.
   Printers: `AnnouncedDevice::printer` (`PrinterAnnounce` in `ironrdp-rdpdr`'s `epc.rs`),
   `RdpdrHandle::use_xps` and `print`, and the printer capability only if the handler `wants_printers`.
   `print` opens the printer and splits the job as Windows does in the examples of MS-RDPEPC 4.1.
+  `decode_create_response` takes an answer without `Information`, which mstsc sends for a printer.
   `DeviceCreateRequest` sends an empty path with length 0, as MS-RDPEPC 2.2.2.7 requires.
 - **(12)** Configuration stays on `RdpServer` (`MtState`); each connection's state is an
   `MtConnection` in `ConnectionState`, and its `Drop` retires the tunnel (lowers the handles and the

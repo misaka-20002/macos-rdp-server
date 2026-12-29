@@ -33,7 +33,8 @@ use ironrdp_rdpdr::pdu::efs::{
     DeviceCreateRequest, DeviceCreateResponse, DeviceIoRequest, DeviceIoResponse, DeviceReadRequest,
     DeviceReadResponse, DeviceType, DeviceWriteRequest, DeviceWriteResponse, FileAttributes,
     FileDispositionInformation, FileEndOfFileInformation, FileInformationClass, FileInformationClassLevel,
-    FileRenameInformation, MajorFunction, MinorFunction, NtStatus, ServerDeviceAnnounceResponse, ServerDriveIoRequest,
+    FileRenameInformation, Information, MajorFunction, MinorFunction, NtStatus, ServerDeviceAnnounceResponse,
+    ServerDriveIoRequest,
     ServerDriveQueryDirectoryRequest, ServerDriveSetInformationRequest, SharedAccess, VERSION_MAJOR,
     VERSION_MINOR_RDP51, VersionAndIdPdu, VersionAndIdPduKind,
 };
@@ -603,7 +604,7 @@ impl RdpdrHandle {
             path: path.to_owned(),
         }))?;
         let body = rx.await.context("RDPDR create: connection closed")?;
-        let resp = decode_completion(&body, DeviceCreateResponse::decode)?;
+        let resp = decode_completion(&body, decode_create_response)?;
         if resp.device_io_reply.io_status != NtStatus::SUCCESS {
             return Err(RdpdrStatus {
                 op: format!("create({path})"),
@@ -1080,6 +1081,22 @@ fn decode_completion<T>(
     decode(io, &mut src).map_err(|e| anyhow!("{e}"))
 }
 
+/// `DR_CREATE_RSP` with its last byte, `Information`, optional: mstsc leaves it out for a printer, as in the
+/// example of MS-RDPEPC 4.1.10.
+fn decode_create_response(
+    device_io_reply: DeviceIoResponse,
+    src: &mut ReadCursor<'_>,
+) -> DecodeResult<DeviceCreateResponse> {
+    ensure_size!(ctx: "DR_CREATE_RSP", in: src, size: 4);
+    let file_id = src.read_u32();
+    let information = if src.is_empty() { 0 } else { src.read_u8() };
+    Ok(DeviceCreateResponse {
+        device_io_reply,
+        file_id,
+        information: Information::from_bits_retain(information),
+    })
+}
+
 /// `DR_WRITE_RSP` (MS-RDPEFS 2.2.1.5.4) with its trailing `Padding` byte optional, as
 /// the spec says ("If present, this field MUST be ignored"). Upstream's
 /// `DeviceWriteResponse::decode` requires the byte, so a client that omits it would
@@ -1427,7 +1444,6 @@ mod tests {
     #[tokio::test]
     async fn a_document_is_printed_in_pieces() {
         use ironrdp_core::{WriteCursor, encode_vec};
-        use ironrdp_rdpdr::pdu::efs::Information;
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let router = IoRouter::new();
@@ -1456,6 +1472,8 @@ mod tests {
                         };
                         let mut body = vec![0; response.size()];
                         response.encode(&mut WriteCursor::new(&mut body)).unwrap();
+                        // As mstsc does for a printer.
+                        body.pop();
                         body
                     }
                     MajorFunction::Write => {
