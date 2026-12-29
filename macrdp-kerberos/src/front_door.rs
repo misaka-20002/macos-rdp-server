@@ -226,17 +226,17 @@ impl<M: Mac + 'static> FrontDoor<M> {
         let mut turn = if self.off_screen_desktops { None } else { self.turns.turn(&person) };
         // With a card, the client is passed on once, to the desktop. It waits as for a server that is slow to answer.
         let mut login = None;
-        if turn == Some(Turn::LoginWindow) {
-            login = self.turns.log_in(&person).await;
+        if let Some(turn @ (Turn::LoginWindow | Turn::Own)) = &turn {
+            login = self.turns.log_in(turn, &person).await;
         }
         if let Some(started) = login.take() {
-            info!(%peer, account = person.account, "logging in with the login card first");
+            info!(%peer, account = person.account, ?turn, "opening the desktop with the login card first");
             let stays = tokio::select! {
                 () = self.turns.logged_in(&started, &person) => true,
                 () = hung_up(&mut client) => false,
             };
             if !stays {
-                info!(%peer, account = person.account, "the client hung up during the login");
+                info!(%peer, account = person.account, "the client hung up meanwhile");
                 started.gone();
                 return;
             }

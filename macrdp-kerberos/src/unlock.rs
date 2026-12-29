@@ -50,8 +50,9 @@ async fn within(limit: Duration, done: impl Fn() -> bool) -> bool {
     true
 }
 
-/// Opens the desktop of `person`, whose client was passed on for `turn`. `client` ends with that client's connection.
-pub async fn open(mac: &impl Mac, turn: &Turn, person: &Person, client: Weak<()>) {
+/// Opens the desktop of `person`, whose client was passed on for `turn`, or is about to be (`ahead`). `client` ends with
+/// that client's connection.
+pub async fn open(mac: &impl Mac, turn: &Turn, person: &Person, ahead: bool, client: Weak<()>) {
     let account = &person.account;
     let server = match turn {
         Turn::Own => mac.destination(account),
@@ -62,6 +63,9 @@ pub async fn open(mac: &impl Mac, turn: &Turn, person: &Person, client: Weak<()>
     if !mac.has_card(person) {
         return;
     }
+    // Only a desktop minds whether the client is there.
+    let ahead = ahead && *turn == Turn::Own;
+    let state = if ahead { Request::Ping } else { Request::Locked };
     let left = || client.strong_count() == 0;
     let started = Instant::now();
     let mut open_since = None;
@@ -69,10 +73,10 @@ pub async fn open(mac: &impl Mac, turn: &Turn, person: &Person, client: Weak<()>
         if left() || started.elapsed() > CLIENT_TIME {
             return;
         }
-        match timeout(Duration::from_secs(3), mac.request(&server, &Request::Locked)).await {
-            Ok(Ok(Reply::Locked)) => break,
-            Ok(Ok(Reply::Open)) if open_since.get_or_insert_with(Instant::now).elapsed() > OPEN_TIME => return,
-            Ok(Ok(Reply::Open)) => {}
+        match timeout(Duration::from_secs(3), mac.request(&server, &state)).await {
+            Ok(Ok(Reply::Locked | Reply::Ready { in_use: false })) => break,
+            Ok(Ok(Reply::Open | Reply::Ready { .. })) if open_since.get_or_insert_with(Instant::now).elapsed() > OPEN_TIME => return,
+            Ok(Ok(Reply::Open | Reply::Ready { .. })) => {}
             _ => open_since = None,
         }
         sleep(POLL).await;
@@ -95,7 +99,7 @@ pub async fn open(mac: &impl Mac, turn: &Turn, person: &Person, client: Weak<()>
             return;
         }
         let before = card.refusals();
-        let request = Request::Unlock { pin: card.pin() };
+        let request = Request::Unlock { pin: card.pin(), ahead };
         // Without an answer, the PIN was wrong: the server needn't wait any longer for the desktop to open.
         let answer = tokio::select! {
             answer = timeout(Duration::from_secs(20), mac.request(&server, &request)) => Some(answer),

@@ -5,8 +5,8 @@ smart card do that. So the server has a smart card of its own in software (`src/
 supports without another driver, in the virtual reader of [smart-card redirection](smart-card-redirection.md)
 (`ifd-handler`). Behind the [front door](several-users.md) it works like this (`src/unlock.rs`):
 
-1. The client logs on with Kerberos. If its person's desktop is on the screen but locked, the front door passes the
-   client on to it. At the login window the client waits until step 3 is done, and is then passed on to the desktop.
+1. The client logs on with Kerberos. It waits until step 3 is done, and is then passed on to its person's desktop, so it
+   sees neither the login window nor the lock screen.
 2. The front door puts that person's card into the reader, with a new PIN.
 3. The server there types the PIN, and keeps the client's keys out meanwhile. macOS logs the person in, or unlocks the
    desktop. If the PIN didn't arrive whole, it is typed once more.
@@ -47,8 +47,8 @@ Windows shows the desktop about 10 seconds after it connects, without connecting
 - While the card is in, whoever knows its PIN can also use it for other things that macOS accepts it for, such as
   administrator rights. The PIN goes to the server at the login window, which runs as root, or to the one in the
   person's own account, so a malicious program in that account could catch it in these seconds.
-- The front door types a PIN only while the client is connected, never into an open desktop, and twice at most. If the
-  client leaves meanwhile, the desktop is locked again.
+- The front door types PINs only while the client is connected, and never into an open desktop. If the client leaves
+  meanwhile, or doesn't get to the desktop within 10 seconds, the desktop is locked again.
 - After a restart, FileVault still takes a password at the Mac itself.
 
 ## Trying the card by hand
