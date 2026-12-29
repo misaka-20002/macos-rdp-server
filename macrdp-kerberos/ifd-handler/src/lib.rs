@@ -18,6 +18,11 @@
 //! (slotd) or its own user. (It used to be 127.0.0.1:40242, open to every
 //! account.)
 //!
+//! Before that socket the handler asks another one, `/var/run/macrdp-login-card.sock`,
+//! which only root can create. A virtual card is there while someone logs in to
+//! the Mac over Remote Desktop (`src/login_card` in macrdp). While it is there,
+//! it is the card in the reader, also at the login window.
+//!
 //! Protocol (handler → macrdp request / macrdp → handler reply):
 //!   POWER_ON  (1)            → [status:u8]; if 0: [atr_len:u8][atr…]  (1 = no card)
 //!   POWER_OFF (2)            → [status:u8]
@@ -82,6 +87,9 @@ const CMD_PRESENCE: u8 = 4;
 /// `src/rdpdr/smartcard.rs` in macrdp.
 const SOCKET: &str = "Library/Application Support/macrdp/scard.sock";
 
+/// The socket of the card for logging in — must match `src/login_card` in macrdp.
+const LOGIN_CARD: &str = "/var/run/macrdp-login-card.sock";
+
 /// The console user (the owner of /dev/console), or `None` at the login window.
 /// macrdp runs in that user's session.
 fn console_uid() -> Option<u32> {
@@ -116,6 +124,33 @@ fn peer_uid(s: &UnixStream) -> Option<u32> {
     (unsafe { libc::getpeereid(s.as_raw_fd(), &mut uid, &mut gid) } == 0).then_some(uid)
 }
 
+/// The card for logging in, refusing a socket that anyone but root serves.
+fn connect_login_card() -> Option<UnixStream> {
+    let stream = UnixStream::connect(LOGIN_CARD).ok()?;
+    (peer_uid(&stream) == Some(0)).then_some(stream)
+}
+
+/// Where the card in the reader comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Source {
+    /// The card for logging in, which root serves.
+    Login,
+    /// The client's card, from the console user's macrdp.
+    #[default]
+    Client,
+}
+
+/// What to say when macOS asks for the card: where it comes from now, and
+/// whether it is there. A card that takes another one's place must first be
+/// reported as gone, or macOS would go on with the old one.
+fn card_now(before: Source, was_there: bool, login: bool, client: impl FnOnce() -> bool) -> (Source, bool) {
+    let now = if login { Source::Login } else { Source::Client };
+    if now != before && was_there {
+        return (now, false);
+    }
+    (now, login || client())
+}
+
 /// Connect to the bridge of the console user's macrdp, refusing a socket served
 /// by anyone else: whoever answers acts as the card reader for macOS.
 fn connect_bridge() -> Option<UnixStream> {
@@ -126,7 +161,11 @@ fn connect_bridge() -> Option<UnixStream> {
 
 #[derive(Default)]
 struct State {
-    stream: Option<UnixStream>,
+    login: Option<UnixStream>,
+    client: Option<UnixStream>,
+    source: Source,
+    /// The last answer to "is a card there".
+    present: bool,
     atr: Vec<u8>,
 }
 
@@ -139,18 +178,25 @@ impl State {
     /// Ensure a live connection to macrdp, dialing on demand. Returns the stream
     /// or `None` if macrdp isn't listening (no client / no redirected reader).
     fn conn(&mut self) -> Option<&mut UnixStream> {
-        if self.stream.is_none() {
-            let s = connect_bridge()?;
+        let (stream, connect): (_, fn() -> Option<UnixStream>) = match self.source {
+            Source::Login => (&mut self.login, connect_login_card),
+            Source::Client => (&mut self.client, connect_bridge),
+        };
+        if stream.is_none() {
+            let s = connect()?;
             let _ = s.set_read_timeout(Some(IO_TIMEOUT));
             let _ = s.set_write_timeout(Some(IO_TIMEOUT));
-            self.stream = Some(s);
+            *stream = Some(s);
         }
-        self.stream.as_mut()
+        stream.as_mut()
     }
 
     /// Drop the connection so the next op redials (after any I/O error).
     fn reset(&mut self) {
-        self.stream = None;
+        match self.source {
+            Source::Login => self.login = None,
+            Source::Client => self.client = None,
+        }
         self.atr.clear();
     }
 }
@@ -444,14 +490,23 @@ pub extern "C" fn IFDHControl(
 #[no_mangle]
 pub extern "C" fn IFDHICCPresence(_Lun: Dword) -> ResponseCode {
     let mut s = state().lock().unwrap();
-    let present = with_conn(&mut s, |c| {
-        c.write_all(&[CMD_PRESENCE])?;
-        read_u8(c)
-    });
-    match present {
-        Ok(1) => IFD_ICC_PRESENT,
-        Ok(_) => IFD_ICC_NOT_PRESENT,
-        Err(()) => IFD_ICC_NOT_PRESENT, // macrdp not listening → no card
+    let (before, was_there) = (s.source, s.present);
+    // macrdp not listening → no card
+    let mut there = |source| {
+        s.source = source;
+        let present = with_conn(&mut s, |c| {
+            c.write_all(&[CMD_PRESENCE])?;
+            read_u8(c)
+        });
+        present == Ok(1)
+    };
+    let login = there(Source::Login);
+    let (source, present) = card_now(before, was_there, login, || there(Source::Client));
+    (s.source, s.present) = (source, present);
+    if present {
+        IFD_ICC_PRESENT
+    } else {
+        IFD_ICC_NOT_PRESENT
     }
 }
 
@@ -464,6 +519,18 @@ mod tests {
         let (a, _b) = UnixStream::pair().unwrap();
         // SAFETY: getuid has no preconditions.
         assert_eq!(peer_uid(&a), Some(unsafe { libc::getuid() }));
+    }
+
+    #[test]
+    fn a_card_that_replaces_another_is_gone_first() {
+        use Source::{Client, Login};
+        assert_eq!(card_now(Client, false, false, || false), (Client, false));
+        assert_eq!(card_now(Client, false, false, || true), (Client, true));
+        assert_eq!(card_now(Client, false, true, || panic!("not asked")), (Login, true));
+        assert_eq!(card_now(Client, true, true, || panic!("not asked")), (Login, false));
+        assert_eq!(card_now(Login, true, true, || panic!("not asked")), (Login, true));
+        assert_eq!(card_now(Login, true, false, || true), (Client, false));
+        assert_eq!(card_now(Client, false, false, || true), (Client, true));
     }
 
     #[test]
