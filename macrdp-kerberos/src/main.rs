@@ -42,6 +42,7 @@ mod file_promise;
 #[cfg(target_os = "macos")]
 mod file_promise_lazy;
 mod front_door;
+mod going_down;
 #[cfg(target_os = "macos")]
 mod h264;
 mod h264_sps;
@@ -4156,9 +4157,11 @@ async fn async_main() -> Result<()> {
     let once = std::sync::Once::new();
     let shutdown = Arc::new(move || once.call_once(&cleanup));
     let on_signal = shutdown.clone();
+    going_down::listen();
     tokio::spawn(async move {
         shutdown_signal().await;
         info!("shutdown signal received — exiting");
+        going_down::tell_client().await;
         on_signal();
     });
     // Off the Mac's screen the session has other displays and other input (console.rs), and a virtual display made
