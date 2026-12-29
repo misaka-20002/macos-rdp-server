@@ -23,6 +23,19 @@ client ── TLS, Kerberos ──> macrdp --front-door ── session.sock ─�
 - If the server itself crashes or is killed, nothing locks the desktop.
 - While a session runs, the Mac's own screen shows it, unless **Black screens** (`--blank-mac-while-connected`) is on.
 
+## At the Mac's login window
+
+Tried on macOS 27: a server that launchd starts there (`LimitLoadToSessionType` `LoginWindow`) runs as root, has the
+permissions already given to the app, and shows the login window to a client, who can click and type in it. It needs
+`--no-clipboard`, because there is no clipboard before login.
+
+- macOS asks there once whether the server may record the screen. Choose **Allow**. Only a device management profile
+  can answer that beforehand.
+- Questions that macOS asks for programs of the people logged in, such as access to the local network, show up there
+  too, and whoever is at the login window can answer them.
+- Some programs misbehave while their desktop is off the screen. Logitech G HUB kept taking the keyboard focus there;
+  quitting it helps.
+
 ## Who may log on
 
 `--users` names a file with one person per line. It must belong to root with mode 0600. Changes count from the next
