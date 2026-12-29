@@ -67,6 +67,8 @@ struct Mac {
     /// How many PINs macOS refuses.
     refuses: u32,
     locks: bool,
+    /// Whether the login window can be shown.
+    moves: bool,
     log: Vec<Order>,
 }
 
@@ -89,6 +91,7 @@ impl Mac {
             answer: Some(true),
             refuses: 0,
             locks: true,
+            moves: true,
             log: Vec::new(),
         };
         mac.says(Event::Screen(Screen::LoginWindow));
@@ -115,7 +118,7 @@ impl Mac {
         match what {
             Later::Says(Event::Agent { uid, .. }) if !self.agents.contains_key(&uid) => {}
             Later::Says(event) => self.says(event),
-            Later::ToLoginWindow(uid) if self.screen == Some(uid) => {
+            Later::ToLoginWindow(uid) if self.moves && self.screen == Some(uid) => {
                 self.screen = None;
                 self.locked.insert(uid, true);
                 self.says(Event::Screen(Screen::LoginWindow));
@@ -523,6 +526,22 @@ fn a_desktop_that_doesn_t_lock_goes_behind_the_login_window() {
     mac.leaves(1);
     mac.runs(8.0);
     assert_eq!(mac.screen, None);
+}
+
+#[test]
+fn a_desktop_that_doesn_t_go_away_opens_for_its_own_person() {
+    let mut mac = Mac::new();
+    (mac.locks, mac.moves) = (false, false);
+    mac.comes(1, ANN);
+    mac.runs(15.0);
+    mac.comes(2, BOB);
+    mac.chooses(2, Choice::Ask);
+    mac.runs(5.0);
+    // Bob still waits when Ann comes back, and is told that it doesn't work.
+    mac.comes(3, ANN);
+    mac.runs(60.0);
+    assert_eq!(mac.page(2), Page::Failed(Trouble::CantLock));
+    assert_eq!(mac.desktop(3), Some(ANN));
 }
 
 #[test]

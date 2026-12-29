@@ -695,6 +695,13 @@ impl<F: Facts> Turns<F> {
             }
             return true;
         }
+        // Its own person may always come back to a desktop that doesn't go away.
+        let back = self.clients.iter().any(|client| client.wants == Wants::Desktop && self::uid(client) == Some(uid));
+        if there && runs && back && next.is_empty() && self.now - since > LOCK_AGAIN {
+            warn!(uid, "the desktop doesn't lock, and its person is back");
+            self.state = State::Free;
+            return true;
+        }
         if ordered.is_some_and(|at| self.now - at < LOCK_AGAIN) {
             return false;
         }
