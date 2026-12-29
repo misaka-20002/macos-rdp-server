@@ -21,6 +21,7 @@ use tokio::time::{sleep, timeout, Instant};
 use tracing::{error, info, warn};
 
 use crate::console::Screen;
+use crate::login_sessions::{self, Session};
 use crate::rights::Users;
 use crate::takeover::{self, Reply, Request};
 use crate::waiting_room::{l, Page, Room};
@@ -38,7 +39,14 @@ const GONE_TIME: Duration = Duration::from_secs(2);
 /// How long a card may take to log its person in while the client sees nothing.
 const LOGIN_TIME: Duration = Duration::from_secs(15);
 /// How long the desktop's server may take after that.
-const DESKTOP_TIME: Duration = Duration::from_secs(12);
+const DESKTOP_TIME: Duration = Duration::from_secs(16);
+/// A server that hasn't answered for this long isn't about to by itself: it starts at the login, and again when its
+/// desktop goes on or off the screen.
+const START_AFTER: Duration = Duration::from_secs(6);
+/// How long someone who can't be asked yet is waited for.
+const ASK_TIME: Duration = Duration::from_secs(20);
+/// How long macOS may take to end a login session.
+const END_TIME: Duration = Duration::from_secs(20);
 
 /// The server of a Mac account, or the one at the login window.
 #[derive(Clone, Debug)]
@@ -63,6 +71,13 @@ pub trait Mac {
     /// The account of someone who logged on, or why they may not have a session.
     fn account_of(&self, client: &ClientPrincipal, named: &Users) -> Result<String>;
     fn login_window(&self) -> Destination;
+    /// Everyone who is logged in, on the screen or behind it.
+    fn sessions(&self) -> Vec<Session>;
+    /// Whether the account that logged in there is gone.
+    fn is_left_over(&self, session: &Session) -> bool;
+    async fn end_session(&self, uid: u32) -> Result<()>;
+    /// Starts the server of someone who is logged in.
+    async fn start_server(&self, uid: u32) -> Result<()>;
     async fn request(&self, to: &Destination, request: &Request) -> Result<Reply>;
     /// Whether that person has a smart card that opens their desktop.
     fn has_card(&self, person: &Person) -> bool;
@@ -89,6 +104,22 @@ impl Mac for ThisMac {
     /// Its server runs as root, with root's home folder (front-door.sh).
     fn login_window(&self) -> Destination {
         Destination { uid: 0, folder: local_socket::app_support_path_in("/var/root".as_ref(), "") }
+    }
+
+    fn sessions(&self) -> Vec<Session> {
+        crate::console::sessions()
+    }
+
+    fn is_left_over(&self, session: &Session) -> bool {
+        login_sessions::is_left_over(session, |name| Ok(local_socket::account(name)?.map(|(uid, _)| uid)))
+    }
+
+    async fn end_session(&self, uid: u32) -> Result<()> {
+        login_sessions::end(uid).await
+    }
+
+    async fn start_server(&self, uid: u32) -> Result<()> {
+        login_sessions::start_server(uid).await
     }
 
     async fn request(&self, to: &Destination, request: &Request) -> Result<Reply> {
@@ -203,10 +234,63 @@ impl<M: Mac + 'static> Turns<M> {
         self.mac.account_of(client, named)
     }
 
+    /// Whether a login session belongs to `person`. Their user ID isn't enough.
+    fn is_theirs(&self, uid: u32, account: &str, person: &Person) -> bool {
+        uid == person.uid
+            && (account == person.account || !self.mac.is_left_over(&Session { uid, account: account.to_owned() }))
+    }
+
+    /// Ends the login sessions of accounts that are gone, if they are in the way of `person`: one with the same user ID,
+    /// since macOS would take the person there, and one that is on the screen, since nobody can be asked for it. False
+    /// if one is still there.
+    pub async fn end_left_over_sessions(&self, person: &Person) -> bool {
+        let shown = match self.mac.screen() {
+            Some(Screen::Person { uid, .. }) => Some(uid),
+            _ => None,
+        };
+        let in_the_way = |session: &Session| {
+            (session.uid == person.uid || Some(session.uid) == shown) && self.mac.is_left_over(session)
+        };
+        for session in self.mac.sessions().into_iter().filter(in_the_way) {
+            let (uid, account) = (session.uid, &session.account);
+            warn!(uid, account, "the account of this login session is gone: ending the session");
+            if let Err(error) = self.mac.end_session(uid).await {
+                warn!(uid, error = format!("{error:#}"), "can't end the session");
+            }
+            let started = Instant::now();
+            while self.mac.sessions().contains(&session) {
+                if started.elapsed() > END_TIME {
+                    warn!(uid, account, "the session doesn't end");
+                    return false;
+                }
+                sleep(POLL).await;
+            }
+            // The login window and its server come next.
+            while Some(uid) == shown && started.elapsed() < END_TIME {
+                if self.in_use(&self.mac.login_window()).await.is_some() {
+                    break;
+                }
+                sleep(POLL).await;
+            }
+        }
+        true
+    }
+
+    /// Starts the server of a user once if it hasn't answered since `silent` for too long.
+    async fn start_silent(&self, uid: u32, silent: Instant, asked: &mut bool) {
+        if *asked || silent.elapsed() < START_AFTER {
+            return;
+        }
+        *asked = true;
+        if let Err(error) = self.mac.start_server(uid).await {
+            warn!(uid, error = format!("{error:#}"), "can't start the server");
+        }
+    }
+
     /// None if macOS doesn't say what is on the screen.
     pub fn turn(&self, person: &Person) -> Option<Turn> {
         Some(match self.mac.screen()? {
-            Screen::Person { uid, .. } if uid == person.uid => Turn::Own,
+            Screen::Person { uid, account, .. } if self.is_theirs(uid, &account, person) => Turn::Own,
             Screen::Person { account, name, .. } => Turn::Other { account, name },
             Screen::LoginWindow => match &self.state.borrow().login {
                 Some(login)
@@ -317,7 +401,9 @@ impl<M: Mac + 'static> Turns<M> {
         let desktop = async {
             // Twice, because a server whose desktop comes back to the screen starts again.
             let mut ready = 0;
+            let (silent, mut asked) = (Instant::now(), false);
             while ready < 2 {
+                self.start_silent(person.uid, silent, &mut asked).await;
                 ready = if self.server(&Turn::Own, person).await.is_some() { ready + 1 } else { 0 };
                 sleep(POLL).await;
             }
@@ -335,7 +421,9 @@ impl<M: Mac + 'static> Turns<M> {
             let same = match self.mac.screen() {
                 None => true,
                 Some(Screen::LoginWindow) => *turn == Turn::LoginWindow,
-                Some(Screen::Person { uid, .. }) => *turn == Turn::Own && uid == person.uid,
+                Some(Screen::Person { uid, account, .. }) => {
+                    *turn == Turn::Own && self.is_theirs(uid, &account, person)
+                }
             };
             away = if same { 0 } else { away + 1 };
         }
@@ -364,7 +452,9 @@ impl<M: Mac + 'static> Turns<M> {
             sleep(POLL).await;
         }
         info!(account, "nobody came back for the desktop after the login: locking it");
+        let (silent, mut asked) = (Instant::now(), false);
         while there() && ended.elapsed() < CLAIM_TIME * 3 {
+            self.start_silent(uid, silent, &mut asked).await;
             if let Ok(server) = self.mac.destination(&account) {
                 match self.mac.request(&server, &Request::Lock).await {
                     // Failed is a client that came just now, or a desktop that said so in its own log.
@@ -439,9 +529,13 @@ impl<M: Mac + 'static> Turns<M> {
         };
         room.show(Page { title, message, buttons: vec![l("取消", "Cancel")] });
         let server = async {
+            let (silent, mut asked) = (Instant::now(), false);
             loop {
                 if self.turn(person).as_ref() != Some(turn) {
                     return false;
+                }
+                if *turn == Turn::Own {
+                    self.start_silent(person.uid, silent, &mut asked).await;
                 }
                 if self.server(turn, person).await.is_some() {
                     return true;
@@ -475,10 +569,33 @@ impl<M: Mac + 'static> Turns<M> {
 
     async fn ask(&self, room: &mut Room, person: &Person, turn: &Turn, account: &str, name: &str) -> Option<End> {
         let server = self.mac.destination(account).ok();
-        let in_use = match &server {
+        let mut in_use = match &server {
             Some(server) => self.in_use(server).await,
             None => None,
         };
+        if let (Some(server), None) = (&server, in_use) {
+            room.show(Page {
+                title: l("请稍候", "Please wait"),
+                message: l(
+                    format!("{name} 正在使用这台 Mac。正在准备询问对方。"),
+                    format!("{name} is using this Mac. Getting ready to ask them."),
+                ),
+                buttons: vec![l("取消", "Cancel")],
+            });
+            let answers = async {
+                let (silent, mut asked) = (Instant::now(), false);
+                while in_use.is_none() && silent.elapsed() < ASK_TIME {
+                    self.start_silent(server.uid, silent, &mut asked).await;
+                    sleep(POLL).await;
+                    in_use = self.in_use(server).await;
+                }
+            };
+            tokio::select! {
+                () = answers => {}
+                () = self.changes(person, turn) => return None,
+                _ = room.chosen() => return Some(End::Leave),
+            }
+        }
         let (Some(server), Some(in_use)) = (server, in_use) else {
             warn!(account, "can't ask the person at the Mac: the account's server doesn't answer");
             let message = l(
@@ -575,6 +692,10 @@ mod tests {
         locked: Cell<bool>,
         login_window_runs: Cell<bool>,
         own_server_runs: Cell<bool>,
+        /// Whether the front door can start the server of an account that doesn't run.
+        starts: Cell<bool>,
+        /// The account Carol is gone, but not her login session.
+        carol: RefCell<Option<Session>>,
         requests: RefCell<Vec<(u32, Request)>>,
         /// Bob's card, once he has one.
         card: Option<Rc<FakeCard>>,
@@ -621,6 +742,8 @@ mod tests {
             locked: Cell::new(false),
             login_window_runs: Cell::new(true),
             own_server_runs: Cell::new(true),
+            starts: Cell::new(false),
+            carol: RefCell::default(),
             requests: RefCell::default(),
             card: None,
         }))
@@ -640,6 +763,25 @@ mod tests {
         }
         fn login_window(&self) -> Destination {
             Destination { uid: 0, folder: PathBuf::new() }
+        }
+        fn sessions(&self) -> Vec<Session> {
+            let alice = Session { uid: 501, account: "alice".to_owned() };
+            [alice].into_iter().chain(self.0.carol.borrow().clone()).collect()
+        }
+        fn is_left_over(&self, session: &Session) -> bool {
+            session.account == "carol"
+        }
+        async fn end_session(&self, uid: u32) -> Result<()> {
+            assert_eq!(self.0.carol.take().unwrap().uid, uid);
+            if matches!(*self.0.screen.borrow(), Screen::Person { uid: shown, .. } if shown == uid) {
+                *self.0.screen.borrow_mut() = Screen::LoginWindow;
+            }
+            Ok(())
+        }
+        async fn start_server(&self, _uid: u32) -> Result<()> {
+            anyhow::ensure!(self.0.starts.get(), "no login item");
+            self.0.own_server_runs.set(true);
+            Ok(())
         }
         async fn request(&self, to: &Destination, request: &Request) -> Result<Reply> {
             if *request == Request::Ping {
@@ -759,13 +901,50 @@ mod tests {
         let mac = mac();
         mac.0.own_server_runs.set(false);
         let turns = Turns::new(mac.clone());
-        assert_eq!(bob_waits(&turns, &[]).await, (End::Leave, vec!["This Mac isn't available".to_owned()]));
+        assert_eq!(bob_waits(&turns, &[]).await, (End::Leave, vec![
+            "Please wait".to_owned(),
+            "This Mac isn't available".to_owned(),
+        ]));
         *mac.0.screen.borrow_mut() = person(502, "bob");
         let (end, titles) = bob_waits(&turns, &[]).await;
         assert_eq!((end, titles), (End::Leave, vec![
             "Preparing your desktop".to_owned(),
             "This Mac isn't available".to_owned(),
         ]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_does_not_run_is_started() {
+        // Bob's own, and Alice's so that she can be asked.
+        for (shown, first) in [(person(502, "bob"), "Preparing your desktop"), (person(501, "alice"), "Please wait")] {
+            let mac = mac();
+            mac.0.own_server_runs.set(false);
+            mac.0.starts.set(true);
+            *mac.0.screen.borrow_mut() = shown;
+            let (end, titles) = bob_waits(&Turns::new(mac), &[]).await;
+            assert_eq!(titles[0], first);
+            let asked = titles.contains(&"Another person is using this Mac".to_owned());
+            // Nobody clicks there.
+            assert_eq!((end, asked), if titles[0] == "Please wait" { (End::Leave, true) } else { (End::Reconnect, false) });
+        }
+    }
+
+    /// Carol's account is gone. Bob has her user ID now, or she has the screen, or she is in nobody's way.
+    #[tokio::test(start_paused = true)]
+    async fn the_session_of_a_deleted_account_is_nobodys_desktop() {
+        for (uid, shown, ends) in [(502, true, true), (502, false, true), (503, true, true), (503, false, false)] {
+            let mac = mac();
+            *mac.0.carol.borrow_mut() = Some(Session { uid, account: "carol".to_owned() });
+            if shown {
+                *mac.0.screen.borrow_mut() = person(uid, "carol");
+            }
+            let turns = Turns::new(mac.clone());
+            let turn = turns.turn(&bob());
+            assert!(matches!(turn, Some(Turn::Other { .. })), "{turn:?}");
+            assert!(turns.end_left_over_sessions(&bob()).await);
+            assert_eq!(mac.0.carol.borrow().is_none(), ends);
+            assert_eq!(turns.turn(&bob()) == Some(Turn::LoginWindow), shown);
+        }
     }
 
     #[tokio::test(start_paused = true)]

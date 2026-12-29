@@ -223,6 +223,11 @@ impl<M: Mac + 'static> FrontDoor<M> {
     ) where
         S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
     {
+        if !self.turns.end_left_over_sessions(&person).await {
+            // Logging in would open that session to this person.
+            let _ = client.stream.shutdown().await;
+            return;
+        }
         let mut turn = if self.off_screen_desktops { None } else { self.turns.turn(&person) };
         // With a card, the client is passed on once, to the desktop. It waits as for a server that is slow to answer.
         let mut login = None;

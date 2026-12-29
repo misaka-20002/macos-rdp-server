@@ -54,6 +54,7 @@ mod keyboard_layout;
 mod last_size;
 mod local_socket;
 mod login_card;
+mod login_sessions;
 mod type_pin;
 mod unlock;
 mod lock_activity;

@@ -8,7 +8,7 @@
 //! captured on the display that macOS gave it.
 
 #[cfg(target_os = "macos")]
-pub use macos::{event_tap, on_console, screen, switch_to_login_window};
+pub use macos::{event_tap, on_console, screen, sessions, switch_to_login_window};
 
 /// Whose desktop the Mac's own screen shows.
 #[derive(Clone, Debug, PartialEq)]
@@ -26,6 +26,11 @@ pub enum Screen {
 #[cfg(not(target_os = "macos"))]
 pub fn screen() -> Option<Screen> {
     None
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn sessions() -> Vec<crate::login_sessions::Session> {
+    Vec::new()
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -97,6 +102,7 @@ mod macos {
     use core_graphics::event::CGEventTapLocation;
 
     use super::Screen;
+    use crate::login_sessions::Session;
 
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
@@ -146,9 +152,17 @@ mod macos {
         }
     }
 
-    /// What is on the screen, asked from outside every login session (the front door is a system daemon). None if
+    /// A login session as macOS describes it.
+    struct Described {
+        on_screen: bool,
+        session: Session,
+        /// The name that people know them by.
+        name: Option<String>,
+    }
+
+    /// The login sessions of people, asked from outside every login session (the front door is a system daemon). None if
     /// macOS doesn't say.
-    pub fn screen() -> Option<Screen> {
+    fn described() -> Option<Vec<Described>> {
         #[link(name = "IOKit", kind = "framework")]
         extern "C" {
             fn IORegistryGetRootEntry(main_port: u32) -> u32;
@@ -179,6 +193,7 @@ mod macos {
             TCFType::wrap_under_create_rule(users)
         };
         let users = users.downcast_into::<CFArray>()?;
+        let mut sessions = Vec::new();
         for user in &users {
             // SAFETY: the array holds objects of CoreFoundation, alive as long as it is.
             let user: CFType = unsafe { TCFType::wrap_under_get_rule(*user) };
@@ -192,21 +207,34 @@ mod macos {
             let flag = |key| get(key).and_then(|value| value.downcast::<CFBoolean>()).map(bool::from);
             let text = |key| get(key).and_then(|value| value.downcast::<CFString>()).map(|text| text.to_string());
             // While someone is logging in, the screen still belongs to the login window.
-            if flag("kCGSSessionOnConsoleKey") != Some(true) || flag("kCGSessionLoginDoneKey") == Some(false) {
+            if flag("kCGSessionLoginDoneKey") == Some(false) {
                 continue;
             }
             let uid = get("kCGSSessionUserIDKey").and_then(|uid| uid.downcast::<CFNumber>()?.to_i64());
             let (Some(uid), Some(account)) = (uid, text("kCGSSessionUserNameKey")) else { continue };
-            if uid >= FIRST_PERSON {
-                let name = text("kCGSessionLongUserNameKey").filter(|name| !name.is_empty());
-                return Some(Screen::Person {
-                    uid: uid.try_into().ok()?,
-                    name: name.unwrap_or_else(|| account.clone()),
-                    account,
-                });
-            }
+            let Some(uid) = Some(uid).filter(|uid| *uid >= FIRST_PERSON).and_then(|uid| uid.try_into().ok()) else {
+                continue;
+            };
+            sessions.push(Described {
+                on_screen: flag("kCGSSessionOnConsoleKey") == Some(true),
+                session: Session { uid, account },
+                name: text("kCGSessionLongUserNameKey").filter(|name| !name.is_empty()),
+            });
         }
-        Some(Screen::LoginWindow)
+        Some(sessions)
+    }
+
+    /// Everyone who is logged in.
+    pub fn sessions() -> Vec<Session> {
+        described().unwrap_or_default().into_iter().map(|described| described.session).collect()
+    }
+
+    /// What is on the screen. None if macOS doesn't say.
+    pub fn screen() -> Option<Screen> {
+        let shown = described()?.into_iter().find(|described| described.on_screen);
+        Some(shown.map_or(Screen::LoginWindow, |Described { session: Session { uid, account }, name, .. }| {
+            Screen::Person { uid, name: name.unwrap_or_else(|| account.clone()), account }
+        }))
     }
 
     /// Show the Mac's login window, as "Login Window..." in the user menu does. This desktop goes on behind it.

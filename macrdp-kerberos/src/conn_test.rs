@@ -3361,6 +3361,18 @@ impl crate::turns::Mac for FakeMac {
     fn login_window(&self) -> crate::turns::Destination {
         crate::turns::Destination { uid: self.0, folder: self.1.join("login") }
     }
+    fn sessions(&self) -> Vec<crate::login_sessions::Session> {
+        Vec::new()
+    }
+    fn is_left_over(&self, _session: &crate::login_sessions::Session) -> bool {
+        false
+    }
+    async fn end_session(&self, _uid: u32) -> anyhow::Result<()> {
+        anyhow::bail!("no session")
+    }
+    async fn start_server(&self, _uid: u32) -> anyhow::Result<()> {
+        anyhow::bail!("no login item")
+    }
     async fn request(
         &self,
         _to: &crate::turns::Destination,
