@@ -1,7 +1,6 @@
 # Several users on one Mac
 
-**Unfinished.** The front door below works in tests on Linux. It isn't installed by the app yet, and it hasn't been
-tried on a Mac.
+**Unfinished.** The front door below works in tests on Linux. It hasn't been tried on a Mac.
 
 Each person has an Active Directory account and a Mac account. A client connects to the Mac's one address, and the
 Active Directory account that it logs on with decides whose desktop it gets.
@@ -26,6 +25,16 @@ logon.
 alice@EXAMPLE.COM = alice
 bob@EXAMPLE.COM = bob
 ```
+
+## Turning it on
+
+```
+sudo "/Applications/macOS RDP Server.app/Contents/Resources/front-door.sh" on <keytab> <list of users>
+```
+
+This copies the app, the keytab and the list to a folder that only root can read, starts the front door on port 3389,
+and starts the server in every account at login. In accounts that are logged in already, run `start.sh`. Run the
+command again after an update of the app or to change the list. `front-door.sh off` removes all of it.
 
 ## Limits
 

@@ -92,6 +92,7 @@ codesign "${SIGN[@]}" --options runtime -s "$IDENTITY" "$STAGE/Contents/Helpers/
 cp "$ROOT/gui/.build/release/macrdpshield" "$STAGE/Contents/Resources/"
 codesign "${SIGN[@]}" --options runtime -s "$IDENTITY" "$STAGE/Contents/Resources/macrdpshield"
 cp "$ROOT/packaging-kerberos/start.sh" "$ROOT/packaging-kerberos/start-at-login.sh" \
+    "$ROOT/packaging-kerberos/front-door.sh" \
     "$ROOT/packaging-kerberos/settings-app/default-arguments" "$STAGE/Contents/Resources/"
 if [ "${PASSKEYS:-1}" = 0 ]; then
     MISSING='--(webauthn|security-key|remote-speaker|enable-(camera|microphone)-redirection)'
