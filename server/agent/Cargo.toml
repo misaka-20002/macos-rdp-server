@@ -21,6 +21,7 @@ block2 = "0.5"
 clip = { path = "../clip" }
 core-foundation = "0.10"
 core-graphics = { version = "0.24", features = ["highsierra"] }
+crc32fast = "1"
 foreign-types = "0.5"
 getrandom = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

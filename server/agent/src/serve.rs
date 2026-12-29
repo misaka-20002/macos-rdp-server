@@ -120,7 +120,7 @@ impl<D: Desktop> Agent<D> {
                 }
                 ToAgent::Seen => self.desktop.seen(),
                 _ if !self.shown => {}
-                ToAgent::Sound | ToAgent::Clipboard(_) | ToAgent::Drives | ToAgent::Worked { .. } => {
+                ToAgent::Sound | ToAgent::Clipboard(_) | ToAgent::Drives | ToAgent::Printers | ToAgent::Worked { .. } => {
                     if let (Some(permit), Some(service)) = (self.permit, &self.service) {
                         self.desktop.device(message, bytes, permit, service);
                     }

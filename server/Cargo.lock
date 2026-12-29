@@ -63,6 +63,7 @@ dependencies = [
  "clip",
  "core-foundation 0.10.1",
  "core-graphics",
+ "crc32fast",
  "foreign-types",
  "getrandom 0.2.17",
  "image",

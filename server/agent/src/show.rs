@@ -351,6 +351,7 @@ impl Desktop for ThisDesktop {
             ToAgent::Clipboard(message) => self.devices.clipboard(message, bytes, permit, to),
             ToAgent::Sound if !at_login_window() => self.devices.sound(CGDisplay::main().id, permit, to),
             ToAgent::Drives => self.devices.drives(&bytes, permit, to),
+            ToAgent::Printers => self.devices.printers(&bytes, permit, to),
             ToAgent::Worked { ask, refused } => self.devices.worked(ask, refused, bytes),
             _ => {}
         }

@@ -16,8 +16,10 @@ use tracing::{error, info, warn};
 use agent::serve::Outgoing;
 
 use crate::audio::Tap;
+use crate::asks::Asks;
 use crate::clipboard::MacCliprdr;
 use crate::drives::Drives;
+use crate::printers::Printers;
 
 /// Something that goes wrong in one device must not end the others.
 fn alone<T>(what: &str, work: impl FnOnce() -> T) -> Option<T> {
@@ -98,17 +100,21 @@ impl Clipboard {
 pub struct Devices {
     clipboard: Option<Clipboard>,
     sound: Option<Tap>,
+    asks: Asks,
     drives: Option<Drives>,
+    printers: Option<Printers>,
 }
 
 impl Devices {
-    /// The login window has no clipboard and no drives.
+    /// The login window has no clipboard, drives or printers.
     pub fn new(login_window: bool) -> Self {
         let clipboard = if login_window { None } else { alone("clipboard", Clipboard::new) };
         let clipboard = clipboard.and_then(|made| made.inspect_err(|error| warn!(%error, "no clipboard")).ok());
         let drives = if login_window { None } else { alone("drives", Drives::new) };
         let drives = drives.and_then(|made| made.inspect_err(|error| warn!(%error, "no drives")).ok());
-        Self { clipboard, sound: None, drives }
+        let printers = if login_window { None } else { alone("printers", Printers::new) };
+        let printers = printers.and_then(|made| made.inspect_err(|error| warn!(%error, "no printers")).ok());
+        Self { clipboard, sound: None, asks: Asks::new(), drives, printers }
     }
 
     pub fn clipboard(&mut self, message: Message, bytes: Vec<u8>, permit: u32, to: &Outgoing) {
@@ -127,15 +133,26 @@ impl Devices {
     pub fn drives(&mut self, list: &[u8], permit: u32, to: &Outgoing) {
         let Some(drives) = &mut self.drives else { return };
         let Ok(list) = serde_json::from_slice(list) else { return };
-        if alone("drives", || drives.client_has(list, permit, to)).is_none() {
+        if alone("drives", || drives.client_has(list, &self.asks.client(permit, to))).is_none() {
             self.drives_fail();
         }
     }
 
     pub fn worked(&mut self, ask: u32, refused: Option<Refusal>, bytes: Vec<u8>) {
-        if let Some(drives) = &self.drives {
-            drives.answer(ask, refused.map_or(Ok(bytes), Err));
+        self.asks.answer(ask, refused.map_or(Ok(bytes), Err));
+    }
+
+    /// As for the drives.
+    pub fn printers(&mut self, list: &[u8], permit: u32, to: &Outgoing) {
+        let Some(printers) = &mut self.printers else { return };
+        let Ok(list) = serde_json::from_slice(list) else { return };
+        if alone("printers", || printers.client_has(list, &self.asks.client(permit, to))).is_none() {
+            self.printers_fail();
         }
+    }
+
+    fn printers_fail(&mut self) {
+        std::mem::forget(self.printers.take());
     }
 
     fn drives_fail(&mut self) {
@@ -163,6 +180,12 @@ impl Devices {
     /// The desktop isn't shown any more.
     pub fn client_goes(&mut self) {
         self.sound = None;
+        self.asks.client_goes();
+        if let Some(printers) = &mut self.printers {
+            if alone("printers", || printers.client_goes()).is_none() {
+                self.printers_fail();
+            }
+        }
         if let Some(drives) = &mut self.drives {
             if alone("drives", || drives.client_goes()).is_none() {
                 self.drives_fail();

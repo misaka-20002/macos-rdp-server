@@ -243,7 +243,13 @@ impl RdpdrServerHandler for MacRdpdrHandler {
                         continue;
                     };
                     self.printers.entry(dev.device_id).or_insert_with(|| {
-                        printer::Printer::start(handle.clone(), dev.device_id, announced)
+                        let announced = printer::Announced {
+                            name: announced.printer_name.clone(),
+                            driver: announced.driver_name.clone(),
+                            is_default: announced.is_default(),
+                            accepts_xps: announced.accepts_xps(),
+                        };
+                        printer::Printer::start(handle.clone(), dev.device_id, &announced)
                     });
                 }
             }

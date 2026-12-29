@@ -13,14 +13,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context as _, Result};
-use ironrdp_rdpdr::pdu::epc::PrinterAnnounce;
-use ironrdp_server::RdpdrHandle;
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
+use super::RdpdrHandle;
 use crate::command::run_with_timeout;
 
 const PREFIX: &str = "macrdp_";
@@ -32,6 +31,17 @@ const MAX_PAUSE: Duration = Duration::from_secs(300);
 /// Connections at the same time. The Mac prints one job after another, so more than one isn't from its queue.
 const MAX_CONNECTIONS: usize = 16;
 
+/// What the client says about a printer.
+#[derive(Clone, Debug)]
+pub struct Announced {
+    pub name: String,
+    /// Of Windows.
+    pub driver: String,
+    pub is_default: bool,
+    /// It can print XPS, whatever its driver is.
+    pub accepts_xps: bool,
+}
+
 /// What the client's printer takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Format {
@@ -41,9 +51,9 @@ enum Format {
 }
 
 /// `None` for a printer that only takes what its own Windows driver makes.
-fn format_for(printer: &PrinterAnnounce) -> Option<Format> {
-    let driver = printer.driver_name.to_lowercase();
-    if printer.accepts_xps() {
+fn format_for(printer: &Announced) -> Option<Format> {
+    let driver = printer.driver.to_lowercase();
+    if printer.accepts_xps {
         Some(Format::Xps)
     } else if driver.contains("print to pdf") {
         Some(Format::Pdf)
@@ -117,9 +127,9 @@ fn paper_for(locale: &str) -> &'static str {
 }
 
 /// The name that people see, as Windows forms it.
-fn title(printer: &PrinterAnnounce) -> String {
+fn title(printer: &Announced) -> String {
     let name: String = printer
-        .printer_name
+        .name
         .chars()
         .filter(|c| !c.is_control())
         .take(100)
@@ -136,18 +146,18 @@ pub struct Printer {
 }
 
 impl Printer {
-    pub fn start(handle: RdpdrHandle, device_id: u32, printer: &PrinterAnnounce) -> Option<Self> {
+    pub fn start(handle: RdpdrHandle, device_id: u32, printer: &Announced) -> Option<Self> {
         let title = title(printer);
         let Some(format) = format_for(printer) else {
             warn!(
                 device_id,
                 name = title,
-                driver = printer.driver_name,
+                driver = printer.driver,
                 "printer: the client only takes its own driver's data for it, so it is left out"
             );
             return None;
         };
-        let default = printer.is_default();
+        let default = printer.is_default;
         let (stop, stopped) = oneshot::channel();
         tokio::spawn(async move {
             let queue = format!("{PREFIX}{}_{device_id}", std::process::id());
@@ -338,21 +348,22 @@ mod tests {
 
     use super::*;
 
-    fn announced(flags: u32, driver: &str, name: &str) -> PrinterAnnounce {
-        PrinterAnnounce {
-            flags,
-            driver_name: driver.to_owned(),
-            printer_name: name.to_owned(),
+    fn announced(accepts_xps: bool, driver: &str, name: &str) -> Announced {
+        Announced {
+            name: name.to_owned(),
+            driver: driver.to_owned(),
+            is_default: false,
+            accepts_xps,
         }
     }
 
     #[test]
     fn the_format_follows_what_the_client_takes() {
-        let format = |flags, driver| format_for(&announced(flags, driver, "x"));
-        assert_eq!(format(0x12, "HP LaserJet"), Some(Format::Xps));
-        assert_eq!(format(0, "Microsoft Print to PDF"), Some(Format::Pdf));
-        assert_eq!(format(4, "MS Publisher Imagesetter"), Some(Format::PostScript));
-        assert_eq!(format(0, "HP LaserJet"), None);
+        let format = |accepts_xps, driver| format_for(&announced(accepts_xps, driver, "x"));
+        assert_eq!(format(true, "HP LaserJet"), Some(Format::Xps));
+        assert_eq!(format(false, "Microsoft Print to PDF"), Some(Format::Pdf));
+        assert_eq!(format(false, "MS Publisher Imagesetter"), Some(Format::PostScript));
+        assert_eq!(format(false, "HP LaserJet"), None);
     }
 
     #[tokio::test(start_paused = true)]
@@ -373,8 +384,8 @@ mod tests {
 
     #[test]
     fn titles_are_safe_to_show() {
-        assert_eq!(title(&announced(0, "", "Büro\n 2")), "Büro 2 (redirected)");
-        assert_eq!(title(&announced(0, "", "\t")), "Printer (redirected)");
+        assert_eq!(title(&announced(false, "", "Büro\n 2")), "Büro 2 (redirected)");
+        assert_eq!(title(&announced(false, "", "\t")), "Printer (redirected)");
     }
 
     #[test]

@@ -19,9 +19,9 @@ use ironrdp_dvc::DrdynvcClient;
 use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler as ClientHandler, Surface};
 use ironrdp_egfx::decode::{DecodedFrame, DecoderResult, H264Decoder};
 use ironrdp_pdu::PduResult;
-use ironrdp_rdpdr::pdu::efs::{self, CreateOptions, DeviceIoResponse, NtStatus, ServerDriveIoRequest};
+use ironrdp_rdpdr::pdu::efs::{self, CreateOptions, DeviceIoResponse, NtStatus, PrinterIoRequest, ServerDriveIoRequest};
 use ironrdp_rdpdr::pdu::{esc, RdpdrPdu};
-use ironrdp_rdpdr::{Rdpdr, RdpdrBackend};
+use ironrdp_rdpdr::{Rdpdr, RdpdrBackend, RdpdrPrinter};
 use ironrdp_rdpsnd::client::{Rdpsnd, RdpsndClientHandler};
 use ironrdp_rdpsnd::pdu::{AudioFormat, PitchPdu, VolumePdu, WaveFormat};
 use ironrdp_tokio::{FramedWrite as _, TokioFramed};
@@ -29,6 +29,7 @@ use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
 use link::clipboard::{Format, Message};
 use link::control::Pin;
 use link::drive::{Drive, Work};
+use link::printer::Printer;
 use link::{FromAgent, ToAgent};
 use manager::turns::{Facts, Person, Screen, LOGIN_WINDOW};
 use tokio::net::UnixStream;
@@ -57,11 +58,13 @@ enum Shown {
     Heard(u8),
     /// The desktop made this folder in the client's drive.
     Folder(String),
+    /// The desktop printed this.
+    Printed(Vec<u8>),
 }
 
-/// The client's drive. Every file in it has the client's name in it.
+/// The client's drive and printer. Every file has the client's name in it.
 #[derive(Debug)]
-struct Holds(UnboundedSender<Shown>, String);
+struct Holds(UnboundedSender<Shown>, String, Vec<u8>);
 
 ironrdp_core::impl_as_any!(Holds);
 
@@ -75,6 +78,28 @@ impl RdpdrBackend for Holds {
         _: esc::ScardCall,
     ) -> PduResult<Vec<ironrdp_svc::SvcMessage>> {
         unreachable!("no smart card here")
+    }
+    fn handle_printer_io_request(&mut self, request: PrinterIoRequest) -> PduResult<Vec<ironrdp_svc::SvcMessage>> {
+        let reply = |request| DeviceIoResponse::new(request, NtStatus::SUCCESS);
+        let answer = match request {
+            PrinterIoRequest::Create(create) => RdpdrPdu::DeviceCreateResponse(efs::DeviceCreateResponse {
+                device_io_reply: reply(create.device_io_request),
+                file_id: 2,
+                information: efs::Information::FILE_OPENED,
+            }),
+            PrinterIoRequest::Write(write) => {
+                self.2.extend_from_slice(&write.write_data);
+                RdpdrPdu::DeviceWriteResponse(efs::DeviceWriteResponse {
+                    device_io_reply: reply(write.device_io_request),
+                    length: write.write_data.len().try_into().unwrap(),
+                })
+            }
+            PrinterIoRequest::Close(close) => {
+                let _ = self.0.send(Shown::Printed(std::mem::take(&mut self.2)));
+                RdpdrPdu::DeviceCloseResponse(efs::DeviceCloseResponse { device_io_response: reply(close.device_io_request) })
+            }
+        };
+        Ok(vec![answer.into()])
     }
     fn handle_drive_io_request(&mut self, request: ServerDriveIoRequest) -> PduResult<Vec<ironrdp_svc::SvcMessage>> {
         let reply = |request| DeviceIoResponse::new(request, NtStatus::SUCCESS);
@@ -267,8 +292,9 @@ async fn client(
         let _ = to.send((message, bytes));
     })));
     let pasted = shown.clone();
-    let drive = Rdpdr::new(Box::new(Holds(shown.clone(), name.into())), name.into())
-        .with_drives(Some(vec![(7, name.into())]));
+    let drive = Rdpdr::new(Box::new(Holds(shown.clone(), name.into(), Vec::new())), name.into())
+        .with_drives(Some(vec![(7, name.into())]))
+        .with_redirected_printer(RdpdrPrinter::new(8, name.into(), "Microsoft Print to PDF".into()));
     let gfx = GraphicsPipelineClient::new(Box::new(Watches(shown)), Some(Box::new(Gray)));
     let mut connector = ClientConnector::new(config(name), (Ipv4Addr::LOCALHOST, 0).into())
         .with_static_channel(DrdynvcClient::new().with_dynamic_channel(gfx).with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new()))))
@@ -541,7 +567,14 @@ impl Desktop for FakeDesktop {
                 let work = Work::CreateFolder { folder: format!("\\{}", self.uid) };
                 (FromAgent::Work { permit, ask: 1, drive: 7, work }, vec![])
             }
-            ToAgent::Worked { ask: 1, refused: None } => return,
+            // It prints more than fits into one write.
+            ToAgent::Printers => {
+                let printers = serde_json::from_slice::<Vec<Printer>>(&bytes).unwrap();
+                assert_eq!((printers.len(), printers[0].id, &printers[0].name), (1, 8, &person(self.uid).name));
+                let job = self.uid.to_le_bytes().repeat(50_000);
+                (FromAgent::Print { permit, ask: 2, printer: 8 }, job)
+            }
+            ToAgent::Worked { ask: 1 | 2, refused: None } => return,
             other => panic!("not expected: {other:?}"),
         };
         let _ = to.send((answer, bytes));
@@ -561,14 +594,14 @@ impl Someone {
         Self { shown, keys, client: tokio::task::spawn_local(client(name, address, to, pressed)) }
     }
 
-    /// Presses Return on every page until the desktop is there, with its clipboard, sound and drive. Nobody else's may show
+    /// Presses Return on every page until the desktop is there, with its clipboard, sound, drive and printer. Nobody else's may show
     /// on the way.
     async fn gets_to(&mut self, uid: u32, mac: &TheMac) {
         let mut presses = tokio::time::interval(Duration::from_millis(50));
         let end = tokio::time::sleep(Duration::from_secs(8));
         tokio::pin!(end);
-        let (mut there, mut pasted, mut heard, mut made) = (false, false, false, false);
-        while !(there && pasted && heard && made) {
+        let (mut there, mut pasted, mut heard, mut made, mut printed) = (false, false, false, false, false);
+        while !(there && pasted && heard && made && printed) {
             tokio::select! {
                 shown = self.shown.recv() => match shown {
                     Some(Shown::Screen(now, _)) if now == u32::from(width(uid)) => {
@@ -586,6 +619,10 @@ impl Someone {
                     Some(Shown::Folder(from)) => {
                         assert_eq!(from, format!("\\{uid}"));
                         made = true;
+                    }
+                    Some(Shown::Printed(job)) => {
+                        assert_eq!(job, uid.to_le_bytes().repeat(50_000));
+                        printed = true;
                     }
                     Some(Shown::Screen(now, _)) => assert_eq!(now, u32::from(PAGE.0), "not a page"),
                     Some(_) => {}
@@ -608,6 +645,7 @@ impl Someone {
                 Shown::Screen(now, _) => assert_eq!(now, u32::from(width(uid))),
                 Shown::Pasted(from) | Shown::Heard(from) => assert_eq!(u32::from(from) + 500, uid),
                 Shown::Folder(from) => assert_eq!(from, format!("\\{uid}")),
+                Shown::Printed(job) => assert_eq!(job, uid.to_le_bytes().repeat(50_000)),
                 Shown::Surface(..) | Shown::Picture => {}
             }
         }

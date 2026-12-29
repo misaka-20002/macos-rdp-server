@@ -8,11 +8,13 @@ use std::sync::Arc;
 use ironrdp_server::{AudioWave, RdpdrHandle, ServerEvent};
 use link::clipboard::Message;
 use link::drive::Drive;
+use link::printer::Printer;
 use link::{FromAgent, ToAgent};
 use tokio::sync::mpsc::{Sender, UnboundedSender};
 
 use crate::clipboard::Clipboard;
 use crate::drives::Drives;
+use crate::printers::Printers;
 use crate::sound::Sound;
 
 /// The way to an agent, with the bytes that belong to a message.
@@ -26,6 +28,7 @@ pub enum Event {
     /// Is set while the client's window is minimized.
     Minimized(Arc<AtomicBool>),
     HasDrives(RdpdrHandle, Vec<Drive>),
+    HasPrinters(RdpdrHandle, Vec<Printer>),
 }
 
 #[derive(Default)]
@@ -35,6 +38,7 @@ pub struct Devices {
     clipboard: Clipboard,
     sound: Sound,
     drives: Drives,
+    printers: Printers,
 }
 
 impl Devices {
@@ -45,6 +49,7 @@ impl Devices {
             Event::HasSound(client) => self.sound.opens(client, self.desktop.as_ref()),
             Event::Minimized(minimized) => self.sound.minimized = Some(minimized),
             Event::HasDrives(client, drives) => self.drives.opens(client, drives, self.desktop.as_ref()),
+            Event::HasPrinters(client, printers) => self.printers.opens(client, printers, self.desktop.as_ref()),
         }
     }
 
@@ -54,6 +59,7 @@ impl Devices {
             self.clipboard.desktop_comes(agent);
             self.sound.desktop_comes(agent);
             self.drives.desktop_comes(agent);
+            self.printers.desktop_comes(agent);
             self.desktop = Some(agent.clone());
         }
     }
@@ -72,6 +78,10 @@ impl Devices {
             FromAgent::Sound { .. } => self.sound.plays(bytes),
             FromAgent::Work { ask, drive, work, .. } => {
                 self.drives.desktop_asks(*ask, *drive, work.clone(), bytes.to_vec(), desktop);
+            }
+            FromAgent::UseXps { printer, .. } => self.printers.use_xps(*printer),
+            FromAgent::Print { ask, printer, .. } => {
+                self.printers.desktop_prints(*ask, *printer, bytes.to_vec(), desktop);
             }
             _ => {}
         }

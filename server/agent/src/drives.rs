@@ -2,19 +2,15 @@
 //! through the connection service.
 
 use std::collections::HashMap;
-use std::fmt;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use link::drive::{Drive, Refusal, Work};
 use link::FromAgent;
 use nfsserve::nfs::nfsstat3;
 use tokio::runtime::Runtime;
-use tokio::sync::oneshot;
 use tracing::info;
 
-use agent::serve::Outgoing;
+use crate::asks::{Client, Refused};
 
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/rdpdr/surface.rs"]
@@ -23,17 +19,6 @@ mod surface;
 /// The names that the shared part knows them by.
 use link::drive::Entry as DirEntry;
 use Client as RdpdrHandle;
-
-#[derive(Debug)]
-struct Refused(Refusal);
-
-impl fmt::Display for Refused {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "the client refused it: {:?}", self.0)
-    }
-}
-
-impl std::error::Error for Refused {}
 
 fn nfs_status(error: &anyhow::Error) -> nfsstat3 {
     match error.downcast_ref::<Refused>().map(|refused| refused.0) {
@@ -47,30 +32,9 @@ fn nfs_status(error: &anyhow::Error) -> nfsstat3 {
     }
 }
 
-type Answer = Result<Vec<u8>, Refusal>;
-/// None once the client is gone.
-type Waiting = Arc<Mutex<Option<HashMap<u32, oneshot::Sender<Answer>>>>>;
-
-/// The client that is there.
-#[derive(Clone)]
-struct Client {
-    permit: u32,
-    to: Outgoing,
-    waiting: Waiting,
-}
-
 impl Client {
     async fn does(&self, drive: u32, work: Work, bytes: Vec<u8>) -> Result<Vec<u8>> {
-        // Never the same one again, so that a late answer to an earlier client finds nobody.
-        static ASKS: AtomicU32 = AtomicU32::new(0);
-        let ask = ASKS.fetch_add(1, Ordering::Relaxed);
-        let (answer, answered) = oneshot::channel();
-        {
-            let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
-            waiting.as_mut().context("the client is gone")?.insert(ask, answer);
-        }
-        let _ = self.to.send((FromAgent::Work { permit: self.permit, ask, drive, work }, bytes));
-        answered.await.context("the client is gone")?.map_err(|refusal| Refused(refusal).into())
+        self.asks(|permit, ask| FromAgent::Work { permit, ask, drive, work }, bytes).await
     }
 
     async fn list_dir(&self, drive: u32, folder: &str) -> Result<Vec<DirEntry>> {
@@ -108,7 +72,6 @@ impl Client {
 
 pub struct Drives {
     threads: Runtime,
-    waiting: Waiting,
     /// By the client's number.
     volumes: HashMap<u32, surface::Surface>,
 }
@@ -119,13 +82,11 @@ impl Drives {
         std::thread::spawn(surface::reap_stale);
         let threads =
             tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("drives").enable_all().build()?;
-        Ok(Self { threads, waiting: Waiting::default(), volumes: HashMap::new() })
+        Ok(Self { threads, volumes: HashMap::new() })
     }
 
     /// It may say again what it has, and add some later.
-    pub fn client_has(&mut self, drives: Vec<Drive>, permit: u32, to: &Outgoing) {
-        self.waiting.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_default();
-        let client = Client { permit, to: to.clone(), waiting: Arc::clone(&self.waiting) };
+    pub fn client_has(&mut self, drives: Vec<Drive>, client: &Client) {
         let _inside = self.threads.enter();
         for drive in drives {
             self.volumes.entry(drive.id).or_insert_with(|| {
@@ -135,17 +96,7 @@ impl Drives {
         }
     }
 
-    pub fn answer(&self, ask: u32, answer: Answer) {
-        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(asked) = waiting.as_mut().and_then(|waiting| waiting.remove(&ask)) {
-            let _ = asked.send(answer);
-        }
-    }
-
     pub fn client_goes(&mut self) {
-        // A new one for the next client: what still runs for this one must not reach that one.
-        let waiting = std::mem::take(&mut self.waiting);
-        *waiting.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.volumes.clear();
     }
 }

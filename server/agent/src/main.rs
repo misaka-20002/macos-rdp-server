@@ -24,6 +24,8 @@ mod alert;
 #[path = "../../../macrdp-kerberos/src/ask_dialog.rs"]
 mod ask_dialog;
 #[cfg(target_os = "macos")]
+mod asks;
+#[cfg(target_os = "macos")]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/audio.rs"]
 mod audio;
@@ -106,6 +108,8 @@ mod main_display;
 mod monitor_layout;
 #[cfg(target_os = "macos")]
 mod old_server;
+#[cfg(target_os = "macos")]
+mod printers;
 #[cfg(target_os = "macos")]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/reaper.rs"]

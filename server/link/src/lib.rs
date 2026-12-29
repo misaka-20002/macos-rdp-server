@@ -7,6 +7,7 @@
 pub mod clipboard;
 pub mod control;
 pub mod drive;
+pub mod printer;
 mod private_file;
 
 pub use private_file::read_private_file;
@@ -18,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 /// Both sides have to have the same.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 
 const MAX_VALUE: usize = 64 * 1024;
 /// A copied picture of a large screen is not compressed.
@@ -84,7 +85,9 @@ pub enum ToAgent {
     Clipboard(clipboard::Message),
     /// The client's drives, which come with this as a list of [`drive::Drive`]. For as long as the desktop is shown.
     Drives,
-    /// The answer to a [`FromAgent::Work`]. What was asked for comes with this.
+    /// The client's printers, which come with this as a list of [`printer::Printer`]. For as long as the desktop is shown.
+    Printers,
+    /// The answer to a [`FromAgent::Work`] or [`FromAgent::Print`]. What was asked for comes with this.
     Worked { ask: u32, refused: Option<drive::Refusal> },
 }
 
@@ -105,6 +108,10 @@ pub enum FromAgent {
     Clipboard { permit: u32, message: clipboard::Message },
     /// For a drive of the client. `ask` is new each time.
     Work { permit: u32, ask: u32, drive: u32, work: drive::Work },
+    /// Jobs for this printer come in XPS from now on, and not in what its driver takes.
+    UseXps { permit: u32, printer: u32 },
+    /// The job comes with this. `ask` is as for a [`FromAgent::Work`].
+    Print { permit: u32, ask: u32, printer: u32 },
 }
 
 pub async fn write<T: Serialize>(to: &mut (impl AsyncWrite + Unpin), value: &T, bytes: &[u8]) -> io::Result<()> {

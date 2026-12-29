@@ -36,6 +36,8 @@ mod allowed_user;
 mod clipboard;
 mod devices;
 mod drives;
+mod printers;
+mod rdpdr;
 mod graphics;
 mod hub;
 #[allow(dead_code)]
@@ -225,7 +227,7 @@ fn server(address: SocketAddr, security: Security, who: &Who, ready: Arc<Notify>
         .with_gfx_factory(Some(Box::new(graphics)))
         .with_cliprdr_factory(Some(Box::new(clipboard::Factory { events: events.clone(), to_client: None })))
         .with_sound_factory(Some(Box::new(sound::Factory { events: events.clone(), to_client: None })))
-        .with_rdpdr_drive_factory(Some(Box::new(drives::Factory(events.clone()))))
+        .with_rdpdr_drive_factory(Some(Box::new(rdpdr::Factory(events.clone()))))
         .with_rdpei_factory(Some(Box::new(touch::Factory(events.clone()))))
         .with_connection_handler(Some(Box::new(watch)))
         .with_honor_client_desktop_size(Some(LARGEST))
