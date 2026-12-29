@@ -15,4 +15,5 @@
 *DefaultColorSpace: RGB
 *FileSystem: False
 *cupsVersion: 2.3
+*cupsManualCopies: True
 *cupsFilter2: "@FORMAT@ 0 -"

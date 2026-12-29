@@ -52,7 +52,10 @@ fi
 # Only this account's: others may have theirs running.
 ME="$(id -u)"
 pkill -U "$ME" -f "$SERVER"
-for ((i = 0; i < 20; i++)); do pgrep -U "$ME" -qf "$SERVER" || break; sleep 0.5; done
+# It locks the desktop and takes its printers away first. One that is still there after that hangs, and "open" would
+# only bring it to the front.
+for ((i = 0; i < 120; i++)); do pgrep -U "$ME" -qf "$SERVER" || break; sleep 0.5; done
+pkill -KILL -U "$ME" -f "$SERVER" && echo "the server didn't stop in time and was ended" >&2
 sleep 1
 open --env MACRDP_BLANK_RECOVERY=0 --env RUST_LOG="${MACRDP_LOG:-info,sspi=info,ironrdp_acceptor::connection=debug}" \
     -a "$APP" --args --bind "$BIND" "${SIGN_IN[@]}" --cert-dir "$D/cert" --stats-endpoint \

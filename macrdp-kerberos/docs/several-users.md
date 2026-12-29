@@ -54,8 +54,16 @@ sudo "/Applications/macOS RDP Server.app/Contents/Resources/front-door.sh" on <k
 ```
 
 This copies the app, the keytab and the list to a folder that only root can read, starts the front door on port 3389,
-and starts the server in every account at login. In accounts that are logged in already, run `start.sh`. Run the
-command again after an update of the app or to change the list. `front-door.sh off` removes all of it.
+and starts the server in every account at login. In accounts that are logged in already, run `start.sh`.
+
+After an update of the app, or to change the list, run the copy of the script in that folder. Unlike the one in
+/Applications, only root could have changed it, and it takes only an app of the same developer team as before:
+
+```
+sudo bash "/Library/Application Support/macOS RDP Server/front-door/front-door.sh" on <keytab> <list of users>
+```
+
+An app without a developer certificate needs `ANY_TEAM=1` after `sudo`. `front-door.sh off` removes all of it.
 
 ## Limits
 
@@ -69,5 +77,9 @@ command again after an update of the app or to change the list. `front-door.sh o
   a desktop a display with the same UUID as the one on the screen. In a test the fingers landed on the desktop on the
   screen. Whether it works with different UUIDs is to be tested (`--virtual-display-serial` for the server on the
   screen, `MACRDP_TOUCH_OFF_SCREEN=1` for the other).
+- The server starts again when its desktop goes off the Mac's screen or comes back, to use the displays that it has
+  there. The client connects again.
+- One session at a time has the "Remote Audio" speaker and the microphone. The sound of a second one is captured
+  instead, which may include what other people's programs play.
 - Kerberos only, and no UDP.
 - It can't be used together with the managed setting `AllowedUser`, which allows one person.

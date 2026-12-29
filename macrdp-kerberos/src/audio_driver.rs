@@ -35,6 +35,8 @@ extern "C" {
 const SOUND: u32 = 0;
 const SHOW_SPEAKER: u32 = 1;
 const PLAYED: u32 = 2;
+/// `kIOReturnExclusiveAccess`: another session has the microphone or the speaker.
+pub const IN_USE: i32 = 0xE000_02C5_u32 as i32;
 /// The most that IOKit copies in one call.
 const MAX_CALL: usize = 4096;
 

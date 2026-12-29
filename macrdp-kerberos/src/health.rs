@@ -249,6 +249,13 @@ fn start_script(exe: &Path) -> Option<PathBuf> {
     script.is_file().then_some(script)
 }
 
+/// Whether [`start_app_again`] does something.
+pub fn can_start_app_again() -> bool {
+    // SAFETY: takes nothing and cannot fail.
+    let root = unsafe { libc::geteuid() } == 0;
+    !root && std::env::current_exe().is_ok_and(|exe| start_script(&exe).is_some())
+}
+
 /// The value of `--bind` in the server's arguments.
 fn bind_argument(args: impl IntoIterator<Item = String>) -> Option<String> {
     let mut args = args.into_iter();
@@ -266,9 +273,8 @@ fn bind_argument(args: impl IntoIterator<Item = String>) -> Option<String> {
 /// Run the app's start script, which waits for this process to end and then
 /// opens the app with the settings in use, on the same address. Not as root: that is the Mac's login window, where
 /// anyone could use the settings window that the script opens. launchd starts the server again there.
-fn start_app_again() {
-    // SAFETY: takes nothing and cannot fail.
-    if unsafe { libc::geteuid() } == 0 {
+pub fn start_app_again() {
+    if !can_start_app_again() {
         return;
     }
     use std::os::unix::process::CommandExt;
@@ -290,8 +296,8 @@ fn start_app_again() {
         .process_group(0)
         .spawn();
     match started {
-        Ok(_) => info!("health-check watchdog: starting the app again"),
-        Err(e) => error!("health-check watchdog: couldn't start the app again: {e}"),
+        Ok(_) => info!("starting the app again"),
+        Err(e) => error!("couldn't start the app again: {e}"),
     }
 }
 

@@ -17,12 +17,13 @@ public:
     virtual kern_return_t StartDevice(IOUserAudioObjectID device, IOUserAudioStartStopFlags flags) override LOCALONLY;
     virtual kern_return_t StopDevice(IOUserAudioObjectID device, IOUserAudioStartStopFlags flags) override LOCALONLY;
 
-    /// Sound from the server: stereo 16-bit frames.
-    void Write(const int16_t * samples, uint32_t frames) LOCALONLY;
-    /// The server is gone.
-    void Clear() LOCALONLY;
+    /// Sound from a connection of the server: stereo 16-bit frames. Several people's servers may be connected, and
+    /// only the first one that sends is heard: nobody's voice goes into another person's recording.
+    kern_return_t Write(const void * connection, const int16_t * samples, uint32_t frames) LOCALONLY;
+    /// This connection is gone.
+    void Clear(const void * connection) LOCALONLY;
 
-    /// One more, or one fewer, connection of the server that wants the speaker.
+    /// A connection of the server wants the speaker, which only one can have, or gives it back.
     kern_return_t AddSpeaker() LOCALONLY;
     void RemoveSpeaker() LOCALONLY;
     /// Up to `frames` stereo 16-bit frames that apps played on the speaker, at its volume. Returns how many.

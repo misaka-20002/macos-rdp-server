@@ -7,7 +7,7 @@ use ironrdp_rdpsnd::pdu::AudioFormat;
 use ironrdp_server::AudinSampleSink;
 use tracing::{info, warn};
 
-use crate::audio_driver::Connection;
+use crate::audio_driver::{Connection, IN_USE};
 
 /// Connects once the client has negotiated its microphone, and disconnects when
 /// the session ends.
@@ -15,6 +15,8 @@ use crate::audio_driver::Connection;
 pub struct DriverSink {
     connection: Option<Connection>,
     mono: bool,
+    /// Another session has the microphone, and the log says so.
+    in_use: bool,
 }
 
 impl AudinSampleSink for DriverSink {
@@ -36,9 +38,17 @@ impl AudinSampleSink for DriverSink {
         let Some(connection) = &self.connection else {
             return;
         };
-        if let Err(status) = connection.send(&stereo(data, self.mono)) {
-            warn!(status, "mic feed: the microphone driver stopped");
-            self.connection = None;
+        match connection.send(&stereo(data, self.mono)) {
+            Ok(()) => self.in_use = false,
+            Err(IN_USE) => {
+                if !std::mem::replace(&mut self.in_use, true) {
+                    warn!("mic feed: another session on this Mac has the microphone");
+                }
+            }
+            Err(status) => {
+                warn!(status, "mic feed: the microphone driver stopped");
+                self.connection = None;
+            }
         }
     }
 }

@@ -1,6 +1,7 @@
 // What the server calls (see src/audio_driver.rs). All sound is stereo 16-bit frames at 44.1 kHz.
 //   0, with up to 4096 bytes  sound for the microphone
 //   1                         show the speaker, until this connection closes
+//                             Both fail with kIOReturnExclusiveAccess while another connection has it.
 //   2, for up to 4096 bytes   sound that apps played on the speaker, none if there is no more
 #include <DriverKit/DriverKit.h>
 #include <DriverKit/OSCollections.h>
@@ -73,7 +74,7 @@ kern_return_t IMPL(MicrophoneClient, Start)
 kern_return_t IMPL(MicrophoneClient, Stop)
 {
     if (ivars->driver != nullptr && ivars->microphone) {
-        ivars->driver->Clear();
+        ivars->driver->Clear(this);
     }
     if (ivars->driver != nullptr && ivars->speaker) {
         ivars->driver->RemoveSpeaker();
@@ -96,9 +97,8 @@ kern_return_t MicrophoneClient::ExternalMethod(uint64_t selector, IOUserClientMe
             return kIOReturnBadArgument;
         }
         ivars->microphone = true;
-        ivars->driver->Write(static_cast<const int16_t *>(sound->getBytesNoCopy()),
-                             static_cast<uint32_t>(sound->getLength() / kFrame));
-        return kIOReturnSuccess;
+        return ivars->driver->Write(this, static_cast<const int16_t *>(sound->getBytesNoCopy()),
+                                    static_cast<uint32_t>(sound->getLength() / kFrame));
     }
     case 1: {
         kern_return_t result = ivars->speaker ? kIOReturnSuccess : ivars->driver->AddSpeaker();

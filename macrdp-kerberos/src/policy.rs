@@ -168,6 +168,8 @@ pub fn apply(policy: &Policy, lines: Vec<String>) -> Result<Vec<String>> {
 pub struct Started<'a> {
     pub arguments: &'a [String],
     pub kerberos: bool,
+    /// The front door logs people on, with the Kerberos settings of its own.
+    pub behind_front_door: bool,
     pub separate_password: bool,
     pub config_file: bool,
 }
@@ -200,9 +202,9 @@ pub fn check(policy: &Policy, started: &Started<'_>) -> Result<()> {
         }
         _ => {}
     }
-    // The Kerberos settings aren't passed with a password (start.sh).
+    // The Kerberos settings aren't passed with a password, or behind the front door (start.sh).
     let mut policy = policy.clone();
-    if !started.kerberos {
+    if !started.kerberos || started.behind_front_door {
         policy.retain(|key, _| !matches!(*key, "AllowedUser" | "OtherNames" | "DomainController"));
     }
     let sorted = |mut lines: Vec<String>| {
@@ -415,7 +417,8 @@ mod tests {
                 &policy.iter().cloned().collect(),
                 &Started {
                     arguments: &arguments,
-                    kerberos: all.contains("--kerberos-keytab"),
+                    kerberos: all.contains("--kerberos-keytab") || all.contains("--session-socket"),
+                    behind_front_door: all.contains("--session-socket"),
                     separate_password: all.contains("--separate-password"),
                     config_file: all.contains("--config"),
                 },
@@ -438,6 +441,11 @@ mod tests {
         let password = [("SignIn", text("password")), ("AllowedUser", text("a@B"))];
         assert!(started(&password, "--password-file /p --separate-password"));
         assert!(!started(&password, "--password-file /p"));
+
+        // Behind the front door, which has the Kerberos settings.
+        let company = [("SignIn", text("kerberos")), ("DomainController", text("dc.b")), ("OtherNames", text("mac"))];
+        assert!(started(&company, "--session-socket"));
+        assert!(!started(&company, "--kerberos-keytab /k"));
 
         let user = [("AllowedUser", text("a@B"))];
         assert!(started(&user, "--kerberos-keytab /k --kerberos-user=a@B"));

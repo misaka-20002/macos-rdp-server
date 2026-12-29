@@ -514,6 +514,10 @@ pub async fn run(bridge: Bridge) {
         if active.wait_for(|active| *active).await.is_err() {
             return;
         }
+        if !crate::console::on_console() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        }
         let (reports, incoming) = mpsc::unbounded_channel();
         let Some(key) = plug_in(reports) else {
             if !std::mem::replace(&mut warned, true) {
@@ -530,12 +534,20 @@ pub async fn run(bridge: Bridge) {
         tokio::select! {
             () = serve(bridge.clone(), incoming, |report| key.send(report)) => {}
             _ = active.wait_for(|active| !*active) => {}
+            // It belongs to this person, and macOS shows it to whoever is on the screen.
+            () = off_the_screen() => {}
         }
         tracing::info!("security key: removed from macOS");
     }
 }
 
 const RETRY: Duration = Duration::from_secs(30);
+
+async fn off_the_screen() {
+    while crate::console::on_console() {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
 
 #[cfg(test)]
 #[path = "tests.rs"]

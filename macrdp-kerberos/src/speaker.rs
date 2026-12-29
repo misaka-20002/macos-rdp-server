@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use tracing::{info, warn};
 
-use crate::audio_driver::Connection;
+use crate::audio_driver::{Connection, IN_USE};
 
 /// See `createSpeaker` in `MicrophoneDriver.cpp`.
 const UID: &str = "macrdp-speaker";
@@ -26,8 +26,17 @@ impl Speaker {
     /// Waits for Core Audio, which takes a moment to find the device.
     pub fn open() -> Option<Self> {
         let connection = Connection::open()?;
-        if let Err(status) = connection.show_speaker() {
-            if status == UNSUPPORTED {
+        // The session before this one may be giving it back right now.
+        let give_up = Instant::now() + Duration::from_secs(1);
+        let mut shown = connection.show_speaker();
+        while shown == Err(IN_USE) && Instant::now() < give_up {
+            std::thread::sleep(Duration::from_millis(50));
+            shown = connection.show_speaker();
+        }
+        if let Err(status) = shown {
+            if status == IN_USE {
+                warn!("speaker: another person's session on this Mac has it");
+            } else if status == UNSUPPORTED {
                 warn!("speaker: macOS still runs an older audio driver; restart this Mac");
             } else {
                 warn!(status, "speaker: the driver doesn't show it");

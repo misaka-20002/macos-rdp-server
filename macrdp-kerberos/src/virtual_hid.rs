@@ -148,7 +148,9 @@ mod macos {
 
             let set_report = RcBlock::new(
                 move |kind: u32, _id: u32, report: *const u8, length: isize| -> i32 {
-                    if kind == REPORT_TYPE_OUTPUT && !report.is_null() {
+                    // Off the screen it comes from another person's programs.
+                    let ours = off_screen || crate::console::on_console();
+                    if ours && kind == REPORT_TYPE_OUTPUT && !report.is_null() {
                         // SAFETY: macOS passes `length` readable bytes for the call.
                         received(unsafe {
                             std::slice::from_raw_parts(report, usize::try_from(length).unwrap_or(0))

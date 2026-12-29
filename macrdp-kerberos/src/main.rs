@@ -3878,6 +3878,7 @@ async fn async_main() -> Result<()> {
             arguments: &std::env::args().skip(1).collect::<Vec<_>>(),
             // The front door takes Kerberos logons only.
             kerberos: args.kerberos_keytab.is_some() || args.session_socket,
+            behind_front_door: args.session_socket,
             separate_password: args.separate_password,
             config_file: args.config.is_some() || std::env::args().any(|a| a.starts_with("--config")),
         },
@@ -3929,7 +3930,8 @@ async fn async_main() -> Result<()> {
         }
     }
 
-    if !console::on_console() {
+    let on_console = console::on_console();
+    if !on_console {
         use_own_display(&mut args);
     }
     if let Some(serial) = args.virtual_display_serial {
@@ -4094,6 +4096,8 @@ async fn async_main() -> Result<()> {
     let cleanup_shield = shielded_primary.clone();
     // Signal and idle permission restarts can race. Run the same cleanup
     // exactly once, before process::exit bypasses the display guards' Drop.
+    let start_again = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let start_again_after_cleanup = start_again.clone();
     let cleanup = move || {
         // While the screens are still black.
         control::lock_before_exit();
@@ -4127,6 +4131,9 @@ async fn async_main() -> Result<()> {
         // process::exit (below) skips Drop — so unmount any still-mounted ones
         // here, or a signal stop strands them pointing at the dead server.
         rdpdr::shutdown_cleanup();
+        if start_again_after_cleanup.load(std::sync::atomic::Ordering::Relaxed) {
+            health::start_app_again();
+        }
         std::process::exit(0);
     };
     let once = std::sync::Once::new();
@@ -4137,6 +4144,17 @@ async fn async_main() -> Result<()> {
         info!("shutdown signal received — exiting");
         on_signal();
     });
+    // Off the Mac's screen the session has other displays and other input (console.rs), and a virtual display made
+    // now would go to the person on the screen. A new process gets what fits; the client connects again by itself.
+    if health::can_start_app_again() {
+        let on_move = shutdown.clone();
+        tokio::spawn(async move {
+            console::moved(on_console).await;
+            warn!(on_console = !on_console, "this desktop moved on or off the Mac's screen: starting again for it");
+            start_again.store(true, std::sync::atomic::Ordering::Relaxed);
+            on_move();
+        });
+    }
 
     // Credentials first (#266): read and check the password BEFORE any setup
     // with side effects (sleep blocker, virtual display, helper processes), so a

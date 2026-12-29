@@ -173,7 +173,7 @@ impl<F: Fn(&str) -> Result<Destination>> FrontDoor<F> {
         self.guard(|guard| guard.on_accept(peer)).unwrap_or(true)
     }
 
-    async fn log_on<S>(&self, stream: S) -> Result<(AdmittedClient<S>, String), ServerError>
+    async fn log_on<S>(&self, stream: S, peer: SocketAddr) -> Result<(AdmittedClient<S>, String), ServerError>
     where
         S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
     {
@@ -181,9 +181,12 @@ impl<F: Fn(&str) -> Result<Destination>> FrontDoor<F> {
             .and_then(|text| Users::parse(std::str::from_utf8(&text)?))
             .map_err(|e| ServerError::reason("list of users", format!("{e:#}")))?;
         let (auth, account) = auth_for(&self.config, users);
+        let verdict = |accepted: bool, reason: Option<&str>| {
+            self.guard(|guard| guard.on_authenticated_from(Some(peer), accepted, reason));
+        };
         let admitted = tokio::time::timeout(
             LOGON_TIMEOUT,
-            admit_client(stream, &self.tls, self.public_key.clone(), auth),
+            admit_client(stream, &self.tls, self.public_key.clone(), auth, verdict),
         )
         .await
         .map_err(|_| ServerError::reason("logon", "took too long"))??;
@@ -200,10 +203,9 @@ impl<F: Fn(&str) -> Result<Destination>> FrontDoor<F> {
         S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
     {
         let started = Instant::now();
-        let logon = self.log_on(stream).await;
+        let logon = self.log_on(stream, peer).await;
         drop(logging_on);
         let reason = logon.as_ref().err().map(|e| chain(e));
-        self.guard(|guard| guard.on_authenticated_from(Some(peer), logon.is_ok(), reason.as_deref()));
         let (mut client, account) = match logon {
             Ok(logon) => logon,
             Err(error) => {
@@ -327,6 +329,7 @@ pub async fn serve_for_test<S>(
     public_key: Vec<u8>,
     users: PathBuf,
     (uid, socket): (u32, PathBuf),
+    guard: Option<Box<dyn ConnectionHandler>>,
 ) where
     S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
 {
@@ -334,7 +337,7 @@ pub async fn serve_for_test<S>(
         assert_eq!(account, "alice-mac");
         Ok(Destination { uid, socket: socket.clone() })
     };
-    let door = FrontDoor { config, tls, public_key, users, destination, guard: Mutex::new(None) };
+    let door = FrontDoor { config, tls, public_key, users, destination, guard: Mutex::new(guard) };
     door.serve(stream, ([192, 0, 2, 7], 50123).into(), ([192, 0, 2, 1], 3389).into(), ()).await;
 }
 

@@ -127,6 +127,11 @@ impl ExtraDisplays {
     /// Makes the extra displays match `layout`'s non-primary monitors, then
     /// arranges all the session's displays as the client's monitors are.
     pub fn sync(&mut self, layout: &Layout, primary: &mut VirtualDisplay) -> Result<()> {
+        // They would go to the desktop on the screen. The server is about to start again (console::moved).
+        anyhow::ensure!(
+            crate::console::on_console(),
+            "this desktop isn't on the Mac's screen any more"
+        );
         let (scales, origins) = arrangement(layout, &self.policy);
         let wanted = others(layout, &scales);
         if self.displays.len() > wanted.len() {

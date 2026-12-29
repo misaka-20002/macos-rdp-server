@@ -20,6 +20,38 @@ pub fn switch_to_login_window() -> bool {
     false
 }
 
+/// Waits until this session has been on the Mac's screen, or off it, for some seconds while it was the other way
+/// round before (`before`). Someone passing through the login window doesn't count.
+pub async fn moved(before: bool) {
+    wait_for_move(before, on_console).await;
+}
+
+async fn wait_for_move(before: bool, on_console: impl Fn() -> bool) {
+    const SECONDS: u32 = 3;
+    let mut seen = 0;
+    while seen < SECONDS {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        seen = if on_console() == before { 0 } else { seen + 1 };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    /// Off for two seconds, back, then off for good.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_move_that_lasts_counts() {
+        let asked = Cell::new(0);
+        super::wait_for_move(true, || {
+            asked.set(asked.get() + 1);
+            !(matches!(asked.get(), 2 | 3) || asked.get() >= 6)
+        })
+        .await;
+        assert_eq!(asked.get(), 8);
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
     use std::sync::Mutex;

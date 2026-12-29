@@ -28,6 +28,9 @@ pub struct AdmittedClient<S> {
 
 /// Logs a client on over `stream`. Only tickets that `auth` accepts do.
 ///
+/// `verdict` is told whether CredSSP accepted the client, with the reason if not. It isn't called for a connection that
+/// ends before there is a verdict: a port scan, a client whose user is asked about the certificate, one without CredSSP.
+///
 /// `public_key` is the `subjectPublicKey` of the certificate in `tls`.
 /// There is no time limit, so the caller has to set one.
 pub async fn admit_client<S>(
@@ -35,6 +38,7 @@ pub async fn admit_client<S>(
     tls: &TlsAcceptor,
     public_key: Vec<u8>,
     auth: KerberosAuth,
+    verdict: impl FnOnce(bool, Option<&str>),
 ) -> ServerResult<AdmittedClient<S>>
 where
     S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
@@ -72,7 +76,7 @@ where
         .map_err(|e| ServerError::io("TLS handshake", e))?;
     let mut framed = TokioFramed::new(stream);
     acceptor.mark_security_upgrade_as_done();
-    ironrdp_acceptor::accept_credssp(
+    let result = ironrdp_acceptor::accept_credssp(
         &mut framed,
         &mut acceptor,
         &mut ironrdp_tokio::reqwest::ReqwestNetworkClient::new(),
@@ -80,8 +84,13 @@ where
         public_key,
         Some(auth),
     )
-    .await
-    .map_err_kind("accept_credssp", ServerErrorKind::Connector)?;
+    .await;
+    match &result {
+        Ok(()) => verdict(true, None),
+        Err(error) if ironrdp_acceptor::client_left_credssp(error) => {}
+        Err(error) => verdict(false, Some(&error.to_string())),
+    }
+    result.map_err_kind("accept_credssp", ServerErrorKind::Connector)?;
 
     let (stream, leftover) = framed.into_inner();
     let mut replay = request.to_vec();

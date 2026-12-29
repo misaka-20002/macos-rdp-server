@@ -3171,6 +3171,7 @@ async fn kerberos_logon_with(user: &str, credssp: bool, kerberos: bool, remote_g
                     front_door_key,
                     users,
                     (uid, socket),
+                    None,
                 );
                 tokio::select! {
                     _ = server.serve(&mut source) => panic!("the server ended"),
@@ -3208,6 +3209,87 @@ async fn the_front_door_refuses_everyone_else() {
         let error = kerberos_logon_with(user, credssp, kerberos, false, route).await.unwrap_err();
         assert!(!error.to_string().contains("does not end"), "{user} {credssp} {kerberos}: {error:#}");
     }
+}
+
+/// What the login lockout is told about clients that end their logon in different places.
+#[tokio::test]
+async fn the_front_door_counts_only_refused_logons() -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    struct Verdicts(std::sync::mpsc::Sender<bool>);
+    impl ironrdp_server::ConnectionHandler for Verdicts {
+        fn on_authenticated_from(&mut self, _: Option<SocketAddr>, success: bool, _: Option<&str>) {
+            let _ = self.0.send(success);
+        }
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+    enum Until {
+        Connected,
+        Negotiated,
+        Encrypted,
+        /// Sent something that CredSSP doesn't accept.
+        Refused,
+    }
+
+    init_tracing();
+    let dir = std::env::temp_dir().join(format!("macrdp-fd-count-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let users = dir.join("users");
+    std::fs::write(&users, "alice@EXAMPLE.COM = alice-mac\n")?;
+    std::fs::set_permissions(&users, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    let mut counted = Vec::new();
+    for until in [Until::Connected, Until::Negotiated, Until::Encrypted, Until::Refused] {
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let (sender, verdicts) = std::sync::mpsc::channel();
+        let door = crate::front_door::serve_for_test(
+            server,
+            crate::kerberos::test_config("localhost", "EXAMPLE.COM", &[1; 32], "tcp://127.0.0.1:1")?,
+            server_tls_acceptor(),
+            vec![0; 32],
+            users.clone(),
+            (0, dir.join("none")),
+            Some(Box::new(Verdicts(sender))),
+        );
+        let client = async move {
+            if until == Until::Connected {
+                return anyhow::Ok(());
+            }
+            // An X.224 Connection Request for CredSSP.
+            client.write_all(&[3, 0, 0, 19, 14, 0xE0, 0, 0, 0, 0, 0, 1, 0, 8, 0, 3, 0, 0, 0]).await?;
+            client.read_exact(&mut [0; 19]).await?;
+            if until == Until::Negotiated {
+                return Ok(());
+            }
+            let tls = rustls::ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(NoCertVerify))
+                .with_no_client_auth();
+            let mut client = TlsConnector::from(Arc::new(tls))
+                .connect(rustls::pki_types::ServerName::try_from("localhost")?.to_owned(), client)
+                .await?;
+            if until == Until::Refused {
+                // TSRequest version 6 with an NTLM NEGOTIATE message that ends too early.
+                client
+                    .write_all(b"\x30\x17\xa0\x03\x02\x01\x06\xa1\x10\x30\x0e\x30\x0c\xa0\x0a\x04\x08NTLMSSP\0")
+                    .await?;
+            }
+            client.shutdown().await?;
+            let _ = client.read_to_end(&mut Vec::new()).await;
+            Ok(())
+        };
+        let ((), client) = tokio::join!(door, client);
+        client.with_context(|| format!("{until:?}"))?;
+        counted.push((until, verdicts.try_iter().collect::<Vec<_>>()));
+    }
+    std::fs::remove_dir_all(&dir)?;
+    let expected = [
+        (Until::Connected, vec![]),
+        (Until::Negotiated, vec![]),
+        (Until::Encrypted, vec![]),
+        (Until::Refused, vec![false]),
+    ];
+    assert_eq!(counted, expected);
+    Ok(())
 }
 
 #[tokio::test]

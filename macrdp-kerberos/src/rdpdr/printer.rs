@@ -9,15 +9,16 @@
 //! for the printer. macOS prints PDF, and each page of it becomes a picture in an XPS document.
 
 use std::process::Command;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context as _, Result};
 use ironrdp_rdpdr::pdu::epc::PrinterAnnounce;
 use ironrdp_server::RdpdrHandle;
-use tokio::io::AsyncReadExt as _;
+use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
+use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use crate::command::run_with_timeout;
@@ -26,6 +27,10 @@ const PREFIX: &str = "macrdp_";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 /// The biggest job in the queue's format.
 const MAX_JOB: u64 = 512 * 1024 * 1024;
+/// How long a job may pause. The Mac connects first and then makes the pages, which can take a while.
+const MAX_PAUSE: Duration = Duration::from_secs(300);
+/// Connections at the same time. The Mac prints one job after another, so more than one isn't from its queue.
+const MAX_CONNECTIONS: usize = 16;
 
 /// What the client's printer takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,7 +74,8 @@ fn ppd(format: Format, paper: &str) -> String {
     let mut ppd = include_str!("printer.ppd").replace(
         "@FORMAT@",
         match format {
-            Format::Xps | Format::Pdf => "application/pdf application/pdf",
+            // Not from "application/pdf", which is the document before copies and pages per sheet are applied.
+            Format::Xps | Format::Pdf => "application/vnd.cups-pdf application/pdf",
             Format::PostScript => "application/vnd.cups-postscript application/postscript",
         },
     );
@@ -173,7 +179,22 @@ async fn open(queue: &str, title: &str, format: Format, default: bool) -> Result
     Ok(listener)
 }
 
-/// Prints the jobs one after another. A job waits in the Mac's queue meanwhile.
+/// Reads a whole job. An error if it stops coming.
+async fn read_job(from: &mut (impl AsyncRead + Unpin), max_pause: Duration) -> Result<Vec<u8>> {
+    let mut job = Vec::new();
+    loop {
+        let read = tokio::time::timeout(max_pause, from.read_buf(&mut job)).await;
+        if read.map_err(|_| anyhow!("the job stopped coming"))?? == 0 {
+            return Ok(job);
+        }
+        if job.len() as u64 > MAX_JOB {
+            bail!("the job is too big");
+        }
+    }
+}
+
+/// Prints the jobs one after another. A job waits in the Mac's queue meanwhile. Other programs on the Mac can connect
+/// too, and one that sends nothing doesn't hold up the others.
 async fn serve(
     listener: &TcpListener,
     handle: &RdpdrHandle,
@@ -185,33 +206,41 @@ async fn serve(
             return e;
         }
     }
+    let sending = Arc::new(tokio::sync::Mutex::new(()));
+    // Ends with this function.
+    let mut jobs = JoinSet::new();
     loop {
         let (mut stream, _) = match listener.accept().await {
             Ok(accepted) => accepted,
             Err(e) => return e.into(),
         };
-        let printed = async {
-            let mut job = Vec::new();
-            (&mut stream).take(MAX_JOB + 1).read_to_end(&mut job).await?;
-            if job.len() as u64 > MAX_JOB {
-                bail!("the job is too big");
-            }
-            if job.is_empty() {
-                debug!(device_id, "printer: an empty job");
-                return Ok(());
-            }
-            if format == Format::Xps {
-                job = tokio::task::spawn_blocking(move || super::pdf::to_xps(&job)).await??;
-            }
-            info!(device_id, bytes = job.len(), "printer: sending a job to the client");
-            handle.print(device_id, &job).await?;
-            info!(device_id, "printer: the client has the job");
-            Ok(())
-        };
-        if let Err(e) = printed.await {
-            warn!(device_id, error = %e, "printer: a job wasn't printed");
+        while jobs.try_join_next().is_some() {}
+        if jobs.len() >= MAX_CONNECTIONS {
+            warn!(device_id, "printer: too many connections; closed one");
+            continue;
         }
-        // The stream closes only now, so the job shows as printing until then.
+        let (handle, sending) = (handle.clone(), Arc::clone(&sending));
+        jobs.spawn(async move {
+            let printed = async {
+                let mut job = read_job(&mut stream, MAX_PAUSE).await?;
+                if job.is_empty() {
+                    debug!(device_id, "printer: an empty job");
+                    return Ok(());
+                }
+                if format == Format::Xps {
+                    job = tokio::task::spawn_blocking(move || super::pdf::to_xps(&job)).await??;
+                }
+                let _one_at_a_time = sending.lock().await;
+                info!(device_id, bytes = job.len(), "printer: sending a job to the client");
+                handle.print(device_id, &job).await?;
+                info!(device_id, "printer: the client has the job");
+                Ok(())
+            };
+            if let Err(e) = printed.await {
+                warn!(device_id, error = %e, "printer: a job wasn't printed");
+            }
+            // The stream closes only now, so the job shows as printing until then.
+        });
     }
 }
 
@@ -305,6 +334,8 @@ fn stale<'a>(queues: &'a str, is_alive: &dyn Fn(i32) -> bool) -> Vec<&'a str> {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::AsyncWriteExt as _;
+
     use super::*;
 
     fn announced(flags: u32, driver: &str, name: &str) -> PrinterAnnounce {
@@ -322,6 +353,22 @@ mod tests {
         assert_eq!(format(0, "Microsoft Print to PDF"), Some(Format::Pdf));
         assert_eq!(format(4, "MS Publisher Imagesetter"), Some(Format::PostScript));
         assert_eq!(format(0, "HP LaserJet"), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_job_that_stops_coming_is_given_up() {
+        let (mut mac, mut port) = tokio::io::duplex(64);
+        let writer = async {
+            mac.write_all(b"%PDF").await.unwrap();
+            tokio::time::sleep(Duration::from_secs(200)).await;
+            mac.write_all(b"-1.7").await.unwrap();
+            mac
+        };
+        let (mac, first) = tokio::join!(writer, tokio::time::timeout(Duration::from_secs(250), read_job(&mut port, MAX_PAUSE)));
+        assert!(first.is_err(), "still reading");
+        assert!(read_job(&mut port, MAX_PAUSE).await.unwrap_err().to_string().contains("stopped"));
+        drop(mac);
+        assert!(read_job(&mut port, MAX_PAUSE).await.unwrap().is_empty());
     }
 
     #[test]

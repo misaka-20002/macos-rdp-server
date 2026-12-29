@@ -143,6 +143,28 @@ where
     .await
 }
 
+/// (macrdp 39) CredSSP was waiting for the client's next message, and it didn't come.
+#[derive(Debug)]
+struct ClientLeft(std::io::Error);
+
+impl core::fmt::Display for ClientLeft {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl core::error::Error for ClientLeft {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
+/// (macrdp 39) Whether `error`, from [`accept_credssp`], means that the client left before it was accepted or refused.
+/// A client that sent a wrong password doesn't get out of the refusal by leaving: that is known before it can.
+pub fn client_left_credssp(error: &ConnectorError) -> bool {
+    core::error::Error::source(error).is_some_and(|source| source.is::<ClientLeft>())
+}
+
 /// Runs CredSSP and invokes `credentials_handler` before HYBRID_EX reports success.
 ///
 /// Plain HYBRID defers credential handling to [`accept_finalize_with`] after channel joins.
@@ -468,7 +490,7 @@ where
     )
     .await;
 
-    let result = match result {
+    let denied = match result {
         Ok(()) if protocol.intersects(nego::SecurityProtocol::HYBRID_EX) => match credentials_handler
             .handle_credentials(acceptor.received_credentials().cloned())
             .await
@@ -483,9 +505,9 @@ where
     };
 
     if protocol.intersects(nego::SecurityProtocol::HYBRID_EX) {
-        trace!(?result, "HYBRID_EX");
+        trace!(result = ?denied, "HYBRID_EX");
 
-        let result = if result.is_ok() {
+        let result = if denied.is_ok() {
             EarlyUserAuthResult::Success
         } else {
             EarlyUserAuthResult::AccessDenied
@@ -496,13 +518,16 @@ where
             .to_buffer(&mut buf)
             .map_err(|e| ironrdp_connector::custom_err!("to_buffer", e))?;
         let response = &buf[..result.buffer_len()];
-        framed
+        let written = framed
             .write_all(response)
             .await
-            .map_err(|e| ironrdp_connector::custom_err!("write all", e))?;
+            .map_err(|e| ironrdp_connector::custom_err!("write all", e));
+        // (macrdp 39) Why the logon failed says more than that the client isn't there to be told.
+        denied?;
+        written?;
+    } else {
+        denied?;
     }
-
-    result?;
 
     acceptor.mark_credssp_as_done();
 
@@ -584,7 +609,7 @@ where
             let pdu = framed
                 .read_by_hint(next_pdu_hint)
                 .await
-                .map_err(|e| ironrdp_connector::custom_err!("read frame by hint", e))?;
+                .map_err(|e| ironrdp_connector::custom_err!("read frame by hint", ClientLeft(e)))?;
 
             trace!(length = pdu.len(), "PDU received");
 

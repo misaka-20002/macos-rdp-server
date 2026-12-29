@@ -34,8 +34,9 @@ struct MicrophoneDriver_IVars {
     IOLock * lock; // guards the feeds
     MicrophoneFeed * feed;
     SpeakerFeed * played;
-    IOLock * usersLock; // guards `speakerUsers`, and the speaker coming and going
-    uint32_t speakerUsers;
+    const void * speaking; // the connection that feeds the microphone; guarded by `lock`
+    IOLock * usersLock;    // guards `speakerUsed`, and the speaker coming and going
+    bool speakerUsed;
     double ticksPerPeriod;
 };
 
@@ -323,16 +324,27 @@ void IMPL(MicrophoneDriver, Tick)
     stamp(device, ivars->ticksPerPeriod);
 }
 
-void MicrophoneDriver::Write(const int16_t * samples, uint32_t frames)
+kern_return_t MicrophoneDriver::Write(const void * connection, const int16_t * samples, uint32_t frames)
 {
+    kern_return_t result = kIOReturnExclusiveAccess;
     IOLockLock(ivars->lock);
-    ivars->feed->write(samples, frames);
+    if (ivars->speaking == nullptr || ivars->speaking == connection) {
+        ivars->speaking = connection;
+        ivars->feed->write(samples, frames);
+        result = kIOReturnSuccess;
+    }
     IOLockUnlock(ivars->lock);
+    return result;
 }
 
-void MicrophoneDriver::Clear()
+void MicrophoneDriver::Clear(const void * connection)
 {
     IOLockLock(ivars->lock);
+    if (ivars->speaking != connection) {
+        IOLockUnlock(ivars->lock);
+        return;
+    }
+    ivars->speaking = nullptr;
     ivars->feed->clear();
     if (ivars->microphone.ring != nullptr) {
         memset(ivars->microphone.ring, 0, kPeriod * kFrameSize);
@@ -348,19 +360,17 @@ static void devicesChanged(MicrophoneDriver * driver)
 
 kern_return_t MicrophoneDriver::AddSpeaker()
 {
-    kern_return_t result = kIOReturnSuccess;
+    kern_return_t result = kIOReturnExclusiveAccess;
     IOLockLock(ivars->usersLock);
-    if (ivars->speakerUsers == 0) {
+    if (!ivars->speakerUsed) {
         IOLockLock(ivars->lock);
         ivars->played->clear();
         IOLockUnlock(ivars->lock);
         result = AddObject(ivars->speaker.device.get());
         if (result == kIOReturnSuccess) {
+            ivars->speakerUsed = true;
             devicesChanged(this);
         }
-    }
-    if (result == kIOReturnSuccess) {
-        ivars->speakerUsers++;
     }
     IOLockUnlock(ivars->usersLock);
     return result;
@@ -369,7 +379,8 @@ kern_return_t MicrophoneDriver::AddSpeaker()
 void MicrophoneDriver::RemoveSpeaker()
 {
     IOLockLock(ivars->usersLock);
-    if (ivars->speakerUsers > 0 && --ivars->speakerUsers == 0) {
+    if (ivars->speakerUsed) {
+        ivars->speakerUsed = false;
         RemoveObject(ivars->speaker.device.get());
         GetWorkQueue()->DispatchSync(^{
             ivars->speaker.timer->SetEnable(false);
