@@ -209,12 +209,27 @@ pub fn stable_serial(uid: u32) -> u32 {
     0x0010_0000 | (uid & 0x000F_FFFF)
 }
 
+/// `--virtual-display-serial`, or 0: tried instead of the stable serial.
+static CHOSEN_SERIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn choose_serial(serial: u32) {
+    CHOSEN_SERIAL.store(serial, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn first_serial(uid: u32) -> u32 {
+    match CHOSEN_SERIAL.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => stable_serial(uid),
+        serial => serial,
+    }
+}
+
 /// The main virtual display's serial: the one it was created with, else (before it
 /// exists) the stable one this process will try first.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn display_serial() -> u32 {
     match DISPLAY_SERIAL.load(std::sync::atomic::Ordering::Relaxed) {
-        0 => stable_serial(unsafe { libc::getuid() }),
+        0 => first_serial(unsafe { libc::getuid() }),
         serial => serial,
     }
 }
@@ -225,7 +240,7 @@ pub fn display_serial() -> u32 {
 /// serial).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn serial_candidates(uid: u32, pid: u32) -> [u32; 2] {
-    [stable_serial(uid), pid]
+    [first_serial(uid), pid]
 }
 
 /// One online display, as the virtual display lookup sees it.

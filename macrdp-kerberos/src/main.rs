@@ -416,6 +416,11 @@ struct Args {
     #[arg(long)]
     virtual_display: bool,
 
+    /// The virtual display's serial number, for tests. macOS makes the display's UUID from it, and
+    /// gives a desktop that isn't on the Mac's screen a display with the UUID of the one there.
+    #[arg(long, hide = true, value_parser = clap::value_parser!(u32).range(100_000..0x0100_0000))]
+    virtual_display_serial: Option<u32>,
+
     /// EXPERIMENTAL, IN PROGRESS: serve one remote monitor per client monitor
     /// (mstsc "Use all my monitors"). The virtual display serves the client's
     /// primary monitor and macrdp adds one virtual display per other monitor,
@@ -3924,6 +3929,9 @@ async fn async_main() -> Result<()> {
 
     if !console::on_console() {
         use_own_display(&mut args);
+    }
+    if let Some(serial) = args.virtual_display_serial {
+        virtual_display::choose_serial(serial);
     }
     if args.multi_monitor {
         let conflict = if !args.virtual_display {

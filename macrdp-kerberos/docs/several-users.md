@@ -46,6 +46,7 @@ command again after an update of the app or to change the list. `front-door.sh o
   macOS gives that to the desktop on the screen.
 - Touch acts as the mouse there. A virtual touch screen is tied to a display by the display's UUID, and macOS gave such
   a desktop a display with the same UUID as the one on the screen. In a test the fingers landed on the desktop on the
-  screen.
+  screen. Whether it works with different UUIDs is to be tested (`--virtual-display-serial` for the server on the
+  screen, `MACRDP_TOUCH_OFF_SCREEN=1` for the other).
 - Kerberos only, and no UDP.
 - It can't be used together with the managed setting `AllowedUser`, which allows one person.
