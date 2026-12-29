@@ -1,0 +1,45 @@
+[package]
+name = "connection"
+description = "Holds the clients' RDP connections and shows them a page or a desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+clap = { version = "4", features = ["derive"] }
+ironrdp-acceptor = "0.12"
+ironrdp-dvc = "0.10"
+ironrdp-egfx = "0.5"
+ironrdp-pdu = "0.11"
+ironrdp-server = { version = "0.14", features = ["egfx"] }
+ironrdp-svc = "0.10"
+libc = "0.2"
+link = { path = "../link" }
+picky-krb = "0.13"
+rcgen = "0.13"
+rustls = "0.23"
+rustls-pemfile = "2"
+serde_json = "1"
+sspi = { version = "0.24", features = ["dns_resolver"] }
+time = "0.3"
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
+tokio-rustls = "0.26"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+x509-cert = { version = "0.2", default-features = false, features = ["std"] }
+zeroize = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+core-graphics = { version = "0.24", features = ["highsierra"] }
+foreign-types = "0.5"
+
+[dev-dependencies]
+ironrdp = { version = "0.17", features = ["session", "graphics"] }
+ironrdp-connector = "0.12"
+ironrdp-core = "0.3"
+ironrdp-tokio = { version = "0.12", features = ["reqwest"] }
+tokio = { version = "1", features = ["test-util"] }

@@ -1,0 +1,108 @@
+//! What the connection service and the session agents say to each other, over a private Unix socket. Nothing here is
+//! about RDP: an agent doesn't know what kind of client looks at its desktop.
+//!
+//! A message is two lengths, a JSON value, and bytes that belong to it, such as an encoded picture.
+
+use std::io;
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+
+/// Both sides have to have the same.
+pub const VERSION: u32 = 1;
+
+const MAX_VALUE: usize = 64 * 1024;
+const MAX_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Button {
+    Left,
+    Right,
+    Middle,
+}
+
+/// From the connection service to an agent.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ToAgent {
+    /// Send the desktop from now on, `size` pixels large, or as large as it is. `show` is new each time.
+    Show { show: u32, size: Option<(u16, u16)> },
+    /// Send nothing more. Keys that are still down are let go.
+    Hide,
+    /// The client is gone: hide and lock the desktop.
+    Lock,
+    /// The client has one more of the pictures. See [`IN_FLIGHT`].
+    Seen,
+    /// A key by its PC scan code.
+    Key { code: u8, extended: bool, down: bool },
+    /// A UTF-16 unit, from a client's on-screen keyboard.
+    Unicode { unit: u16, down: bool },
+    /// Positions are pixels of the pictures.
+    Move { x: u16, y: u16 },
+    Click { x: u16, y: u16, button: Button, down: bool },
+    /// 120 is one notch. Up and right are positive.
+    Wheel { x: i16, y: i16 },
+}
+
+/// How many pictures an agent sends before the client has seen the first of them.
+pub const IN_FLIGHT: usize = 3;
+
+/// From an agent to the connection service.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum FromAgent {
+    /// The first message.
+    Hello { version: u32, account: String },
+    /// A picture in H.264 (Annex B) comes with this. The first one of each `show` is a key frame.
+    Picture { show: u32, width: u16, height: u16, key: bool },
+    /// The desktop can't be shown.
+    Failed { show: u32, reason: String },
+}
+
+pub async fn write<T: Serialize>(to: &mut (impl AsyncWrite + Unpin), value: &T, bytes: &[u8]) -> io::Result<()> {
+    let value = serde_json::to_vec(value)?;
+    let length = |len: usize| u32::try_from(len).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput));
+    let mut head = Vec::with_capacity(8 + value.len());
+    head.extend(length(value.len())?.to_be_bytes());
+    head.extend(length(bytes.len())?.to_be_bytes());
+    head.extend(value);
+    to.write_all(&head).await?;
+    to.write_all(bytes).await
+}
+
+/// Not cancel safe.
+pub async fn read<T: DeserializeOwned>(from: &mut (impl AsyncRead + Unpin)) -> io::Result<(T, Vec<u8>)> {
+    let value = from.read_u32().await? as usize;
+    let bytes = from.read_u32().await? as usize;
+    if value > MAX_VALUE || bytes > MAX_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "the message is too large"));
+    }
+    let mut buffer = vec![0; value];
+    from.read_exact(&mut buffer).await?;
+    let value = serde_json::from_slice(&buffer)?;
+    buffer.resize(bytes, 0);
+    from.read_exact(&mut buffer).await?;
+    Ok((value, buffer))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn messages_arrive_as_they_were_sent() {
+        let picture = FromAgent::Picture { show: 7, width: 1920, height: 1080, key: true };
+        let mut wire = Vec::new();
+        write(&mut wire, &picture, &[1, 2, 3]).await.unwrap();
+        write(&mut wire, &ToAgent::Hide, &[]).await.unwrap();
+        let mut from = wire.as_slice();
+        assert_eq!(read::<FromAgent>(&mut from).await.unwrap(), (picture, vec![1, 2, 3]));
+        assert_eq!(read::<ToAgent>(&mut from).await.unwrap(), (ToAgent::Hide, vec![]));
+        assert_eq!(read::<ToAgent>(&mut from).await.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn a_message_that_is_too_large_is_refused_before_it_is_read() {
+        let wire = [0xFF; 8];
+        assert_eq!(read::<ToAgent>(&mut wire.as_slice()).await.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+}

@@ -1,0 +1,20 @@
+[package]
+name = "agent"
+description = "Shows the desktop of one login session to the connection service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+libc = "0.2"
+link = { path = "../link" }
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+core-graphics = { version = "0.24", features = ["highsierra"] }
+screencapturekit = { version = "2.1", features = ["async"] }

@@ -1,0 +1,46 @@
+# The server for several people, see ../docs/main-service-design.zh.md. A trial so far: picture, keyboard and mouse.
+[workspace]
+resolver = "2"
+members = ["link", "connection", "agent"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# As in ../macrdp-kerberos/Cargo.toml.
+[patch.crates-io]
+# Kerberos-only CredSSP acceptor, see set_kerberos_auth.
+sspi = { path = "../sspi-kerberos" }
+ironrdp-server         = { path = "../ironrdp-kerberos/crates/ironrdp-server" }
+ironrdp-acceptor       = { path = "../ironrdp-kerberos/crates/ironrdp-acceptor" }
+ironrdp-rdpdr          = { path = "../ironrdp-kerberos/crates/ironrdp-rdpdr" }
+ironrdp-dvc            = { path = "../ironrdp-kerberos/crates/ironrdp-dvc" }
+ironrdp-rdpeusb        = { path = "../ironrdp-kerberos/crates/ironrdp-rdpeusb" }
+ironrdp-str            = { path = "../ironrdp-kerberos/crates/ironrdp-str" }
+ironrdp-error          = { path = "../ironrdp-kerberos/crates/ironrdp-error" }
+ironrdp                = { path = "../ironrdp-kerberos/crates/ironrdp" }
+ironrdp-ainput         = { path = "../ironrdp-kerberos/crates/ironrdp-ainput" }
+ironrdp-async          = { path = "../ironrdp-kerberos/crates/ironrdp-async" }
+ironrdp-cliprdr        = { path = "../ironrdp-kerberos/crates/ironrdp-cliprdr" }
+ironrdp-connector      = { path = "../ironrdp-kerberos/crates/ironrdp-connector" }
+ironrdp-core           = { path = "../ironrdp-kerberos/crates/ironrdp-core" }
+ironrdp-displaycontrol = { path = "../ironrdp-kerberos/crates/ironrdp-displaycontrol" }
+ironrdp-egfx           = { path = "../ironrdp-kerberos/crates/ironrdp-egfx" }
+ironrdp-graphics       = { path = "../ironrdp-kerberos/crates/ironrdp-graphics" }
+ironrdp-pdu            = { path = "../ironrdp-kerberos/crates/ironrdp-pdu" }
+ironrdp-rdpsnd         = { path = "../ironrdp-kerberos/crates/ironrdp-rdpsnd" }
+ironrdp-svc            = { path = "../ironrdp-kerberos/crates/ironrdp-svc" }
+ironrdp-tokio          = { path = "../ironrdp-kerberos/crates/ironrdp-tokio" }
+ironrdp-echo           = { path = "../ironrdp-kerberos/crates/ironrdp-echo" }
+ironrdp-rdpeai         = { path = "../ironrdp-kerberos/crates/ironrdp-rdpeai" }
+ironrdp-rdpei          = { path = "../ironrdp-kerberos/crates/ironrdp-rdpei" }
+ironrdp-rdpemt         = { path = "../ironrdp-kerberos/crates/ironrdp-rdpemt" }
+ironrdp-rdpeudp        = { path = "../ironrdp-kerberos/crates/ironrdp-rdpeudp" }
+ironrdp-tls            = { path = "../ironrdp-kerberos/crates/ironrdp-tls" }
+ironrdp-usb            = { path = "../ironrdp-kerberos/crates/ironrdp-usb" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
