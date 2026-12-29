@@ -9,7 +9,10 @@ cd "$(dirname "$0")"
 OUT="$PWD/target/trial" APP="$PWD/target/trial/Session Agent.app"
 # The installed app's, so that its permissions for Screen Recording and Accessibility count.
 ID=io.github.misaka-20002.macos-rdp-server
-LABEL=$ID.trial SOCKET="$HOME/Library/Caches/$ID.trial.sock" LOGS="$HOME/Library/Logs"
+LABEL=$ID.trial
+# Started by launchd, it would wait for a permission to read the folder Downloads, if the project is there.
+RUN="$HOME/Library/Caches/$ID.trial-connection"
+SOCKET="$HOME/Library/Caches/$ID.trial.sock" LOGS="$HOME/Library/Logs"
 SETTINGS="$HOME/Library/Application Support/macOS RDP Server"
 
 build() {
@@ -52,6 +55,7 @@ stop() {
     # Without the service, the agent locks the desktop if it was shown. It gets a moment for that.
     sleep 1
     pkill -U "$(id -u)" -xf "$APP/Contents/MacOS/agent $SOCKET" || true
+    rm -f "$RUN"
 }
 
 start() {
@@ -63,9 +67,10 @@ start() {
     [ -z "$names" ] || arguments+=(--names "$names")
     [ -z "$kdc" ] || arguments+=(--kdc "$kdc")
     stop
+    cp "$OUT/connection" "$RUN"
     # By "open", so that macOS asks about the app's permissions and not about those of the terminal.
     open -n -g --stderr "$LOGS/macrdp-trial-agent.log" "$APP" --args "$SOCKET"
-    launchctl submit -l "$LABEL" -e "$LOGS/macrdp-trial.log" -- "$OUT/connection" "${arguments[@]}" "$@"
+    launchctl submit -l "$LABEL" -e "$LOGS/macrdp-trial.log" -- "$RUN" "${arguments[@]}" "$@"
     echo "started on $address; logs: $LOGS/macrdp-trial.log and macrdp-trial-agent.log"
 }
 
