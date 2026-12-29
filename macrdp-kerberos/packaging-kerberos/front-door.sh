@@ -1,10 +1,14 @@
 #!/bin/bash
 # Share this Mac between several people, each with a Mac account of their own (docs/several-users.md). Run with sudo.
-#   front-door.sh on <keytab> <list of users> [--kerberos-names a,b] [--kerberos-kdc host]
+#   front-door.sh on <keytab> [<list of users>] [--kerberos-names a,b] [--kerberos-kdc host]
 #   front-door.sh off
+# Administrators may log on, and the members of the group macrdp_remote_users, which "on" creates:
+#   sudo dseditgroup -o edit -a <Mac account> -t user macrdp_remote_users
+# The list is for people whose Mac account Platform SSO didn't link to them. Without it, the one from before counts.
 # "on" installs the front door on port 3389, which runs as root, and starts the server in every account at login. A
 # server at the Mac's login window lets clients log in there.
-# Run it again after an update of the app, or to change the list. "off" removes all of that; people's own settings stay.
+# Run it again after an update of the app, or to change the list. "off" removes all of that; the group and
+# people's own settings stay.
 # After the first time, run the copy that only root can change:
 #   sudo bash "/Library/Application Support/macOS RDP Server/front-door/front-door.sh" on ...
 # It takes only an app signed by the same developer team as before. ANY_TEAM=1 accepts another one, and an app without
@@ -19,7 +23,7 @@ DAEMON="/Library/LaunchDaemons/$ID.front-door.plist"
 AGENT="/Library/LaunchAgents/$ID.server.plist"
 LOGIN="/Library/LaunchAgents/$ID.login-window.plist"
 LOGIN_LOGS='/Library/Logs/macOS RDP Server'
-usage() { sed -n '2,12s/^# //p' "$0" >&2; exit 2; }
+usage() { sed -n '2,16s/^# //p' "$0" >&2; exit 2; }
 [ "$(id -u)" = 0 ] || { echo "run this with sudo" >&2; exit 1; }
 
 stop() {
@@ -40,12 +44,14 @@ off)
     rm -rf "$DAEMON" "$AGENT" "$D"
     echo "removed; run start.sh in an account to let clients connect to it directly again"
     exit 0 ;;
-on) [ $# -ge 3 ] || usage ;;
+on) [ $# -ge 2 ] || usage ;;
 *) usage ;;
 esac
-KEYTAB="$2" USERS="$3"
-shift 3
-for FILE in "$KEYTAB" "$USERS"; do [ -f "$FILE" ] || { echo "no file $FILE" >&2; exit 1; }; done
+KEYTAB="$2" USERS=
+shift 2
+case "${1:-}" in "" | --*) ;; *) USERS="$1"; shift ;; esac
+for FILE in "$KEYTAB" ${USERS:+"$USERS"}; do [ -f "$FILE" ] || { echo "no file $FILE" >&2; exit 1; }; done
+GROUP=macrdp_remote_users
 
 # Its own copy, which only root can change: anyone who could replace the program would otherwise become root.
 mkdir -p "$D"
@@ -77,7 +83,9 @@ fi
 install -m 700 -o root -g wheel "$NEW/Contents/Resources/front-door.sh" "$D/front-door.new"
 mv -f "$D/front-door.new" "$D/front-door.sh"
 [ "$KEYTAB" -ef "$D/keytab" ] || install -m 600 -o root -g wheel "$KEYTAB" "$D/keytab"
-[ "$USERS" -ef "$D/users" ] || install -m 600 -o root -g wheel "$USERS" "$D/users"
+[ -z "$USERS" ] || [ "$USERS" -ef "$D/users" ] || install -m 600 -o root -g wheel "$USERS" "$D/users"
+[ ! -f "$D/users" ] || set -- --users "$D/users" "$@"
+dscl . -read "/Groups/$GROUP" > /dev/null 2>&1 || dseditgroup -o create -r "Remote Desktop Users" "$GROUP"
 stop
 stop_login
 rm -rf "$D/macrdp.app"
@@ -86,7 +94,7 @@ mv "$NEW" "$D/macrdp.app"
 plutil -create xml1 "$DAEMON"
 plutil -insert Label -string "$ID.front-door" "$DAEMON"
 plutil -insert ProgramArguments -array "$DAEMON"
-for ARG in "$D/macrdp.app/Contents/MacOS/macrdp" --front-door --kerberos-keytab "$D/keytab" --users "$D/users" \
+for ARG in "$D/macrdp.app/Contents/MacOS/macrdp" --front-door --kerberos-keytab "$D/keytab" \
     --cert-dir "$D/cert" "$@"; do
     plutil -insert ProgramArguments -string "$ARG" -append "$DAEMON"
 done
@@ -128,6 +136,9 @@ chmod 644 "$DAEMON" "$AGENT" "$LOGIN"
 launchctl bootstrap system "$DAEMON"
 echo "The front door is on. It starts the server in each account at the next login; in accounts that are logged in"
 echo "now, run start.sh. Log: /Library/Logs/macrdp-front-door.log"
+echo "Administrators may log on, and these accounts of the group $GROUP:"
+dscl . -read "/Groups/$GROUP" GroupMembership 2> /dev/null | sed -n 's/^GroupMembership: /  /p'
+echo "To add one: sudo dseditgroup -o edit -a <Mac account> -t user $GROUP"
 echo
 echo "One more step, so that nobody else is asked: choose Login Window... in this Mac's user menu, connect once with"
 echo "Remote Desktop, and click Allow when macOS asks whether the server may record the screen."

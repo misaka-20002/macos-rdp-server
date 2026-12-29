@@ -63,19 +63,35 @@ clipboard, files or devices of the client.
 
 ## Who may log on
 
-`--users` names a file with one person per line. It must belong to root with mode 0600. Changes count from the next
-logon.
+As on Windows, a ticket says who the client is, and that person gets their own account if it may log on remotely:
+
+1. **Whose account it is.** Platform SSO writes into a Mac account which user it belongs to. The front door looks for
+   the client's Kerberos name there (`dscl . -list /Users AltSecurityIdentities`).
+2. **Whether it may log on.** Administrators may, and members of the group `macrdp_remote_users`, also through a group
+   in it. It is what "Remote Desktop Users" is on Windows. An account that is turned off may not.
+
+Both are looked up at every logon. Others are told that they have no permission to log on remotely.
+
+```
+sudo dseditgroup -o edit -a alice -t user macrdp_remote_users   # add
+sudo dseditgroup -o edit -d alice -t user macrdp_remote_users   # remove
+```
+
+A list is needed only for people whose Mac account isn't linked, or is linked to another name than the one in Active
+Directory. `--users` names the file, which must belong to root with mode 0600. It comes before the links, changes count
+from the next logon, and it doesn't give anyone the right to log on.
 
 ```
 # Active Directory user = Mac account
-alice@EXAMPLE.COM = alice
 bob@EXAMPLE.COM = bob
 ```
+
+A server that isn't behind the front door still lets only the user log on that it was set up for.
 
 ## Turning it on
 
 ```
-sudo "/Applications/macOS RDP Server.app/Contents/Resources/front-door.sh" on <keytab> <list of users>
+sudo "/Applications/macOS RDP Server.app/Contents/Resources/front-door.sh" on <keytab> [<list of users>]
 ```
 
 This copies the app, the keytab and the list to a folder that only root can read, starts the front door on port 3389,
@@ -86,7 +102,7 @@ After an update of the app, or to change the list, run the copy of the script in
 /Applications, only root could have changed it, and it takes only an app of the same developer team as before:
 
 ```
-sudo bash "/Library/Application Support/macOS RDP Server/front-door/front-door.sh" on <keytab> <list of users>
+sudo bash "/Library/Application Support/macOS RDP Server/front-door/front-door.sh" on <keytab> [<list of users>]
 ```
 
 An app without a developer certificate needs `ANY_TEAM=1` after `sudo`. `front-door.sh off` removes all of it.

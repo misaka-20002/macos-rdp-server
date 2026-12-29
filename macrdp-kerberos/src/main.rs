@@ -70,6 +70,7 @@ mod reaper;
 mod refine;
 mod relay_limit;
 mod relay_socket;
+mod rights;
 #[cfg(target_os = "macos")]
 mod runloop_thread;
 mod security_key;

@@ -22,15 +22,15 @@ use ironrdp_server::{ConnectionHandler, ConnectionSource as _, ServerError, Serv
 use sspi::credssp::KerberosAuthorizer;
 use sspi::kerberos::ClientPrincipal;
 use sspi::KerberosServerConfig;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, DuplexStream};
 use tokio::net::UnixStream;
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 use tracing::{info, warn};
 
-use crate::kerberos::AllowedUser;
+use crate::rights::{Accounts as _, Users};
 use crate::turns::{Destination, End, Mac, Person, ThisMac, Turns};
-use crate::{auth_guard, kerberos, local_socket, proxy_v2, tcp_drop, waiting_room};
+use crate::{auth_guard, kerberos, local_socket, proxy_v2, rights, tcp_drop, waiting_room};
 
 /// `macrdp --front-door <options>`.
 pub const ARG: &str = "--front-door";
@@ -59,9 +59,10 @@ struct Args {
     /// Domain controller. Defaults to the ones found in DNS.
     #[arg(long)]
     kerberos_kdc: Option<String>,
-    /// Who may log on, one `user@REALM = mac-account` per line. Changes count from the next logon.
+    /// The Mac accounts of people that Platform SSO didn't link to one, one `user@REALM = mac-account` per line.
+    /// Changes count from the next logon. Who may log on is up to the group macrdp_remote_users (src/rights.rs).
     #[arg(long)]
-    users: PathBuf,
+    users: Option<PathBuf>,
     /// Directory of cert.pem and key.pem, made on the first run.
     #[arg(long)]
     cert_dir: PathBuf,
@@ -69,42 +70,6 @@ struct Args {
     /// Apple's license doesn't cover that for Windows PCs.
     #[arg(long)]
     off_screen_desktops: bool,
-}
-
-/// Which Mac account each Active Directory user gets.
-#[derive(Debug)]
-struct Users(Vec<(AllowedUser, String)>);
-
-impl Users {
-    fn parse(text: &str) -> Result<Self> {
-        let mut users: Vec<(AllowedUser, String)> = Vec::new();
-        for (number, line) in text.lines().enumerate() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let entry = || -> Result<_> {
-                let (user, account) = line.split_once('=').context("not of the form user@REALM = mac-account")?;
-                let (user, account) = (AllowedUser::parse(user.trim())?, account.trim());
-                if account.is_empty() || account.contains(|c: char| c.is_whitespace() || c == '/' || c == '=') {
-                    bail!("{account:?} is not a Mac account name");
-                }
-                if users.iter().any(|(other, _)| other.is(&user)) {
-                    bail!("{user} is there twice");
-                }
-                Ok((user, account.to_owned()))
-            };
-            users.push(entry().with_context(|| format!("line {}", number + 1))?);
-        }
-        Ok(Self(users))
-    }
-
-    fn account(&self, client: &ClientPrincipal) -> Option<&str> {
-        self.0
-            .iter()
-            .find(|(user, _)| user.matches(client.components(), client.realm()))
-            .map(|(_, account)| account.as_str())
-    }
 }
 
 /// Where the server of a Mac account takes its clients.
@@ -118,21 +83,14 @@ pub fn destination(account: &str) -> Result<Destination> {
     Ok(Destination { uid, folder: local_socket::app_support_path_in(&home, "") })
 }
 
-/// The same configuration for every client, with an authorizer that puts the client's Mac account and its name in the
-/// domain in the cell.
-fn auth_for(config: &KerberosServerConfig, users: Users) -> (KerberosAuth, Arc<Mutex<Option<(String, String)>>>) {
+/// The same configuration for every client, with an authorizer that puts the client in the cell. Every ticket is good
+/// for a logon; whether that person may have a session comes after it, as on Windows, so that the client is told.
+fn auth_for(config: &KerberosServerConfig) -> (KerberosAuth, Arc<Mutex<Option<ClientPrincipal>>>) {
     let found = Arc::new(Mutex::new(None));
     let cell = Arc::clone(&found);
     let authorizer = KerberosAuthorizer::new(move |client: &ClientPrincipal| {
-        let account = users.account(client).map(str::to_owned);
-        let name = format!("{}@{}", client.components().join("/"), client.realm());
-        match &account {
-            Some(account) => info!(client = %name, account, "Kerberos logon accepted"),
-            None => warn!(client = %name, "Kerberos logon refused: not in the list of users"),
-        }
-        let ok = account.is_some();
-        *cell.lock().unwrap_or_else(PoisonError::into_inner) = account.map(|account| (account, name));
-        ok
+        *cell.lock().unwrap_or_else(PoisonError::into_inner) = Some(client.clone());
+        true
     });
     (KerberosAuth { config: config.clone(), authorizer }, found)
 }
@@ -153,11 +111,20 @@ async fn hand_over<S>(client: &AdmittedClient<S>, peer: SocketAddr, local: Socke
     Ok(server)
 }
 
+/// Joins the client to the page session at the other end of `near`.
+async fn carry<S>(client: &mut AdmittedClient<S>, mut near: DuplexStream) -> io::Result<(u64, u64)>
+where
+    S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
+{
+    near.write_all(&std::mem::take(&mut client.replay)).await?;
+    tokio::io::copy_bidirectional(&mut client.stream, &mut near).await
+}
+
 struct FrontDoor<M: Mac + 'static> {
     config: KerberosServerConfig,
     tls: TlsAcceptor,
     public_key: Vec<u8>,
-    users: PathBuf,
+    users: Option<PathBuf>,
     turns: std::rc::Rc<Turns<M>>,
     off_screen_desktops: bool,
     /// The login lockout and the audit log, as in a server without a front door.
@@ -175,14 +142,11 @@ impl<M: Mac + 'static> FrontDoor<M> {
         self.guard(|guard| guard.on_accept(peer)).unwrap_or(true)
     }
 
-    async fn log_on<S>(&self, stream: S, peer: SocketAddr) -> Result<(AdmittedClient<S>, (String, String)), ServerError>
+    async fn log_on<S>(&self, stream: S, peer: SocketAddr) -> Result<(AdmittedClient<S>, ClientPrincipal), ServerError>
     where
         S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
     {
-        let users = crate::read_private_file(&self.users, "list of users")
-            .and_then(|text| Users::parse(std::str::from_utf8(&text)?))
-            .map_err(|e| ServerError::reason("list of users", format!("{e:#}")))?;
-        let (auth, account) = auth_for(&self.config, users);
+        let (auth, client) = auth_for(&self.config);
         let verdict = |accepted: bool, reason: Option<&str>| {
             self.guard(|guard| guard.on_authenticated_from(Some(peer), accepted, reason));
         };
@@ -192,10 +156,10 @@ impl<M: Mac + 'static> FrontDoor<M> {
         )
         .await
         .map_err(|_| ServerError::reason("logon", "took too long"))??;
-        let account = account.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let client = client.lock().unwrap_or_else(PoisonError::into_inner).take();
         // CredSSP doesn't succeed without the authorizer.
-        let account = account.ok_or_else(|| ServerError::reason("logon", "no Mac account"))?;
-        Ok((admitted, account))
+        let client = client.ok_or_else(|| ServerError::reason("logon", "no Kerberos client"))?;
+        Ok((admitted, client))
     }
 
     /// Serves one client that [`Self::accepts`] let in, until it or its server hangs up. `logging_on` is dropped once
@@ -208,7 +172,7 @@ impl<M: Mac + 'static> FrontDoor<M> {
         let logon = self.log_on(stream, peer).await;
         drop(logging_on);
         let reason = logon.as_ref().err().map(|e| chain(e));
-        let (client, (account, name)) = match logon {
+        let (client, principal) = match logon {
             Ok(logon) => logon,
             Err(error) => {
                 warn!(%peer, error = reason, "logon failed");
@@ -216,9 +180,18 @@ impl<M: Mac + 'static> FrontDoor<M> {
                 return;
             }
         };
-        match self.turns.destination(&account) {
-            Ok(own) => self.serve_person(client, peer, local, Person { account, uid: own.uid, name }, own).await,
-            Err(error) => warn!(%peer, account, error = format!("{error:#}"), "can't pass the client on"),
+        let name = format!("{}@{}", principal.components().join("/"), principal.realm());
+        let named = self.users.as_deref().map_or_else(|| Ok(Users::default()), read_users);
+        let found = named.and_then(|named| self.turns.account_of(&principal, &named));
+        match found.and_then(|account| Ok((self.turns.destination(&account)?, account))) {
+            Ok((own, account)) => {
+                info!(%peer, client = %name, account, "Kerberos logon accepted");
+                self.serve_person(client, peer, local, Person { account, uid: own.uid, name }, own).await;
+            }
+            Err(error) => {
+                warn!(%peer, client = %name, error = format!("{error:#}"), "logged on, but may not have a session");
+                self.refuse(client).await;
+            }
         }
         self.guard(|guard| guard.on_disconnected(peer, started.elapsed(), None));
     }
@@ -278,22 +251,28 @@ impl<M: Mac + 'static> FrontDoor<M> {
         }
     }
 
+    /// Tells the client that its person may not log on remotely, as Windows does. Windows also logs them on before.
+    async fn refuse<S>(&self, mut client: AdmittedClient<S>)
+    where
+        S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
+    {
+        let (near, far) = tokio::io::duplex(256 * 1024);
+        let (room, session) = waiting_room::open(self.tls.clone(), self.public_key.clone(), far);
+        let session = async { tokio::join!(room.refuse(), session, carry(&mut client, near)) };
+        let _ = tokio::time::timeout(LOGON_TIMEOUT, session).await;
+    }
+
     /// Shows the client a page until its person can have the Mac or gives up.
     async fn wait<S>(&self, mut client: AdmittedClient<S>, person: &Person)
     where
         S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
     {
-        let (mut near, far) = tokio::io::duplex(256 * 1024);
+        let (near, far) = tokio::io::duplex(256 * 1024);
         let (mut room, session) = waiting_room::open(self.tls.clone(), self.public_key.clone(), far);
         let session = async {
-            let replay = std::mem::take(&mut client.replay);
-            let carry = async {
-                near.write_all(&replay).await?;
-                tokio::io::copy_bidirectional(&mut client.stream, &mut near).await
-            };
             tokio::select! {
                 end = session => end.map_err(|e| chain(&e)),
-                end = carry => end.map(|_| ()).map_err(|e| e.to_string()),
+                end = carry(&mut client, near) => end.map(|_| ()).map_err(|e| e.to_string()),
             }
         };
         tokio::pin!(session);
@@ -331,7 +310,9 @@ async fn run(args: Args) -> Result<()> {
         bail!("a configuration profile allows one user (AllowedUser), so the front door can't admit several");
     }
     let config = kerberos::server_config(&args.kerberos_keytab, &args.kerberos_names, args.kerberos_kdc.as_deref())?;
-    check_users(&args.users)?;
+    if let Some(users) = &args.users {
+        check_users(users)?;
+    }
     let tls = crate::make_tls_acceptor(&args.cert_dir, None, None)?;
     let mut listener = tcp_drop::TcpDropSource::new(
         TcpConnectionSource::bind(args.bind).with_context(|| format!("bind {}", args.bind))?,
@@ -371,16 +352,17 @@ async fn run(args: Args) -> Result<()> {
     }
 }
 
+fn read_users(path: &Path) -> Result<Users> {
+    let text = crate::read_private_file(path, "list of users")?;
+    Users::parse(std::str::from_utf8(&text)?).with_context(|| path.display().to_string())
+}
+
 /// Refuses to start with a list that would refuse everyone later.
 fn check_users(path: &Path) -> Result<()> {
-    let text = crate::read_private_file(path, "list of users")?;
-    let users = Users::parse(std::str::from_utf8(&text)?).with_context(|| path.display().to_string())?;
-    if users.0.is_empty() {
-        bail!("{} names nobody", path.display());
-    }
-    for (user, account) in &users.0 {
-        match destination(account) {
-            Ok(_) => info!(%user, account, "may log on"),
+    for (user, account) in &read_users(path)?.0 {
+        match destination(account).and_then(|_| rights::ThisMac.may_log_on(account)) {
+            Ok(true) => info!(%user, account, "may log on"),
+            Ok(false) => warn!(%user, account, "may not log on: not in the group {}", rights::GROUP),
             Err(error) => warn!(%user, account, "can't log on: {error:#}"),
         }
     }
@@ -404,7 +386,7 @@ pub async fn serve_for_test<S, M: Mac + 'static>(
     config: KerberosServerConfig,
     tls: TlsAcceptor,
     public_key: Vec<u8>,
-    users: PathBuf,
+    users: Option<PathBuf>,
     mac: M,
     guard: Option<Box<dyn ConnectionHandler>>,
 ) where
@@ -419,28 +401,6 @@ pub async fn serve_for_test<S, M: Mac + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn users_are_one_per_line() {
-        let users = Users::parse("# staff\n\nalice@EXAMPLE.COM = alice\nbob@EXAMPLE.COM=bob.b\n").unwrap();
-        let accounts: Vec<_> = users.0.iter().map(|(user, account)| (user.to_string(), account.as_str())).collect();
-        assert_eq!(accounts, [("alice@EXAMPLE.COM".to_owned(), "alice"), ("bob@EXAMPLE.COM".to_owned(), "bob.b")]);
-    }
-
-    #[test]
-    fn a_line_that_is_not_understood_is_refused() {
-        for text in [
-            "alice@EXAMPLE.COM",
-            "alice = alice",
-            "alice@EXAMPLE.COM =",
-            "alice@EXAMPLE.COM = al ice",
-            "alice@EXAMPLE.COM = ../alice",
-            "alice@EXAMPLE.COM = alice\nALICE@example.com = bob",
-        ] {
-            let error = format!("{:#}", Users::parse(text).unwrap_err());
-            assert!(error.starts_with("line "), "{text:?}: {error}");
-        }
-    }
 
     #[test]
     fn system_accounts_and_unknown_ones_get_no_session() {

@@ -15,10 +15,12 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use anyhow::Result;
+use sspi::kerberos::ClientPrincipal;
 use tokio::time::{sleep, timeout, Instant};
 use tracing::{error, info, warn};
 
 use crate::console::Screen;
+use crate::rights::Users;
 use crate::takeover::{self, Reply, Request};
 use crate::waiting_room::{l, Page, Room};
 use crate::{local_socket, session_socket};
@@ -51,6 +53,8 @@ pub trait Mac {
     /// None if unknown.
     fn screen(&self) -> Option<Screen>;
     fn destination(&self, account: &str) -> Result<Destination>;
+    /// The account of someone who logged on, or why they may not have a session.
+    fn account_of(&self, client: &ClientPrincipal, named: &Users) -> Result<String>;
     fn login_window(&self) -> Destination;
     async fn request(&self, to: &Destination, request: &Request) -> Result<Reply>;
 }
@@ -65,6 +69,10 @@ impl Mac for ThisMac {
 
     fn destination(&self, account: &str) -> Result<Destination> {
         crate::front_door::destination(account)
+    }
+
+    fn account_of(&self, client: &ClientPrincipal, named: &Users) -> Result<String> {
+        crate::rights::account_of(client, named, &crate::rights::ThisMac)
     }
 
     /// Its server runs as root, with root's home folder (front-door.sh).
@@ -152,6 +160,10 @@ impl<M: Mac + 'static> Turns<M> {
 
     pub fn destination(&self, account: &str) -> Result<Destination> {
         self.mac.destination(account)
+    }
+
+    pub fn account_of(&self, client: &ClientPrincipal, named: &Users) -> Result<String> {
+        self.mac.account_of(client, named)
     }
 
     /// None if macOS doesn't say what is on the screen.
@@ -477,6 +489,9 @@ mod tests {
         fn destination(&self, account: &str) -> Result<Destination> {
             let uid = if account == "alice" { 501 } else { 502 };
             Ok(Destination { uid, folder: PathBuf::new() })
+        }
+        fn account_of(&self, _client: &ClientPrincipal, _named: &Users) -> Result<String> {
+            anyhow::bail!("not asked")
         }
         fn login_window(&self) -> Destination {
             Destination { uid: 0, folder: PathBuf::new() }

@@ -938,10 +938,15 @@ async fn second_client_preempts_the_live_session() -> anyhow::Result<()> {
 /// exact PDU (including anything that fails to decode — the session is full of
 /// unrelated traffic) is simply `false`.
 fn is_disconnected_by_other_connection(bytes: &[u8]) -> bool {
+    ends_with(bytes, ironrdp_pdu::rdp::server_error_info::ProtocolIndependentCode::DisconnectedByOtherconnection)
+}
+
+/// Is this raw server PDU a Server Set Error Info with `reason`?
+fn ends_with(bytes: &[u8], reason: ironrdp_pdu::rdp::server_error_info::ProtocolIndependentCode) -> bool {
     use ironrdp_core::decode;
     use ironrdp_pdu::mcs::McsMessage;
     use ironrdp_pdu::rdp::headers::{ShareControlPdu, ShareDataPdu};
-    use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
+    use ironrdp_pdu::rdp::server_error_info::ErrorInfo;
     use ironrdp_pdu::x224::X224;
 
     let Ok(x224) = decode::<X224<McsMessage<'_>>>(bytes) else {
@@ -959,10 +964,7 @@ fn is_disconnected_by_other_connection(bytes: &[u8]) -> bool {
     matches!(
         share_data.share_data_pdu,
         ShareDataPdu::ServerSetErrorInfo(pdu)
-            if pdu.0
-                == ErrorInfo::ProtocolIndependentCode(
-                    ProtocolIndependentCode::DisconnectedByOtherconnection
-                )
+            if pdu.0 == ErrorInfo::ProtocolIndependentCode(reason)
     )
 }
 
@@ -3036,6 +3038,8 @@ enum Route {
     StolenSocket,
     /// Another person has the Mac's screen, so the front door itself serves the client.
     WaitingRoom,
+    /// Through the front door, which says that the user may not log on remotely.
+    NoRight,
 }
 
 /// [`kerberos_logon`], with `remote_guard` as mstsc's /remoteGuard.
@@ -3056,7 +3060,12 @@ async fn kerberos_logon_with(user: &str, credssp: bool, kerberos: bool, remote_g
         .generate_key_from_password(b"service-password", service_user.salt.as_bytes())?;
     let kdc = spawn_test_kdc(KerberosServer {
         realm: REALM.to_owned(),
-        users: vec![account("alice", "alice-password"), account("mallory", "mallory-password"), service_user.clone()],
+        users: vec![
+            account("alice", "alice-password"),
+            account("bob", "bob-password"),
+            account("mallory", "mallory-password"),
+            service_user.clone(),
+        ],
         max_time_skew: 300,
         krbtgt_key: vec![7; 32].into(),
         ticket_decryption_key: Some(service_key.to_vec().into()),
@@ -3136,10 +3145,11 @@ async fn kerberos_logon_with(user: &str, credssp: bool, kerberos: bool, remote_g
                 ironrdp_connector::credssp::KerberosConfig::new_with_kdc_url(Some(kdc), "client.example.com".to_owned())
             })
             .transpose()?;
+        let mut framed = TokioFramed::new(stream);
         ironrdp_tokio::connect_finalize(
             upgraded,
             connector,
-            &mut TokioFramed::new(stream),
+            &mut framed,
             &mut ironrdp_tokio::reqwest::ReqwestNetworkClient::new(),
             "localhost".into(),
             public_key,
@@ -3147,6 +3157,10 @@ async fn kerberos_logon_with(user: &str, credssp: bool, kerberos: bool, remote_g
         )
         .await?
         .into_connected()?;
+        if route == Route::NoRight {
+            use ironrdp_pdu::rdp::server_error_info::ProtocolIndependentCode::ServerInsufficientPrivileges;
+            while !ends_with(&framed.read_pdu().await?.1, ServerInsufficientPrivileges) {}
+        }
         anyhow::Ok(())
     };
     tokio::task::LocalSet::new()
@@ -3161,7 +3175,7 @@ async fn kerberos_logon_with(user: &str, credssp: bool, kerberos: bool, remote_g
                 let dir = std::env::temp_dir().join(format!("macrdp-fd-{}-{next}", std::process::id()));
                 std::fs::create_dir_all(&dir).expect("directory");
                 let (users, socket) = (dir.join("users"), dir.join("session.sock"));
-                std::fs::write(&users, format!("alice@{REALM} = alice-mac\n")).expect("users");
+                std::fs::write(&users, "# Nobody but those that Platform SSO linked.\n").expect("users");
                 std::fs::set_permissions(&users, std::os::unix::fs::PermissionsExt::from_mode(0o600)).expect("mode");
                 let mut source = crate::session_socket::SessionSource::bind(&socket).expect("socket");
                 // SAFETY: geteuid has no preconditions.
@@ -3176,7 +3190,7 @@ async fn kerberos_logon_with(user: &str, credssp: bool, kerberos: bool, remote_g
                     front_door,
                     tls,
                     front_door_key,
-                    users,
+                    Some(users),
                     FakeMac(uid, dir.clone(), screen),
                     None,
                 );
@@ -3210,10 +3224,16 @@ async fn a_client_that_has_to_wait_gets_a_page_from_the_front_door() -> anyhow::
     kerberos_logon_with("alice", true, true, false, Route::WaitingRoom).await
 }
 
+/// A valid ticket of someone without an account, and of someone whose account hasn't the right.
+#[tokio::test]
+async fn the_front_door_tells_a_client_that_it_may_not_log_on() -> anyhow::Result<()> {
+    kerberos_logon_with("mallory", true, true, false, Route::NoRight).await?;
+    kerberos_logon_with("bob", true, true, false, Route::NoRight).await
+}
+
 #[tokio::test]
 async fn the_front_door_refuses_everyone_else() {
     let cases = [
-        ("mallory", true, true, Route::FrontDoor), // a valid ticket, but not in the list
         ("alice", true, false, Route::FrontDoor),  // NTLM
         ("alice", false, false, Route::FrontDoor), // TLS without CredSSP
         ("alice", true, true, Route::StolenSocket),
@@ -3236,6 +3256,13 @@ impl crate::turns::Mac for FakeMac {
         assert_eq!(account, "alice-mac");
         Ok(crate::turns::Destination { uid: self.0, folder: self.1.clone() })
     }
+    fn account_of(
+        &self,
+        client: &sspi::kerberos::ClientPrincipal,
+        named: &crate::rights::Users,
+    ) -> anyhow::Result<String> {
+        crate::rights::account_of(client, named, self)
+    }
     fn login_window(&self) -> crate::turns::Destination {
         crate::turns::Destination { uid: self.0, folder: self.1.join("login") }
     }
@@ -3245,6 +3272,16 @@ impl crate::turns::Mac for FakeMac {
         _request: &crate::takeover::Request,
     ) -> anyhow::Result<crate::takeover::Reply> {
         anyhow::bail!("no server")
+    }
+}
+
+/// Alice's account has the right to log on. Bob's hasn't. Mallory has no account.
+impl crate::rights::Accounts for FakeMac {
+    fn linked(&self) -> anyhow::Result<crate::rights::Users> {
+        Ok(crate::rights::Users::linked("alice-mac PlatformSSO:alice@example.com\nbob-mac PlatformSSO:bob@example.com\n"))
+    }
+    fn may_log_on(&self, account: &str) -> anyhow::Result<bool> {
+        Ok(account == "alice-mac")
     }
 }
 
@@ -3283,7 +3320,7 @@ async fn the_front_door_counts_only_refused_logons() -> anyhow::Result<()> {
             crate::kerberos::test_config("localhost", "EXAMPLE.COM", &[1; 32], "tcp://127.0.0.1:1")?,
             server_tls_acceptor(),
             vec![0; 32],
-            users.clone(),
+            Some(users.clone()),
             FakeMac(0, dir.join("none"), None),
             Some(Box::new(Verdicts(sender))),
         );

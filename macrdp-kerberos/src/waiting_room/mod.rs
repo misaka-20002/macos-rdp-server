@@ -15,7 +15,7 @@ use ironrdp_server::{
     RdpServerDisplayUpdates, RdpServerInputHandler, ServerAutoReconnect, ServerResult, TransportTls,
 };
 use tokio::io::DuplexStream;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 use tokio_rustls::TlsAcceptor;
 use tracing::debug;
 
@@ -46,12 +46,15 @@ struct Shared {
     keyboard: AtomicU32,
     size: Mutex<(usize, usize)>,
     page: watch::Receiver<Page>,
+    /// The client has a session.
+    there: Arc<Notify>,
 }
 
 pub struct Room {
     page: watch::Sender<Page>,
     chosen: mpsc::UnboundedReceiver<usize>,
     disconnect: Option<ErrorInfoDisconnectHandle>,
+    there: Arc<Notify>,
 }
 
 impl Room {
@@ -60,7 +63,7 @@ impl Room {
     pub fn for_test() -> (Self, watch::Receiver<Page>, mpsc::UnboundedSender<usize>) {
         let (page, shown) = watch::channel(Page::default());
         let (choose, chosen) = mpsc::unbounded_channel();
-        (Self { page, chosen, disconnect: None }, shown, choose)
+        (Self { page, chosen, disconnect: None, there: Arc::default() }, shown, choose)
     }
 
     pub fn show(&mut self, page: Page) {
@@ -82,10 +85,19 @@ impl Room {
 
     /// Ends the session for good: the client doesn't connect again by itself.
     pub fn close(&self) {
+        self.end(ProtocolIndependentCode::RpcInitiatedDisconnect);
+    }
+
+    /// The same, as soon as the client is there: a session can't end before. It says that this person may not log on
+    /// remotely.
+    pub async fn refuse(&self) {
+        self.there.notified().await;
+        self.end(ProtocolIndependentCode::ServerInsufficientPrivileges);
+    }
+
+    fn end(&self, reason: ProtocolIndependentCode) {
         if let Some(handle) = &self.disconnect {
-            let _ = handle.disconnect(ErrorInfo::ProtocolIndependentCode(
-                ProtocolIndependentCode::RpcInitiatedDisconnect,
-            ));
+            let _ = handle.disconnect(ErrorInfo::ProtocolIndependentCode(reason));
         }
     }
 }
@@ -98,7 +110,13 @@ pub fn open(
 ) -> (Room, impl std::future::Future<Output = ServerResult<()>>) {
     let (page_tx, page) = watch::channel(Page::default());
     let (chosen_tx, chosen) = mpsc::unbounded_channel();
-    let shared = Arc::new(Shared { keyboard: AtomicU32::new(0), size: Mutex::new((1024, 768)), page });
+    let there = Arc::new(Notify::new());
+    let shared = Arc::new(Shared {
+        there: Arc::clone(&there),
+        keyboard: AtomicU32::new(0),
+        size: Mutex::new((1024, 768)),
+        page,
+    });
     // Clients connect again after a lost connection only with a cookie. No server checks it: they have to log on.
     let mut random_bits = [0; 16];
     let cookie = getrandom::getrandom(&mut random_bits)
@@ -115,7 +133,7 @@ pub fn open(
         .with_auto_reconnect_cookie(cookie)
         .build();
     server.set_credentials(None);
-    let room = Room { page: page_tx, chosen, disconnect: Some(server.error_info_disconnect_handle()) };
+    let room = Room { page: page_tx, chosen, disconnect: Some(server.error_info_disconnect_handle()), there };
     (room, async move { server.run_connection_with(stream, TransportTls::Authenticated).await })
 }
 
@@ -124,6 +142,7 @@ struct Language(Arc<Shared>);
 impl ConnectionHandler for Language {
     fn on_connection_info(&mut self, info: &ConnectionInfo) {
         self.0.keyboard.store(info.keyboard_layout, Ordering::Relaxed);
+        self.0.there.notify_one();
     }
 }
 
@@ -361,7 +380,7 @@ mod tests {
 
     fn shared(buttons: usize) -> (watch::Sender<Page>, Arc<Shared>) {
         let (tx, page) = watch::channel(Page { buttons: vec![l("是", "Yes"); buttons], ..Page::default() });
-        (tx, Arc::new(Shared { keyboard: AtomicU32::new(0x0804), size: Mutex::new((1024, 768)), page }))
+        (tx, Arc::new(Shared { keyboard: AtomicU32::new(0x0804), size: Mutex::new((1024, 768)), page, there: Arc::default() }))
     }
 
     #[test]
