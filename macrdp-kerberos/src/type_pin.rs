@@ -1,10 +1,20 @@
 //! Types the PIN of the virtual smart card ([`crate::login_card`]) at the lock screen or the login window.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static TYPING: AtomicBool = AtomicBool::new(false);
+
+/// Whether a PIN is being typed right now, so that the client's keys have to stay out.
+pub fn typing() -> bool {
+    TYPING.load(Ordering::Relaxed)
+}
+
 /// Types `pin` into the field that has the focus, and Return. False if macOS takes no events from this process.
 ///
 /// In the way that the lock screen is known to accept (`attempt_auto_unlock` in main.rs): a Shift first, which wakes
 /// the field and types nothing, then one key at a time. The keys are the keypad's, which are digits on every keyboard
-/// layout.
+/// layout. If macOS tells how many characters have arrived and it isn't all of them, they are typed again before Return,
+/// because a wrong PIN counts.
 #[cfg(target_os = "macos")]
 pub fn type_pin(pin: &str) -> bool {
     use std::thread::sleep;
@@ -13,6 +23,12 @@ pub fn type_pin(pin: &str) -> bool {
     use core_graphics::event::{CGEvent, CGEventFlags, CGEventType};
     use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 
+    struct Typing;
+    impl Drop for Typing {
+        fn drop(&mut self) {
+            TYPING.store(false, Ordering::Relaxed);
+        }
+    }
     const KEYPAD: [u16; 10] = [0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5B, 0x5C];
     const SHIFT: u16 = 0x38;
     const DELETE: u16 = 0x33;
@@ -31,6 +47,8 @@ pub fn type_pin(pin: &str) -> bool {
         }
         sleep(Duration::from_millis(25));
     };
+    TYPING.store(true, Ordering::Relaxed);
+    let _typing = Typing;
     for flags in [CGEventFlags::CGEventFlagShift, CGEventFlags::empty()] {
         if let Ok(event) = CGEvent::new_keyboard_event(source.clone(), SHIFT, true) {
             event.set_flags(flags);
@@ -39,13 +57,21 @@ pub fn type_pin(pin: &str) -> bool {
         }
     }
     sleep(Duration::from_millis(250));
-    // What was typed there before.
-    for _ in 0..12 {
-        press(DELETE);
+    for _ in 0..3 {
+        // What was typed there before.
+        for _ in 0..12 {
+            press(DELETE);
+        }
+        sleep(Duration::from_millis(150));
+        digits.iter().copied().for_each(press);
+        sleep(Duration::from_millis(150));
+        let arrived = crate::input::password_field_length();
+        tracing::info!(typed = digits.len(), ?arrived, "typed the PIN of the login card");
+        // 0 is also what a field says that keeps its length to itself.
+        if arrived.is_none_or(|arrived| arrived == 0 || arrived == digits.len()) {
+            break;
+        }
     }
-    sleep(Duration::from_millis(150));
-    digits.into_iter().for_each(press);
-    sleep(Duration::from_millis(150));
     press(RETURN);
     true
 }

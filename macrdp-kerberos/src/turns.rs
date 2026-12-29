@@ -514,6 +514,9 @@ mod tests {
         fn was_opened(&self) -> bool {
             self.0.pins.get() >= 2
         }
+        fn refusals(&self) -> u8 {
+            u8::from(self.0.pins.get() == 1)
+        }
     }
 
     impl Drop for Inside {
@@ -566,6 +569,10 @@ mod tests {
                 let card = self.0.card.as_ref().unwrap();
                 assert!(card.inside.get());
                 card.pins.set(card.pins.get() + 1);
+                if card.pins.get() == 1 {
+                    // Waits for a desktop that doesn't open.
+                    return std::future::pending().await;
+                }
                 if card.pins.get() == 2 {
                     self.0.locked.set(false);
                     *self.0.screen.borrow_mut() = person(502, "bob");
@@ -710,8 +717,8 @@ mod tests {
                     if leaves {
                         drop(client);
                     } else {
-                        // Long enough for the PINs. A login ends the session.
-                        sleep(Duration::from_secs(11)).await;
+                        // Long enough for the PINs, as the wrong one is noticed at once. A login ends the session.
+                        sleep(Duration::from_secs(6)).await;
                         assert_eq!(card.inside.get(), pins > 0, "{turn:?}");
                         drop(client);
                     }

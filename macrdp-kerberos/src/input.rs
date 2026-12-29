@@ -229,6 +229,12 @@ impl MacInputHandler {
 /// per event, so without the pool that memory is never freed.
 impl RdpServerInputHandler for MacInputHandler {
     fn keyboard(&mut self, event: KeyboardEvent) {
+        // They would end up in the PIN. A key that goes up can't, and must.
+        if matches!(event, KeyboardEvent::Pressed { .. } | KeyboardEvent::UnicodePressed(_))
+            && crate::type_pin::typing()
+        {
+            return;
+        }
         #[cfg(target_os = "macos")]
         objc2::rc::autoreleasepool(|_| lock_inner(&self.inner).keyboard(event));
         #[cfg(not(target_os = "macos"))]
@@ -1428,6 +1434,9 @@ mod keystate;
 // runs on demand.
 #[cfg(target_os = "macos")]
 pub(crate) use macos::gather_windows_onto_display;
+
+#[cfg(target_os = "macos")]
+pub use macos::password_field_length;
 
 #[cfg(target_os = "macos")]
 mod macos {
@@ -4110,6 +4119,26 @@ mod macos {
         let cf = core_foundation::base::CFType::wrap_under_create_rule(v);
         cf.downcast::<core_foundation::string::CFString>()
             .map(|s| s.to_string())
+    }
+
+    /// How many characters are in the password field that has the focus. macOS shows a dot for each.
+    pub fn password_field_length() -> Option<usize> {
+        use core_foundation::base::{CFType, TCFType};
+        // SAFETY: the element is checked for null and released once, by its wrapper. What is copied is released by its
+        // wrapper too.
+        unsafe {
+            let system = AXUIElementCreateSystemWide();
+            if system.is_null() {
+                return None;
+            }
+            let system = CFType::wrap_under_create_rule(system.cast_const());
+            let element = |of: &CFType| of.as_CFTypeRef().cast_mut();
+            let field = CFType::wrap_under_create_rule(ax_copy_attr(element(&system), "AXFocusedUIElement")?);
+            if ax_string_attr(element(&field), "AXSubrole")? != "AXSecureTextField" {
+                return None;
+            }
+            Some(ax_string_attr(element(&field), "AXValue")?.chars().count())
+        }
     }
 
     /// Bundle id of the app a Dock element stands for, if it's an application

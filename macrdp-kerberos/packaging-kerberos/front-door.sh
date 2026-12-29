@@ -102,6 +102,8 @@ for ARG in "$D/macrdp.app/Contents/MacOS/macrdp" --front-door --kerberos-keytab 
 done
 plutil -insert RunAtLoad -bool true "$DAEMON"
 plutil -insert KeepAlive -bool true "$DAEMON"
+# Otherwise macOS takes it for a background job, whose timers run late (docs/macos-gotchas.md).
+plutil -insert ProcessType -string Interactive "$DAEMON"
 plutil -insert StandardErrorPath -string /Library/Logs/macrdp-front-door.log "$DAEMON"
 
 plutil -create xml1 "$AGENT"
@@ -131,6 +133,7 @@ plutil -insert EnvironmentVariables.HOME -string /var/root "$LOGIN"
 plutil -insert EnvironmentVariables.MACRDP_BLANK_RECOVERY -string 0 "$LOGIN"
 plutil -insert RunAtLoad -bool true "$LOGIN"
 plutil -insert KeepAlive -bool true "$LOGIN"
+plutil -insert ProcessType -string Interactive "$LOGIN"
 plutil -insert LimitLoadToSessionType -string LoginWindow "$LOGIN"
 
 chown root:wheel "$DAEMON" "$AGENT" "$LOGIN"

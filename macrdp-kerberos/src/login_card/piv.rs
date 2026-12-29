@@ -231,6 +231,11 @@ impl Card {
         })
     }
 
+    /// How many wrong PINs there were since the last right one.
+    pub fn refusals(&self) -> u8 {
+        TRIES - self.tries
+    }
+
     /// Powers the card on, or off. The tries that are left for the PIN stay.
     pub fn reset(&mut self) {
         self.verified = false;

@@ -125,7 +125,7 @@ fn answer(desktop: &impl Desktop, request: &Request, withdrawn: &AtomicBool) -> 
         Request::Locked if !desktop.has_client() || !desktop.on_screen() => Reply::Failed,
         Request::Locked if desktop.locked() => Reply::Locked,
         Request::Locked => Reply::Open,
-        Request::Unlock { pin } => unlock(desktop, &pin.0),
+        Request::Unlock { pin } => unlock(desktop, &pin.0, withdrawn),
         Request::TakeOver { name } => {
             if !desktop.on_screen() {
                 return Reply::Hidden;
@@ -152,7 +152,7 @@ fn answer(desktop: &impl Desktop, request: &Request, withdrawn: &AtomicBool) -> 
     }
 }
 
-fn unlock(desktop: &impl Desktop, pin: &str) -> Reply {
+fn unlock(desktop: &impl Desktop, pin: &str, withdrawn: &AtomicBool) -> Reply {
     const POLL: Duration = Duration::from_millis(100);
     if !desktop.has_client() || !desktop.on_screen() {
         return Reply::Failed;
@@ -174,6 +174,10 @@ fn unlock(desktop: &impl Desktop, pin: &str) -> Reply {
                 return Reply::Failed;
             }
             return Reply::Open;
+        }
+        // The front door knows from the card that the PIN was wrong.
+        if withdrawn.load(Ordering::Relaxed) {
+            break;
         }
     }
     Reply::Failed

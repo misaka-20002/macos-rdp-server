@@ -127,6 +127,10 @@ impl crate::unlock::Card for InReader {
     fn was_opened(&self) -> bool {
         self.reader.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|card| card.was_opened)
     }
+
+    fn refusals(&self) -> u8 {
+        self.reader.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map_or(0, |card| card.refusals())
+    }
 }
 
 impl Drop for InReader {

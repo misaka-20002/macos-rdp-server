@@ -8,13 +8,14 @@ supports without another driver, in the virtual reader of [smart-card redirectio
 1. The client logs on with Kerberos, and the front door passes it on to the login window or to its person's locked
    desktop.
 2. The front door puts that person's card into the reader, with a new PIN.
-3. The server there types the PIN. macOS logs the person in, or unlocks the desktop.
+3. The server there types the PIN, and keeps the client's keys out meanwhile. macOS logs the person in, or unlocks the
+   desktop. If the PIN didn't arrive whole, it is typed once more.
 4. The card goes out after some seconds.
 
 If something fails, the client is at the login window or the lock screen as before, and the password works.
 
-**State:** on macOS 27.3.1 the card, put in by hand, logged in and unlocked over Remote Desktop. The automatic part is
-tested on Linux only.
+**State:** on macOS 27.3.1 it unlocked a desktop in about 3.5 seconds, and logged in at the login window with the second
+try; macOS got a wrong PIN from the first one.
 
 ## Turning it on
 

@@ -35,6 +35,8 @@ pub trait Card {
     fn was_read(&self) -> bool;
     /// Whether macOS gave it the right PIN.
     fn was_opened(&self) -> bool;
+    /// How many wrong PINs macOS gave it.
+    fn refusals(&self) -> u8;
 }
 
 async fn within(limit: Duration, done: impl Fn() -> bool) -> bool {
@@ -92,8 +94,14 @@ pub async fn open(mac: &impl Mac, turn: &Turn, person: &Person, client: Weak<()>
         if left() {
             return;
         }
-        let answer = timeout(Duration::from_secs(20), mac.request(&server, &Request::Unlock { pin: card.pin() })).await;
-        if within(PIN_TIME, || card.was_opened()).await {
+        let before = card.refusals();
+        let request = Request::Unlock { pin: card.pin() };
+        // Without an answer, the PIN was wrong: the server needn't wait any longer for the desktop to open.
+        let answer = tokio::select! {
+            answer = timeout(Duration::from_secs(20), mac.request(&server, &request)) => Some(answer),
+            true = within(Duration::from_secs(20), || card.refusals() > before) => None,
+        };
+        if within(PIN_TIME, || card.was_opened() || card.refusals() > before).await && card.was_opened() {
             if *turn == Turn::LoginWindow {
                 within(READ_TIME, || matches!(mac.screen(), Some(Screen::Person { .. }))).await;
             }
@@ -101,7 +109,7 @@ pub async fn open(mac: &impl Mac, turn: &Turn, person: &Person, client: Weak<()>
             sleep(KEYCHAIN_TIME).await;
             return;
         }
-        info!(account, ?answer, "the PIN of the login card wasn't taken");
+        info!(account, refused = card.refusals() > before, ?answer, "the PIN of the login card wasn't taken");
     }
     warn!(account, "the login card didn't open the desktop; the password does");
 }
