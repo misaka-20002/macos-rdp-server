@@ -46,6 +46,9 @@ pub trait Desktop {
     /// The client has seen a picture.
     fn seen(&mut self);
     fn input(&mut self, message: &ToAgent);
+    /// The client's end of a device, with the bytes of the message. What the desktop says goes to `to` with the
+    /// `permit`, until it is hidden.
+    fn device(&mut self, message: ToAgent, bytes: Vec<u8>, permit: u32, to: &Outgoing);
 }
 
 const TICK: Duration = Duration::from_millis(50);
@@ -60,7 +63,7 @@ enum Event {
     Manager(Option<UnboundedSender<(control::FromAgent, Vec<u8>)>>),
     Orders(control::ToAgent),
     Service(Option<Outgoing>),
-    Says(ToAgent),
+    Says(ToAgent, Vec<u8>),
     Answer { ask: u32, yes: bool },
 }
 
@@ -104,7 +107,7 @@ impl<D: Desktop> Agent<D> {
                 self.wanted = None;
             }
             Event::Orders(order) => self.order(order),
-            Event::Says(message) => match message {
+            Event::Says(message, bytes) => match message {
                 ToAgent::Show { show, permit, size, keyboard, fingers } => {
                     self.wanted = Some(Wanted { show, permit, size, keyboard, fingers });
                     self.failed = None;
@@ -116,8 +119,13 @@ impl<D: Desktop> Agent<D> {
                     self.hide();
                 }
                 ToAgent::Seen => self.desktop.seen(),
-                input if self.shown => self.desktop.input(&input),
-                _ => {}
+                _ if !self.shown => {}
+                ToAgent::Sound | ToAgent::Clipboard(_) => {
+                    if let (Some(permit), Some(service)) = (self.permit, &self.service) {
+                        self.desktop.device(message, bytes, permit, service);
+                    }
+                }
+                input => self.desktop.input(&input),
             },
             Event::Answer { ask, yes } => {
                 if self.asking.take_if(|(now, _)| *now == ask).is_some() {
@@ -233,7 +241,7 @@ async fn keep<In, Out>(
     hello: Out,
     events: &UnboundedSender<Event>,
     here: impl Fn(Option<UnboundedSender<(Out, Vec<u8>)>>) -> Event,
-    says: impl Fn(In) -> Event,
+    says: impl Fn(In, Vec<u8>) -> Event,
 ) where
     In: serde::de::DeserializeOwned,
     Out: serde::Serialize + Clone,
@@ -257,7 +265,8 @@ async fn keep<In, Out>(
             };
             let reads = async {
                 loop {
-                    let _ = events.send(says(link::read(&mut from).await?.0));
+                    let (message, bytes) = link::read(&mut from).await?;
+                    let _ = events.send(says(message, bytes));
                 }
             };
             let end = tokio::select! { end = reads => end, end = writes => end };
@@ -309,7 +318,7 @@ pub async fn run(places: &Places, manager: u32, service: u32, desktop: impl Desk
     let hello = control::FromAgent::Hello { version: control::VERSION };
     tokio::join!(
         handles,
-        keep(&agents, manager, hello, &events, Event::Manager, Event::Orders),
+        keep(&agents, manager, hello, &events, Event::Manager, |order, _| Event::Orders(order)),
         keep(&desktops, service, FromAgent::Hello { version: link::VERSION }, &events, Event::Service, Event::Says),
     );
 }
@@ -365,6 +374,10 @@ mod tests {
         fn input(&mut self, _: &ToAgent) {
             self.note("input");
         }
+        fn device(&mut self, _: ToAgent, _: Vec<u8>, permit: u32, _: &Outgoing) {
+            assert_eq!(permit, 5);
+            self.note("device");
+        }
     }
 
     struct Setup {
@@ -398,7 +411,11 @@ mod tests {
     }
 
     fn show(permit: u32) -> Event {
-        Event::Says(ToAgent::Show { show: 1, permit, size: (800, 600), keyboard: Keyboard::default(), fingers: 0 })
+        says(ToAgent::Show { show: 1, permit, size: (800, 600), keyboard: Keyboard::default(), fingers: 0 })
+    }
+
+    fn says(message: ToAgent) -> Event {
+        Event::Says(message, Vec::new())
     }
 
     const INPUT: ToAgent = ToAgent::Move { x: 1, y: 1 };
@@ -407,16 +424,19 @@ mod tests {
     async fn nothing_is_shown_without_the_permit() {
         let mut s = setup(true);
         s.agent.handle(show(5));
-        s.agent.handle(Event::Says(INPUT));
+        s.agent.handle(says(INPUT));
+        s.agent.handle(says(ToAgent::Sound));
         s.agent.handle(Event::Orders(control::ToAgent::Permit { permit: 4 }));
         assert!(s.did.borrow().is_empty());
         // Whichever comes first.
         s.agent.handle(Event::Orders(control::ToAgent::Permit { permit: 5 }));
-        s.agent.handle(Event::Says(INPUT));
+        s.agent.handle(says(INPUT));
+        s.agent.handle(says(ToAgent::Sound));
         s.agent.handle(Event::Orders(control::ToAgent::Withdraw));
-        s.agent.handle(Event::Says(INPUT));
+        s.agent.handle(says(INPUT));
+        s.agent.handle(says(ToAgent::Sound));
         s.agent.handle(show(5));
-        assert_eq!(*s.did.borrow(), ["show", "input"]);
+        assert_eq!(*s.did.borrow(), ["show", "input", "device"]);
     }
 
     #[tokio::test]

@@ -10,11 +10,14 @@ publish.workspace = true
 anyhow = "1"
 async-trait = "0.1"
 clap = { version = "4", features = ["derive"] }
+clip = { path = "../clip" }
 ironrdp-acceptor = "0.12"
+ironrdp-cliprdr = "0.9"
 ironrdp-displaycontrol = "0.10"
 ironrdp-dvc = "0.10"
 ironrdp-egfx = "0.5"
 ironrdp-pdu = "0.11"
+ironrdp-rdpsnd = "0.11"
 ironrdp-server = { version = "0.14", features = ["egfx"] }
 ironrdp-svc = "0.10"
 libc = "0.2"

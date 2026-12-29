@@ -137,7 +137,7 @@ impl Client {
                     touch.touch(TouchEventPdu::new(0, vec![frame]));
                 }
             }
-            ToAgent::Show { .. } | ToAgent::Hide | ToAgent::Seen => {}
+            ToAgent::Show { .. } | ToAgent::Hide | ToAgent::Seen | ToAgent::Sound | ToAgent::Clipboard(_) => {}
         }
     }
 }

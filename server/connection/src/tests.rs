@@ -1,6 +1,7 @@
 //! Real RDP clients of two people against the whole service: the real manager and the real agents, on a Mac that is only
 //! pretended.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::Ipv4Addr;
 use std::sync::atomic::AtomicBool;
@@ -10,13 +11,18 @@ use agent::serve::{Desktop, Outgoing, Wanted};
 use ironrdp::graphics::image_processing::PixelFormat;
 use ironrdp::session::image::DecodedImage;
 use ironrdp::session::{ActiveStageBuilder, ActiveStageOutput};
+use ironrdp_cliprdr::pdu::{ClipboardFormat, ClipboardFormatId, FormatDataResponse};
+use ironrdp_cliprdr::CliprdrClient;
 use ironrdp_connector::{ClientConnector, Config, Credentials, DesktopSize as ClientSize};
 use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_dvc::DrdynvcClient;
 use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler as ClientHandler, Surface};
 use ironrdp_egfx::decode::{DecodedFrame, DecoderResult, H264Decoder};
+use ironrdp_rdpsnd::client::{Rdpsnd, RdpsndClientHandler};
+use ironrdp_rdpsnd::pdu::{AudioFormat, PitchPdu, VolumePdu, WaveFormat};
 use ironrdp_tokio::{FramedWrite as _, TokioFramed};
 use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
+use link::clipboard::{Format, Message};
 use link::control::Pin;
 use link::{FromAgent, ToAgent};
 use manager::turns::{Facts, Person, Screen, LOGIN_WINDOW};
@@ -41,6 +47,24 @@ enum Shown {
     Screen(u32, u32),
     Surface(u16, u16),
     Picture,
+    /// Whose desktop it was pasted or came from.
+    Pasted(u8),
+    Heard(u8),
+}
+
+#[derive(Debug)]
+struct Listens(UnboundedSender<Shown>, [AudioFormat; 1]);
+
+impl RdpsndClientHandler for Listens {
+    fn get_formats(&self) -> &[AudioFormat] {
+        &self.1
+    }
+    fn wave(&mut self, _: &AudioFormat, _: u32, sound: Cow<'_, [u8]>) {
+        let _ = self.0.send(Shown::Heard(sound[0]));
+    }
+    fn set_volume(&mut self, _: VolumePdu) {}
+    fn set_pitch(&mut self, _: PitchPdu) {}
+    fn close(&mut self) {}
 }
 
 struct Watches(UnboundedSender<Shown>);
@@ -145,7 +169,7 @@ fn config(name: &str) -> Config {
         autologon: false,
         #[allow(deprecated)]
         enable_audio_playback: false,
-        audio_playback_mode: Some(ironrdp_connector::AudioPlaybackMode::Disabled),
+        audio_playback_mode: Some(ironrdp_connector::AudioPlaybackMode::Client),
         compression_type: None,
         pointer_software_rendering: false,
         multitransport_flags: None,
@@ -178,9 +202,26 @@ async fn client(
     shown: UnboundedSender<Shown>,
     mut input: UnboundedReceiver<FastPathInputEvent>,
 ) -> Result<()> {
+    let pcm = AudioFormat {
+        format: WaveFormat::PCM,
+        n_channels: 2,
+        n_samples_per_sec: 44_100,
+        n_avg_bytes_per_sec: 176_400,
+        n_block_align: 4,
+        bits_per_sample: 16,
+        data: None,
+    };
+    let sound = Rdpsnd::new(Box::new(Listens(shown.clone(), [pcm])));
+    let (to, mut clipboard) = unbounded_channel();
+    let channel = CliprdrClient::new(Box::new(clip::Forward(move |message, bytes| {
+        let _ = to.send((message, bytes));
+    })));
+    let pasted = shown.clone();
     let gfx = GraphicsPipelineClient::new(Box::new(Watches(shown)), Some(Box::new(Gray)));
     let mut connector = ClientConnector::new(config(name), (Ipv4Addr::LOCALHOST, 0).into())
-        .with_static_channel(DrdynvcClient::new().with_dynamic_channel(gfx).with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new()))));
+        .with_static_channel(DrdynvcClient::new().with_dynamic_channel(gfx).with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new()))))
+        .with_static_channel(channel)
+        .with_static_channel(sound);
     let mut framed = TokioFramed::new(TcpStream::connect(address).await?);
     let upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector).await?;
     let mut tls = rustls::ClientConfig::builder()
@@ -216,8 +257,32 @@ async fn client(
     }
     .build();
     let mut image = DecodedImage::new(PixelFormat::RgbA32, PAGE.0, PAGE.1);
+    let text = ClipboardFormatId::CF_UNICODETEXT;
+    // The server is ready for the clipboard as soon as the client is connected.
+    let copies = tokio::time::sleep(Duration::from_millis(100));
+    tokio::pin!(copies);
+    let mut copied = false;
     loop {
         let outputs = tokio::select! {
+            () = &mut copies, if !copied => {
+                copied = true;
+                let clipboard = stage.get_svc_processor_mut::<CliprdrClient>().unwrap();
+                let messages = clipboard.initiate_copy(&[ClipboardFormat::new(text)])?;
+                vec![ActiveStageOutput::ResponseFrame(stage.process_svc_processor_messages(messages)?)]
+            }
+            Some((message, bytes)) = clipboard.recv() => {
+                let clipboard = stage.get_svc_processor_mut::<CliprdrClient>().unwrap();
+                let messages = match message {
+                    Message::Ask { .. } => clipboard.submit_format_data(FormatDataResponse::new_data(name.as_bytes().to_vec()))?,
+                    Message::Copied if bytes != b"[]" => clipboard.initiate_paste(text)?,
+                    Message::Data { ok: true } => {
+                        let _ = pasted.send(Shown::Pasted(bytes[0]));
+                        continue;
+                    }
+                    _ => continue,
+                };
+                vec![ActiveStageOutput::ResponseFrame(stage.process_svc_processor_messages(messages)?)]
+            }
             pdu = framed.read_pdu() => {
                 let (action, payload) = pdu?;
                 stage.process(&mut image, action, &payload, None)?
@@ -393,6 +458,28 @@ impl Desktop for FakeDesktop {
         self.picture(false);
     }
     fn input(&mut self, _: &ToAgent) {}
+    fn device(&mut self, message: ToAgent, bytes: Vec<u8>, permit: u32, to: &Outgoing) {
+        let whose = vec![(self.uid - 500) as u8; 4];
+        let (answer, bytes) = match message {
+            ToAgent::Sound => (FromAgent::Sound { permit }, whose),
+            ToAgent::Clipboard(message) => {
+                let (message, bytes) = match message {
+                    Message::Copied => (Message::Ask { format: 13 }, vec![]),
+                    // It pastes what its own person has copied, and copies something then.
+                    Message::Data { ok } => {
+                        assert!(ok);
+                        assert_eq!(bytes, person(self.uid).name.as_bytes());
+                        (Message::Copied, serde_json::to_vec(&[Format { id: 13, name: None }]).unwrap())
+                    }
+                    Message::Ask { format: 13 } => (Message::Data { ok: true }, whose),
+                    _ => return,
+                };
+                (FromAgent::Clipboard { permit, message }, bytes)
+            }
+            _ => panic!("not a device"),
+        };
+        let _ = to.send((answer, bytes));
+    }
 }
 
 /// Someone who connects.
@@ -408,23 +495,33 @@ impl Someone {
         Self { shown, keys, client: tokio::task::spawn_local(client(name, address, to, pressed)) }
     }
 
-    /// Presses Return on every page until the desktop is there. Nobody else's may show on the way.
+    /// Presses Return on every page until the desktop is there, with its clipboard and its sound. Nobody else's may show
+    /// on the way.
     async fn gets_to(&mut self, uid: u32, mac: &TheMac) {
         let mut presses = tokio::time::interval(Duration::from_millis(50));
         let end = tokio::time::sleep(Duration::from_secs(8));
         tokio::pin!(end);
-        loop {
+        let (mut there, mut pasted, mut heard) = (false, false, false);
+        while !(there && pasted && heard) {
             tokio::select! {
                 shown = self.shown.recv() => match shown {
                     Some(Shown::Screen(now, _)) if now == u32::from(width(uid)) => {
                         assert_eq!(mac.lock().unwrap().open(), HashSet::from([uid]));
-                        return;
+                        there = true;
+                    }
+                    Some(Shown::Pasted(from)) => {
+                        assert_eq!(u32::from(from) + 500, uid);
+                        pasted = true;
+                    }
+                    Some(Shown::Heard(from)) => {
+                        assert_eq!(u32::from(from) + 500, uid);
+                        heard = true;
                     }
                     Some(Shown::Screen(now, _)) => assert_eq!(now, u32::from(PAGE.0), "not a page"),
                     Some(_) => {}
                     None => panic!("the client ended: {:?}", (&mut self.client).await),
                 },
-                _ = presses.tick() => {
+                _ = presses.tick(), if !there => {
                     for flags in [KeyboardFlags::empty(), KeyboardFlags::RELEASE] {
                         let _ = self.keys.send(FastPathInputEvent::KeyboardEvent(flags, 0x1C));
                     }
@@ -437,8 +534,10 @@ impl Someone {
     /// Nothing but the own desktop is there until the end, which the server gives a reason for.
     async fn is_sent_away(mut self, uid: u32) {
         while let Some(shown) = self.shown.recv().await {
-            if let Shown::Screen(now, _) = shown {
-                assert_eq!(now, u32::from(width(uid)));
+            match shown {
+                Shown::Screen(now, _) => assert_eq!(now, u32::from(width(uid))),
+                Shown::Pasted(from) | Shown::Heard(from) => assert_eq!(u32::from(from) + 500, uid),
+                Shown::Surface(..) | Shown::Picture => {}
             }
         }
         let end = self.client.await.unwrap().unwrap_err().to_string();

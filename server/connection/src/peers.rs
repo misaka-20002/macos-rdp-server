@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::{ensure, Context as _, Result};
 use link::control::{self, FromService};
-use link::{FromAgent, ToAgent};
+use link::FromAgent;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tracing::{debug, info, warn};
@@ -15,9 +15,9 @@ use crate::hub::Event;
 /// The user of an agent, if the program at the other end is one.
 pub type Check = Box<dyn Fn(&UnixStream) -> Option<u32>>;
 
-async fn write<T: serde::Serialize>(to: &mut (impl tokio::io::AsyncWrite + Unpin), mut out: UnboundedReceiver<T>) -> Result<()> {
-    while let Some(message) = out.recv().await {
-        link::write(to, &message, &[]).await?;
+async fn write<T: serde::Serialize>(to: &mut (impl tokio::io::AsyncWrite + Unpin), mut out: UnboundedReceiver<(T, Vec<u8>)>) -> Result<()> {
+    while let Some((message, bytes)) = out.recv().await {
+        link::write(to, &message, &bytes).await?;
     }
     Ok(())
 }
@@ -88,7 +88,7 @@ async fn agent(uid: u32, peer: UnixStream, events: &UnboundedSender<Event>) -> R
     let (FromAgent::Hello { version }, _) = hello else { anyhow::bail!("it doesn't say hello") };
     ensure!(version == link::VERSION, "it has version {version} of the link, not {}", link::VERSION);
     info!(uid, "an agent is there");
-    let (out, messages) = unbounded_channel::<ToAgent>();
+    let (out, messages) = unbounded_channel();
     let _ = events.send(Event::AgentCame(uid, out.clone()));
     let reads = async {
         loop {

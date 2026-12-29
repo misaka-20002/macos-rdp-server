@@ -1,0 +1,146 @@
+//! What the client shares with this desktop besides picture and input. The work is done by the code of macrdp, each
+//! device on threads of its own; this connects it with the client while the desktop is shown.
+
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use ironrdp_cliprdr::backend::{CliprdrBackend, CliprdrBackendFactory as _};
+use ironrdp_server::{ServerEvent, ServerEventSender as _};
+use link::clipboard::Message;
+use link::FromAgent;
+use tokio::runtime::Runtime;
+use tokio::sync::mpsc::{channel, unbounded_channel};
+use tracing::{error, info, warn};
+
+use agent::serve::Outgoing;
+
+use crate::audio::Tap;
+use crate::clipboard::MacCliprdr;
+
+/// Something that goes wrong in one device must not end the others.
+fn alone<T>(what: &str, work: impl FnOnce() -> T) -> Option<T> {
+    let done = catch_unwind(AssertUnwindSafe(work));
+    if done.is_err() {
+        error!("the {what} failed, and is off");
+    }
+    done.ok()
+}
+
+/// Who gets what the desktop's clipboard says.
+type Client = Arc<Mutex<Option<(u32, Outgoing)>>>;
+
+struct Clipboard {
+    /// Other apps can take long to hand over what they copied, which nothing else here has to wait for.
+    threads: Runtime,
+    /// It also notices what is copied while no client is there.
+    mac: MacCliprdr,
+    client: Client,
+    /// For the client that is there.
+    channel: Option<Box<dyn CliprdrBackend>>,
+}
+
+impl Clipboard {
+    fn new() -> std::io::Result<Self> {
+        // What an agent that was killed left behind.
+        std::thread::spawn(|| {
+            crate::file_promise::reap_stale();
+            crate::file_promise_lazy::reap_stale();
+        });
+        let threads =
+            tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("clipboard").enable_all().build()?;
+        let client = Client::default();
+        let (events, mut said) = unbounded_channel();
+        let to = Arc::clone(&client);
+        threads.spawn(async move {
+            while let Some(event) = said.recv().await {
+                let ServerEvent::Clipboard(message) = event else { continue };
+                let Some((message, bytes)) = clip::outgoing(message) else { continue };
+                if let Some((permit, to)) = &*to.lock().unwrap_or_else(PoisonError::into_inner) {
+                    let _ = to.send((FromAgent::Clipboard { permit: *permit, message }, bytes));
+                }
+            }
+        });
+        let mut mac = MacCliprdr::new(true, true);
+        let inside = threads.enter();
+        mac.set_sender(events);
+        drop(inside);
+        Ok(Self { threads, mac, client, channel: None })
+    }
+
+    fn client_says(&mut self, message: Message, bytes: Vec<u8>, permit: u32, to: &Outgoing) {
+        let _inside = self.threads.enter();
+        if self.channel.is_none() {
+            // It is only useful once the client has said what it has.
+            if message != Message::Copied {
+                return;
+            }
+            info!("the clipboard is shared with the client");
+            *self.client.lock().unwrap_or_else(PoisonError::into_inner) = Some((permit, to.clone()));
+            let mut channel = self.mac.build_cliprdr_backend();
+            channel.on_ready();
+            self.channel = Some(channel);
+        }
+        if let Some(channel) = &mut self.channel {
+            clip::deliver(channel.as_mut(), message, bytes);
+        }
+    }
+
+    fn client_goes(&mut self) {
+        *self.client.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let _inside = self.threads.enter();
+        // Takes away what can't be read any more without the client.
+        self.channel = None;
+    }
+}
+
+pub struct Devices {
+    clipboard: Option<Clipboard>,
+    sound: Option<Tap>,
+}
+
+impl Devices {
+    /// The login window has no clipboard.
+    pub fn new(login_window: bool) -> Self {
+        let clipboard = if login_window { None } else { alone("clipboard", Clipboard::new) };
+        let clipboard = clipboard.and_then(|made| made.inspect_err(|error| warn!(%error, "no clipboard")).ok());
+        Self { clipboard, sound: None }
+    }
+
+    pub fn clipboard(&mut self, message: Message, bytes: Vec<u8>, permit: u32, to: &Outgoing) {
+        let Some(clipboard) = &mut self.clipboard else { return };
+        if alone("clipboard", || clipboard.client_says(message, bytes, permit, to)).is_none() {
+            self.clipboard_fails();
+        }
+    }
+
+    fn clipboard_fails(&mut self) {
+        // Its threads may hang, and dropping them waits.
+        std::mem::forget(self.clipboard.take());
+    }
+
+    /// The Mac's sound goes to the client from now on. `display` is the one that is shown.
+    pub fn sound(&mut self, display: u32, permit: u32, to: &Outgoing) {
+        if self.sound.is_some() {
+            return;
+        }
+        let (out, mut sound) = channel(50);
+        self.sound = alone("sound", || Tap::new(display, out));
+        let to = to.clone();
+        tokio::spawn(async move {
+            while let Some((sound, ..)) = sound.recv().await {
+                if to.send((FromAgent::Sound { permit }, sound)).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// The desktop isn't shown any more.
+    pub fn client_goes(&mut self) {
+        self.sound = None;
+        let Some(clipboard) = &mut self.clipboard else { return };
+        if alone("clipboard", || clipboard.client_goes()).is_none() {
+            self.clipboard_fails();
+        }
+    }
+}

@@ -21,6 +21,7 @@ use screencapturekit::stream::delegate_trait::ErrorHandler;
 use tracing::{info, warn};
 
 use crate::client::Client;
+use crate::devices::Devices;
 use crate::screen::{fit_or_main, Screen};
 use crate::videotoolbox::{EncodedFrame, Encoder};
 use agent::flow::Flow;
@@ -179,6 +180,7 @@ pub struct ThisDesktop {
     pipeline: SharedPipeline,
     screen: Screen,
     client: Client,
+    devices: Devices,
     /// Keeps the display on.
     awake: Option<Child>,
 }
@@ -191,6 +193,7 @@ impl ThisDesktop {
             pipeline: SharedPipeline::default(),
             screen: Screen::default(),
             client: Client::new(options)?,
+            devices: Devices::new(at_login_window()),
             awake: None,
         })
     }
@@ -270,6 +273,7 @@ impl Desktop for ThisDesktop {
 
     fn hide(&mut self) {
         self.stop();
+        self.devices.client_goes();
         // Its touch screen is for this display.
         self.client.left();
         self.screen.remove();
@@ -333,6 +337,13 @@ impl Desktop for ThisDesktop {
     fn input(&mut self, message: &ToAgent) {
         if self.shown.is_some() {
             self.client.post(message);
+        }
+    }
+    fn device(&mut self, message: ToAgent, bytes: Vec<u8>, permit: u32, to: &Outgoing) {
+        match message {
+            ToAgent::Clipboard(message) => self.devices.clipboard(message, bytes, permit, to),
+            ToAgent::Sound if !at_login_window() => self.devices.sound(CGDisplay::main().id, permit, to),
+            _ => {}
         }
     }
 }

@@ -13,6 +13,10 @@ use link::control::Places;
 // not a path here, because it has modules of its own.
 #[cfg(target_os = "macos")]
 #[allow(dead_code, unused_imports)]
+#[path = "../../../macrdp-kerberos/src/aac.rs"]
+mod aac;
+#[cfg(target_os = "macos")]
+#[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/alert.rs"]
 mod alert;
 #[cfg(target_os = "macos")]
@@ -20,9 +24,29 @@ mod alert;
 #[path = "../../../macrdp-kerberos/src/ask_dialog.rs"]
 mod ask_dialog;
 #[cfg(target_os = "macos")]
+#[allow(dead_code, unused_imports)]
+#[path = "../../../macrdp-kerberos/src/audio.rs"]
+mod audio;
+#[cfg(target_os = "macos")]
+#[allow(dead_code, unused_imports)]
+#[path = "../../../macrdp-kerberos/src/audio_driver.rs"]
+mod audio_driver;
+#[cfg(target_os = "macos")]
+#[allow(dead_code, unused_imports)]
+#[path = "../../../macrdp-kerberos/src/audio_stale.rs"]
+mod audio_stale;
+#[cfg(target_os = "macos")]
 mod capture;
 #[cfg(target_os = "macos")]
 mod client;
+#[cfg(target_os = "macos")]
+#[allow(dead_code, unused_imports)]
+#[path = "../../../macrdp-kerberos/src/clipboard.rs"]
+mod clipboard;
+#[cfg(target_os = "macos")]
+#[allow(dead_code, unused_imports)]
+#[path = "../../../macrdp-kerberos/src/clipboard_rich.rs"]
+mod clipboard_rich;
 #[cfg(target_os = "macos")]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/command.rs"]
@@ -36,7 +60,21 @@ mod config_bool;
 #[path = "../../../macrdp-kerberos/src/console.rs"]
 mod console;
 #[cfg(target_os = "macos")]
+#[allow(dead_code, unused_imports)]
+#[path = "../../../macrdp-kerberos/src/core_audio.rs"]
+mod core_audio;
+#[cfg(target_os = "macos")]
 mod cursor;
+#[cfg(target_os = "macos")]
+mod devices;
+#[cfg(target_os = "macos")]
+#[allow(dead_code, unused_imports)]
+#[path = "../../../macrdp-kerberos/src/file_promise.rs"]
+mod file_promise;
+#[cfg(target_os = "macos")]
+#[allow(dead_code, unused_imports)]
+#[path = "../../../macrdp-kerberos/src/file_promise_lazy.rs"]
+mod file_promise_lazy;
 #[cfg(target_os = "macos")]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/h264_sps.rs"]
@@ -66,6 +104,10 @@ mod main_display;
 mod monitor_layout;
 #[cfg(target_os = "macos")]
 #[allow(dead_code, unused_imports)]
+#[path = "../../../macrdp-kerberos/src/reaper.rs"]
+mod reaper;
+#[cfg(target_os = "macos")]
+#[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/runloop_thread.rs"]
 mod runloop_thread;
 #[cfg(target_os = "macos")]
@@ -76,6 +118,10 @@ mod show;
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/side_thread.rs"]
 mod side_thread;
+#[cfg(target_os = "macos")]
+#[allow(dead_code, unused_imports)]
+#[path = "../../../macrdp-kerberos/src/speaker.rs"]
+mod speaker;
 #[cfg(target_os = "macos")]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/switcher_hud.rs"]
@@ -101,18 +147,32 @@ mod virtual_display;
 #[path = "../../../macrdp-kerberos/src/virtual_hid.rs"]
 mod virtual_hid;
 #[cfg(target_os = "macos")]
-use for_macrdp::{boost_thread_qos, multi_monitor, shield, time_limits, RESYNC_AUDIO, RESYNC_VIDEO};
+use for_macrdp::{
+    boost_thread_qos, multi_monitor, permissions, shield, time_limits, AUDIO_STREAM_BUILDS, REBIND_AUDIO, RESYNC_AUDIO,
+    RESYNC_VIDEO,
+};
 
 /// What the shared parts want of the rest of macrdp.
 #[cfg(target_os = "macos")]
 mod for_macrdp {
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
 
     /// Of macrdp's shortcut that starts its picture and sound again.
     pub static RESYNC_VIDEO: AtomicBool = AtomicBool::new(false);
     pub static RESYNC_AUDIO: AtomicBool = AtomicBool::new(false);
 
+    /// For a display that changes under the sound, which doesn't happen here before the picture is there.
+    pub static REBIND_AUDIO: AtomicBool = AtomicBool::new(false);
+    pub static AUDIO_STREAM_BUILDS: AtomicU64 = AtomicU64::new(0);
+
     pub fn boost_thread_qos() {}
+
+    pub mod permissions {
+        /// The picture is there already when the sound starts.
+        pub fn screen_allowed() -> bool {
+            true
+        }
+    }
 
     pub mod multi_monitor {
         /// It stays empty: only the main display is shown.

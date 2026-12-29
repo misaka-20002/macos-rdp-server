@@ -1,16 +1,19 @@
 //! All clients and all agents, and the manager between them. Everything that happens is handled here, one after the other.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
 use ironrdp_server::{ErrorInfoDisconnectHandle, KeyboardEvent, MouseEvent};
 use link::control::{self, Choice, FromService, Reason, ToService};
-use link::{FromAgent, Keyboard, ToAgent};
+use link::{FromAgent, Keyboard};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tracing::{info, warn};
 
+use crate::devices::{self, Agent, Devices};
 use crate::graphics::Graphics;
 use crate::stage::{Shows, Stage};
 
@@ -20,10 +23,10 @@ pub type Who = Arc<Mutex<Option<(Vec<String>, String)>>>;
 pub enum Event {
     Client(u32, FromClient),
     /// An agent of this user is there.
-    AgentCame(u32, UnboundedSender<ToAgent>),
+    AgentCame(u32, Agent),
     Agent(u32, FromAgent, Vec<u8>),
-    AgentGone(u32, UnboundedSender<ToAgent>),
-    ManagerCame(UnboundedSender<FromService>),
+    AgentGone(u32, Agent),
+    ManagerCame(UnboundedSender<(FromService, Vec<u8>)>),
     Manager(ToService),
     ManagerGone,
 }
@@ -41,6 +44,7 @@ pub enum FromClient {
     Mouse(MouseEvent),
     TouchScreen { fingers: u16 },
     Touch(Vec<link::Finger>),
+    Device(devices::Event),
     Left,
 }
 
@@ -49,6 +53,7 @@ struct Client {
     end: ErrorInfoDisconnectHandle,
     keyboard: Keyboard,
     fingers: u16,
+    devices: Rc<RefCell<Devices>>,
     /// Once it can show pictures, and until it is told to leave.
     stage: Option<Stage<Graphics>>,
 }
@@ -56,8 +61,8 @@ struct Client {
 #[derive(Default)]
 pub struct Hub {
     clients: HashMap<u32, Client>,
-    agents: HashMap<u32, UnboundedSender<ToAgent>>,
-    manager: Option<UnboundedSender<FromService>>,
+    agents: HashMap<u32, Agent>,
+    manager: Option<UnboundedSender<(FromService, Vec<u8>)>>,
     shows: Shows,
 }
 
@@ -87,7 +92,7 @@ impl Hub {
 
     fn tell(&self, message: FromService) {
         if let Some(manager) = &self.manager {
-            let _ = manager.send(message);
+            let _ = manager.send((message, Vec::new()));
         }
     }
 
@@ -95,7 +100,7 @@ impl Hub {
         for (id, client) in &mut self.clients {
             let late = client.stage.as_mut().and_then(Stage::tick);
             if let (Some(permit), Some(manager)) = (late, &self.manager) {
-                let _ = manager.send(FromService::NoPicture { client: *id, permit });
+                let _ = manager.send((FromService::NoPicture { client: *id, permit }, Vec::new()));
             }
         }
     }
@@ -187,7 +192,7 @@ impl Hub {
 
     fn client(&mut self, id: u32, event: FromClient) {
         if let FromClient::Connects { who, end } = event {
-            self.clients.insert(id, Client { who, end, keyboard: Keyboard::default(), fingers: 0, stage: None });
+            self.clients.insert(id, Client { who, end, keyboard: Keyboard::default(), fingers: 0, devices: Rc::default(), stage: None });
             return;
         }
         let Some(client) = self.clients.get_mut(&id) else { return };
@@ -198,7 +203,7 @@ impl Hub {
             }
             FromClient::Ready(graphics) => {
                 let (size, shows) = (graphics.client_size(), self.shows.clone());
-                let stage = Stage::new(graphics, size, client.keyboard, client.fingers, shows);
+                let stage = Stage::new(graphics, size, client.keyboard, client.fingers, Rc::clone(&client.devices), shows);
                 client.stage = Some(stage);
                 let client = &self.clients[&id];
                 self.came(id, client);
@@ -207,6 +212,10 @@ impl Hub {
             FromClient::TouchScreen { fingers } => {
                 client.fingers = fingers;
                 client.stage.iter_mut().for_each(|stage| stage.set_fingers(fingers));
+                None
+            }
+            FromClient::Device(event) => {
+                client.devices.borrow_mut().client(event);
                 None
             }
             FromClient::Left => {

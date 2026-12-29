@@ -4,6 +4,7 @@
 //!
 //! A message is two lengths, a JSON value, and bytes that belong to it, such as an encoded picture.
 
+pub mod clipboard;
 pub mod control;
 mod private_file;
 
@@ -16,10 +17,11 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 /// Both sides have to have the same.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 const MAX_VALUE: usize = 64 * 1024;
-const MAX_BYTES: usize = 64 * 1024 * 1024;
+/// A copied picture of a large screen is not compressed.
+pub const MAX_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Button {
@@ -75,6 +77,10 @@ pub enum ToAgent {
     Fingers(Vec<Finger>),
     /// 120 is one notch. Up and right are positive.
     Wheel { x: i16, y: i16 },
+    /// Send the sound too, instead of playing it on the Mac, until [`Self::Hide`].
+    Sound,
+    /// For as long as the desktop is shown.
+    Clipboard(clipboard::Message),
 }
 
 /// How many pictures an agent sends before the client has seen the first of them.
@@ -89,6 +95,9 @@ pub enum FromAgent {
     Picture { show: u32, width: u16, height: u16, key: bool },
     /// The desktop can't be shown.
     Failed { show: u32, reason: String },
+    /// About 20 ms of sound come with this: 44.1 kHz, two channels, 16 bits. Silence isn't sent.
+    Sound { permit: u32 },
+    Clipboard { permit: u32, message: clipboard::Message },
 }
 
 pub async fn write<T: Serialize>(to: &mut (impl AsyncWrite + Unpin), value: &T, bytes: &[u8]) -> io::Result<()> {

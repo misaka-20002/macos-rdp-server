@@ -239,7 +239,24 @@ impl RdpsndServerHandler for MacRdpsndBackend {
             use_aac,
             "rdpsnd audio streaming starting (format negotiated by the crate)"
         );
+        self.run(use_aac);
+        Ok(())
+    }
 
+    fn stop(&mut self) {
+        // Retire our capture loop, but only if it is still the active one — a
+        // newer connection may have already superseded us.
+        let _ = self.generation.compare_exchange(
+            self.my_gen,
+            self.my_gen + 1,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+    }
+}
+
+impl MacRdpsndBackend {
+    fn run(&mut self, use_aac: bool) {
         // Claim a fresh generation. Any capture loop from a previous
         // connection sees the bump on its next iteration and exits, so it
         // never feeds the shared event channel alongside this one.
@@ -297,18 +314,39 @@ impl RdpsndServerHandler for MacRdpsndBackend {
                 });
             })
             .expect("spawn audio capture thread");
-        Ok(())
     }
+}
 
-    fn stop(&mut self) {
-        // Retire our capture loop, but only if it is still the active one — a
-        // newer connection may have already superseded us.
-        let _ = self.generation.compare_exchange(
-            self.my_gen,
-            self.my_gen + 1,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        );
+/// The Mac's sound without an RDP channel, for the session agent
+/// (`server/agent`). Ends when it is dropped.
+#[allow(dead_code)]
+pub struct Tap(MacRdpsndBackend);
+
+#[allow(dead_code)]
+impl Tap {
+    /// Sends PCM in [`pcm_format`] to `to`. On the server's own speaker if the
+    /// driver is there, or else as captured with `display`.
+    pub fn new(display: u32, to: mpsc::Sender<AudioWave>) -> Self {
+        let mut backend = MacRdpsndBackend {
+            sender: Arc::default(),
+            audio_sender: Arc::new(Mutex::new(Some(to))),
+            generation: Arc::default(),
+            my_gen: 0,
+            formats: Vec::new(),
+            display_suppressed: None,
+            mute_on_minimize: false,
+            aac_bitrate: 0,
+            target_display_id: Some(display),
+            remote_speaker: true,
+        };
+        backend.run(false);
+        Self(backend)
+    }
+}
+
+impl Drop for Tap {
+    fn drop(&mut self) {
+        self.0.stop();
     }
 }
 

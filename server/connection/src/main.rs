@@ -33,6 +33,8 @@ use tracing::{info, warn};
 #[allow(dead_code)]
 #[path = "../../../macrdp-kerberos/src/allowed_user.rs"]
 mod allowed_user;
+mod clipboard;
+mod devices;
 mod graphics;
 mod hub;
 #[allow(dead_code)]
@@ -44,6 +46,7 @@ mod page;
 #[path = "../../../macrdp-kerberos/src/peer_signature.rs"]
 mod peer_signature;
 mod peers;
+mod sound;
 mod stage;
 #[cfg(test)]
 mod tests;
@@ -125,7 +128,8 @@ impl RdpServerDisplay for Display {
         client_size
     }
 
-    async fn updates(&mut self, _ctx: DisplayContext) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
+    async fn updates(&mut self, ctx: DisplayContext) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
+        self.events.send(FromClient::Device(devices::Event::Minimized(ctx.display_suppressed)));
         Ok(Box::new(Pointer { shown: false }))
     }
 
@@ -218,6 +222,8 @@ fn server(address: SocketAddr, security: Security, who: &Who, ready: Arc<Notify>
         .with_input_handler(Input(events.clone()))
         .with_display_handler(Display { size, events: events.clone() })
         .with_gfx_factory(Some(Box::new(graphics)))
+        .with_cliprdr_factory(Some(Box::new(clipboard::Factory { events: events.clone(), to_client: None })))
+        .with_sound_factory(Some(Box::new(sound::Factory { events: events.clone(), to_client: None })))
         .with_rdpei_factory(Some(Box::new(touch::Factory(events.clone()))))
         .with_connection_handler(Some(Box::new(watch)))
         .with_honor_client_desktop_size(Some(LARGEST))

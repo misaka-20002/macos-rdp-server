@@ -1,0 +1,15 @@
+[package]
+name = "clip"
+description = "Between IronRDP's clipboard channel and the clipboard messages of the link"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ironrdp-cliprdr = "0.9"
+ironrdp-core = "0.3"
+link = { path = "../link" }
+serde = "1"
+serde_json = "1"
+tracing = "0.1"

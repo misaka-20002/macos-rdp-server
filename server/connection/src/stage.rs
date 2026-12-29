@@ -1,7 +1,7 @@
 //! What one client sees: a page of this service, or the desktop of an agent. The manager decides which; changing between
 //! them never touches the client's connection.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::Duration;
@@ -9,10 +9,10 @@ use std::time::Duration;
 use ironrdp_server::{KeyboardEvent, MouseButton, MouseEvent};
 use link::control::{Choice, Page};
 use link::{Button, Finger, FromAgent, Keyboard, ToAgent};
-use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::Instant;
 use tracing::{info, warn};
 
+use crate::devices::{Agent, Devices};
 use crate::page::{button_at, words, Words};
 
 /// How long an agent may take to its first picture, or to come back.
@@ -21,6 +21,8 @@ const OPENING: Duration = Duration::from_secs(12);
 const UNSEEN: Duration = Duration::from_secs(1);
 /// How long the client's window has to keep its size.
 const SETTLED: Duration = Duration::from_millis(400);
+/// The user ID of its agent.
+const LOGIN_WINDOW: u32 = 0;
 const ESCAPE: u8 = 0x01;
 const ENTER: u8 = 0x1C;
 
@@ -47,7 +49,7 @@ struct Desktop {
     uid: u32,
     permit: u32,
     /// None while its agent isn't there.
-    agent: Option<UnboundedSender<ToAgent>>,
+    agent: Option<Agent>,
 }
 
 /// Counts what is shown, over all clients: an agent serves one after the other.
@@ -55,6 +57,8 @@ pub type Shows = Rc<Cell<u32>>;
 
 pub struct Stage<C> {
     client: C,
+    /// They follow the desktop, except for the login window, which has no use for them.
+    devices: Rc<RefCell<Devices>>,
     shows: Shows,
     on: On,
     since: Instant,
@@ -79,9 +83,17 @@ pub struct Stage<C> {
 
 impl<C: Client> Stage<C> {
     /// Begins with a page.
-    pub fn new(client: C, window: (u16, u16), keyboard: Keyboard, fingers: u16, shows: Shows) -> Self {
+    pub fn new(
+        client: C,
+        window: (u16, u16),
+        keyboard: Keyboard,
+        fingers: u16,
+        devices: Rc<RefCell<Devices>>,
+        shows: Shows,
+    ) -> Self {
         let mut stage = Self {
             client,
+            devices,
             shows,
             on: On::Page,
             since: Instant::now(),
@@ -110,7 +122,7 @@ impl<C: Client> Stage<C> {
 
     fn tell(&self, message: ToAgent) {
         if let Some(agent) = self.desktop.as_ref().and_then(|desktop| desktop.agent.as_ref()) {
-            let _ = agent.send(message);
+            let _ = agent.send((message, Vec::new()));
         }
     }
 
@@ -127,7 +139,7 @@ impl<C: Client> Stage<C> {
     }
 
     /// Shows a desktop as soon as its first picture is there.
-    pub fn show_desktop(&mut self, uid: u32, permit: u32, agent: Option<UnboundedSender<ToAgent>>) {
+    pub fn show_desktop(&mut self, uid: u32, permit: u32, agent: Option<Agent>) {
         self.leave_desktop();
         self.desktop = Some(Desktop { uid, permit, agent });
         self.open();
@@ -135,6 +147,7 @@ impl<C: Client> Stage<C> {
 
     /// Nothing of the desktop comes here after this.
     pub fn leave_desktop(&mut self) {
+        self.devices.borrow_mut().desktop_goes();
         self.tell(ToAgent::Hide);
         self.desktop = None;
     }
@@ -156,7 +169,7 @@ impl<C: Client> Stage<C> {
         });
     }
 
-    pub fn agent_came(&mut self, uid: u32, agent: &UnboundedSender<ToAgent>) {
+    pub fn agent_came(&mut self, uid: u32, agent: &Agent) {
         if let Some(desktop) = self.desktop.as_mut().filter(|desktop| desktop.uid == uid) {
             desktop.agent = Some(agent.clone());
             self.open();
@@ -167,6 +180,7 @@ impl<C: Client> Stage<C> {
         if let Some(desktop) = self.desktop.as_mut().filter(|desktop| desktop.uid == uid) {
             warn!(uid, "the agent of the desktop is gone");
             desktop.agent = None;
+            self.devices.borrow_mut().desktop_goes();
             self.change(On::Opening);
         }
     }
@@ -208,6 +222,9 @@ impl<C: Client> Stage<C> {
                 warn!(uid, reason, "the desktop can't be shown");
                 return Some(desktop.permit);
             }
+            FromAgent::Sound { permit } | FromAgent::Clipboard { permit, .. } if permit == desktop.permit => {
+                self.devices.borrow_mut().desktop_says(message, bytes);
+            }
             // Of a desktop that the client may not see any more.
             _ => {}
         }
@@ -222,6 +239,10 @@ impl<C: Client> Stage<C> {
             info!(width, height, ms = self.since.elapsed().as_millis(), "the desktop's first picture is there");
             self.client.desktop(width, height);
             self.change(On::Desktop);
+            let desktop = self.desktop.as_ref().filter(|desktop| desktop.uid != LOGIN_WINDOW);
+            if let Some(agent) = desktop.and_then(|desktop| desktop.agent.as_ref()) {
+                self.devices.borrow_mut().desktop_comes(agent);
+            }
         }
         let sent = self.client.picture(h264);
         if let Some(number) = sent {
@@ -379,17 +400,17 @@ mod tests {
     const SIZE: (u16, u16) = (800, 600);
 
     /// A client that sees the desktop of user 501, except for its pictures.
-    fn stage() -> (Stage<Fake>, UnboundedReceiver<ToAgent>, Log) {
+    fn stage() -> (Stage<Fake>, UnboundedReceiver<(ToAgent, Vec<u8>)>, Log) {
         let (agent, told) = unbounded_channel();
         let log = Log::default();
-        let mut stage = Stage::new(Fake(Rc::clone(&log), 0), SIZE, KEYBOARD, 0, Shows::default());
+        let mut stage = Stage::new(Fake(Rc::clone(&log), 0), SIZE, KEYBOARD, 0, Rc::default(), Shows::default());
         stage.show_desktop(501, 7, Some(agent));
         log.borrow_mut().clear();
         (stage, told, log)
     }
 
-    fn told(agent: &mut UnboundedReceiver<ToAgent>) -> Vec<ToAgent> {
-        std::iter::from_fn(|| agent.try_recv().ok()).collect()
+    fn told(agent: &mut UnboundedReceiver<(ToAgent, Vec<u8>)>) -> Vec<ToAgent> {
+        std::iter::from_fn(|| agent.try_recv().ok()).map(|(message, _)| message).collect()
     }
 
     fn picture(show: u32, key: bool) -> FromAgent {

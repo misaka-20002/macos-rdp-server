@@ -1,0 +1,72 @@
+//! What a client shares with the desktop besides picture and input. It comes and goes with the desktop that the client
+//! sees, while the client's channels stay open. Each device is on its own: without its channel, or if the agent can't do
+//! it, the others go on.
+
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+use ironrdp_server::{AudioWave, ServerEvent};
+use link::clipboard::Message;
+use link::{FromAgent, ToAgent};
+use tokio::sync::mpsc::{Sender, UnboundedSender};
+
+use crate::clipboard::Clipboard;
+use crate::sound::Sound;
+
+/// The way to an agent, with the bytes that belong to a message.
+pub type Agent = UnboundedSender<(ToAgent, Vec<u8>)>;
+
+/// From the client's channels.
+pub enum Event {
+    HasClipboard(UnboundedSender<ServerEvent>),
+    Clipboard(Message, Vec<u8>),
+    HasSound(Sender<AudioWave>),
+    /// Is set while the client's window is minimized.
+    Minimized(Arc<AtomicBool>),
+}
+
+#[derive(Default)]
+pub struct Devices {
+    /// The agent of the desktop that has them.
+    desktop: Option<Agent>,
+    clipboard: Clipboard,
+    sound: Sound,
+}
+
+impl Devices {
+    pub fn client(&mut self, event: Event) {
+        match event {
+            Event::HasClipboard(client) => self.clipboard.opens(client),
+            Event::Clipboard(message, bytes) => self.clipboard.client_says(message, bytes, self.desktop.as_ref()),
+            Event::HasSound(client) => self.sound.opens(client, self.desktop.as_ref()),
+            Event::Minimized(minimized) => self.sound.minimized = Some(minimized),
+        }
+    }
+
+    /// The client sees a desktop. It may have the devices already.
+    pub fn desktop_comes(&mut self, agent: &Agent) {
+        if self.desktop.is_none() {
+            self.clipboard.desktop_comes(agent);
+            self.sound.desktop_comes(agent);
+            self.desktop = Some(agent.clone());
+        }
+    }
+
+    pub fn desktop_goes(&mut self) {
+        if self.desktop.take().is_some() {
+            self.clipboard.desktop_goes();
+        }
+    }
+
+    /// From the desktop that has them.
+    pub fn desktop_says(&mut self, message: &FromAgent, bytes: &[u8]) {
+        if self.desktop.is_none() {
+            return;
+        }
+        match message {
+            FromAgent::Clipboard { message, .. } => self.clipboard.desktop_says(message.clone(), bytes.to_vec()),
+            FromAgent::Sound { .. } => self.sound.plays(bytes),
+            _ => {}
+        }
+    }
+}
