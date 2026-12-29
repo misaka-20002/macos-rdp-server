@@ -17,6 +17,9 @@ Clipboard and sound belong to the desktop that the client sees (`connection/src/
 client's clipboard holds nothing of the Mac. The login window has neither. The sound comes from the installed app's
 "Remote Audio" speaker, or else is captured from macOS. One of them failing leaves the rest as it was.
 
+Before an agent makes a display for a client, it ends the installed server of the same person, whose display would be in
+the way. Connecting to the front door starts that one again.
+
 An agent sends pictures only while the manager's permit and the connection service's wish have the same number. It locks
 its desktop by itself if the manager goes away. The manager and the service take only programs of the same developer
 team, each in the account that it belongs to.

@@ -10,7 +10,7 @@ use core_graphics::display::CGDisplay;
 use tracing::{info, warn};
 
 use crate::virtual_display::{fit_scale, VirtualDisplay};
-use crate::{input, main_display};
+use crate::{input, main_display, old_server};
 
 /// macOS gives displays with the same product the same mode, and refuses a second one with the same serial too. So both
 /// differ from those of macrdp ("macr", "macH").
@@ -75,9 +75,8 @@ impl Screen {
         self.display.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Makes the display, or changes its size, and makes it the main one. Gives its ID, and
-    /// whether it is new. May take seconds.
-    pub fn fit(&self, asked: u32, size: (u16, u16), windows: bool) -> Result<(u32, bool)> {
+    /// Makes the display, or changes its size, and makes it the main one. Gives its ID. May take seconds.
+    pub fn fit(&self, asked: u32, size: (u16, u16), windows: bool) -> Result<u32> {
         let since = Instant::now();
         let mut display = self.display();
         self.still_wanted(asked)?;
@@ -94,6 +93,10 @@ impl Screen {
                 true
             }
             none => {
+                // The login window has none.
+                if windows {
+                    old_server::end();
+                }
                 *none = Some(create(size)?);
                 true
             }
@@ -112,7 +115,7 @@ impl Screen {
                 info!(windows, "brought the windows to the client's display");
             });
         }
-        Ok((id, made))
+        Ok(id)
     }
 
     /// The windows go to another display.
@@ -128,10 +131,10 @@ impl Screen {
 }
 
 /// The display to show: one of the client's own if it works.
-pub fn fit_or_main(screen: &Screen, asked: u32, size: (u16, u16), windows: bool) -> Result<(u32, bool)> {
+pub fn fit_or_main(screen: &Screen, asked: u32, size: (u16, u16), windows: bool) -> Result<u32> {
     screen.fit(asked, size, windows).or_else(|error| {
         screen.still_wanted(asked)?;
         warn!(error = format!("{error:#}"), "no display of the client's own; showing the main one");
-        Ok((CGDisplay::main().id, false))
+        Ok(CGDisplay::main().id)
     })
 }

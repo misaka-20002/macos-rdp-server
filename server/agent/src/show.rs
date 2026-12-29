@@ -34,8 +34,6 @@ const LARGEST: (u16, u16) = (4096, 2304);
 
 /// How long a new display may take to be known everywhere.
 const APPEARS: Duration = Duration::from_secs(2);
-/// When the capture of a display that was new starts again, see [`Shown::doubtful`].
-const SETTLED: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 struct Pipeline {
@@ -73,9 +71,6 @@ struct Shown {
     /// How many pictures macOS has given.
     pictures: Arc<AtomicU32>,
     since: Instant,
-    /// The display was made just before, beside another one. The client then saw an empty desktop, while its input went
-    /// to the right one, until the capture started again (macOS 27.3.1). Why isn't known.
-    doubtful: bool,
 }
 
 impl Drop for Shown {
@@ -131,7 +126,7 @@ fn find_display(id: u32) -> Result<SCDisplay> {
 }
 
 /// Sends a display in this size.
-fn start(show: u32, (id, new): (u32, bool), (width, height): (u16, u16), pipeline: SharedPipeline, to: &Outgoing) -> Result<Shown> {
+fn start(show: u32, id: u32, (width, height): (u16, u16), pipeline: SharedPipeline, to: &Outgoing) -> Result<Shown> {
     let display = find_display(id)?;
     let mut encoder = Encoder::new(width, height, FPS, BITRATE, 60.0)?;
     let encoded = encoder.take_receiver().context("no output")?;
@@ -181,8 +176,7 @@ fn start(show: u32, (id, new): (u32, bool), (width, height): (u16, u16), pipelin
         SCStreamOutputType::Screen,
     );
     stream.start_capture().map_err(|error| anyhow!("the capture doesn't start: {error:?}"))?;
-    let doubtful = new && CGDisplay::active_displays().is_ok_and(|displays| displays.len() > 1);
-    Ok(Shown { stream, stopped, display: id, size: (width, height), pictures, since: Instant::now(), doubtful })
+    Ok(Shown { stream, stopped, display: id, size: (width, height), pictures, since: Instant::now() })
 }
 
 pub struct ThisDesktop {
@@ -250,7 +244,7 @@ impl Desktop for ThisDesktop {
             let display = if login_window || crate::console::on_console() {
                 fit_or_main(&screen, asked, size, !login_window)
             } else {
-                Ok((CGDisplay::main().id, false))
+                Ok(CGDisplay::main().id)
             };
             let shown = display.and_then(|display| start(show, display, size, pipeline, &to));
             info!(show, ?size, ok = shown.is_ok(), ms = since.elapsed().as_millis(), "the capture started");
@@ -281,7 +275,6 @@ impl Desktop for ThisDesktop {
         lock(&self.pipeline).send(Flow::lost);
         anyhow::ensure!(!shown.stopped.load(Ordering::Relaxed), "macOS stopped the capture");
         anyhow::ensure!(shown.display == CGDisplay::main().id, "another display is the main one now");
-        anyhow::ensure!(!shown.doubtful || shown.since.elapsed() < SETTLED, "its display was new; capturing it again");
         Ok(())
     }
 
