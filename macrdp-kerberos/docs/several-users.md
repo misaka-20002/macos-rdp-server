@@ -24,7 +24,7 @@ client ── TLS, Kerberos ──> macrdp --front-door ──┬── session.
 | The Mac's screen shows | The client gets |
 |---|---|
 | its person's desktop | that desktop |
-| the login window | the login window; after the login, the desktop |
+| the login window | the login window; after the login, the desktop. With a [login card](login-card.md), only the desktop |
 | another person's locked desktop | the login window |
 | another person's desktop in use | a page that says so. If the person continues, the other one is asked |
 
@@ -35,7 +35,8 @@ client ── TLS, Kerberos ──> macrdp --front-door ──┬── session.
   a connection can't move from one server to another. The Remote Desktop client of Windows does that. One that
   doesn't has to be connected again by hand.
 - Nothing but a person at the login window can open a desktop, so people type the password of their Mac account there,
-  unless they have a [login card](login-card.md), which logs them in by itself.
+  unless they have a [login card](login-card.md). That logs them in while the client still says that it is connecting,
+  so it connects once and never sees the login window.
 
 ## Privacy
 
@@ -43,7 +44,8 @@ client ── TLS, Kerberos ──> macrdp --front-door ──┬── session.
   can't be turned off. If macOS doesn't lock, the Mac goes to its login window instead.
 - A desktop behind the login window opens only with its account's password, so it isn't locked as well. If the Mac
   can't switch to its login window, the desktop is locked and the other person is refused.
-- A desktop that someone opened at the login window from a client is locked if no client comes for it in a minute.
+- A desktop that someone opened at the login window from a client is locked if no client comes for it in a minute, or
+  within seconds if the client hung up while the login card logged in.
 - After a dropped connection the client also comes back to the lock screen. Unlocking takes the Mac account's password or the
   login card.
 - If the server itself crashes or is killed, nothing locks the desktop.

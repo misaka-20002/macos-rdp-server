@@ -47,6 +47,8 @@ pub fn type_pin(pin: &str) -> bool {
         }
         sleep(Duration::from_millis(25));
     };
+    // Without a client, nothing else has.
+    crate::virtual_display::wake_displays_and_wait(Duration::from_secs(3));
     TYPING.store(true, Ordering::Relaxed);
     let _typing = Typing;
     for flags in [CGEventFlags::CGEventFlagShift, CGEventFlags::empty()] {

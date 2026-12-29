@@ -5,8 +5,9 @@
 //! [`waiting_room`](crate::waiting_room), and that person is asked ([`crate::takeover`]).
 //!
 //! Only a person at the login window can bring a desktop back to the screen, so every change goes through it, and takes
-//! the password of the Mac account, or its virtual smart card ([`crate::unlock`]). A client's connection can't move between the servers behind the front door: it is
-//! closed, and the client connects again by itself.
+//! the password of the Mac account, or its virtual smart card ([`crate::unlock`]). A client's connection can't move between
+//! the servers behind the front door: it is closed, and the client connects again by itself. So someone with a card is
+//! logged in before the client is passed on at all ([`Turns::log_in`]).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -32,6 +33,12 @@ const START_TIME: Duration = Duration::from_secs(45);
 const RESERVED: Duration = Duration::from_secs(60);
 /// How long a desktop that was opened from a client may wait for that client before it is locked.
 const CLAIM_TIME: Duration = Duration::from_secs(60);
+/// The same if the client is known to be gone.
+const GONE_TIME: Duration = Duration::from_secs(2);
+/// How long a card may take to log its person in while the client sees nothing.
+const LOGIN_TIME: Duration = Duration::from_secs(15);
+/// How long the desktop's server may take after that.
+const DESKTOP_TIME: Duration = Duration::from_secs(12);
 
 /// The server of a Mac account, or the one at the login window.
 #[derive(Clone, Debug)]
@@ -152,8 +159,19 @@ pub struct Passed<M: Mac + 'static> {
     turns: Rc<Turns<M>>,
     /// At the login window.
     login: Option<u64>,
+    /// How long a desktop that was opened at the login window waits for the client.
+    claim_time: Duration,
+    /// Ends when the login card is out of the reader, or wasn't needed.
+    card: tokio::task::JoinHandle<()>,
     /// Ends with this.
     _client: Rc<()>,
+}
+
+impl<M: Mac + 'static> Passed<M> {
+    /// The client is gone and wasn't passed on to a desktop, so nobody comes for one.
+    pub fn gone(mut self) {
+        self.claim_time = GONE_TIME;
+    }
 }
 
 impl<M: Mac + 'static> Drop for Passed<M> {
@@ -163,7 +181,7 @@ impl<M: Mac + 'static> Drop for Passed<M> {
         if let Some(login) = self.turns.state.borrow_mut().login.as_mut().filter(|login| login.id == id) {
             login.until = Some(ended + Duration::from_secs(15));
         }
-        tokio::task::spawn_local(Rc::clone(&self.turns).lock_unclaimed(ended));
+        tokio::task::spawn_local(Rc::clone(&self.turns).lock_unclaimed(ended, self.claim_time));
     }
 }
 
@@ -238,8 +256,39 @@ impl<M: Mac + 'static> Turns<M> {
         let client = Rc::new(());
         // Not a part of the session: a login ends that, and the card has to stay a little longer.
         let (turns, turn, person, there) = (Rc::clone(self), turn.clone(), person.clone(), Rc::downgrade(&client));
-        tokio::task::spawn_local(async move { unlock::open(&turns.mac, &turn, &person, there).await });
-        Passed { turns: Rc::clone(self), login, _client: client }
+        let card = tokio::task::spawn_local(async move { unlock::open(&turns.mac, &turn, &person, there).await });
+        Passed { turns: Rc::clone(self), login, claim_time: CLAIM_TIME, card, _client: client }
+    }
+
+    /// Starts to log `person` in at the login window with their card, for a client that isn't passed on yet. None if
+    /// that isn't possible. [`Self::logged_in`] waits for the end.
+    pub async fn log_in(self: &Rc<Self>, person: &Person) -> Option<Passed<M>> {
+        if !self.mac.has_card(person) {
+            return None;
+        }
+        self.server(&Turn::LoginWindow, person).await?;
+        Some(self.passed(&Turn::LoginWindow, person))
+    }
+
+    /// Waits until the desktop of `person` takes clients, or it is clear that the card doesn't bring it back.
+    pub async fn logged_in(&self, login: &Passed<M>, person: &Person) {
+        let started = Instant::now();
+        while self.turn(person) == Some(Turn::LoginWindow) {
+            if login.card.is_finished() || started.elapsed() > LOGIN_TIME {
+                info!(account = person.account, "the login card didn't log in: showing the login window");
+                return;
+            }
+            sleep(POLL).await;
+        }
+        let desktop = async {
+            // Twice, because a server whose desktop comes back to the screen starts again.
+            let mut ready = 0;
+            while ready < 2 {
+                ready = if self.server(&Turn::Own, person).await.is_some() { ready + 1 } else { 0 };
+                sleep(POLL).await;
+            }
+        };
+        let _ = timeout(DESKTOP_TIME, desktop).await;
     }
 
     /// Waits until the screen shows something else than what the client was passed on to.
@@ -259,8 +308,8 @@ impl<M: Mac + 'static> Turns<M> {
     }
 
     /// A client had the login window until `ended`. If someone logged in there, the desktop is open, so it is locked
-    /// unless a client comes for it.
-    async fn lock_unclaimed(self: Rc<Self>, ended: Instant) {
+    /// unless a client comes for it within `claim_time`.
+    async fn lock_unclaimed(self: Rc<Self>, ended: Instant, claim_time: Duration) {
         let (uid, account) = loop {
             if let Some(Screen::Person { uid, account, .. }) = self.mac.screen() {
                 break (uid, account);
@@ -271,7 +320,9 @@ impl<M: Mac + 'static> Turns<M> {
             sleep(POLL).await;
         };
         let there = || matches!(self.mac.screen(), Some(Screen::Person { uid: now, .. }) if now == uid);
-        while ended.elapsed() < CLAIM_TIME {
+        let seen = Instant::now();
+        // Its server also takes a moment to see that it is on the screen.
+        while ended.elapsed() < claim_time || seen.elapsed() < GONE_TIME {
             let claimed = self.state.borrow().served.get(&uid).is_some_and(|at| *at >= ended);
             if claimed || !there() {
                 return;
@@ -727,6 +778,64 @@ mod tests {
                 })
                 .await;
         }
+    }
+
+    /// The card logs Bob in before his client is passed on. The client stays, or is gone meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn a_card_logs_in_before_the_client_is_passed_on() {
+        for stays in [true, false] {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let card = Rc::new(FakeCard::default());
+                    let Ok(mut inner) = Rc::try_unwrap(mac().0) else { panic!() };
+                    inner.card = Some(card);
+                    inner.screen = RefCell::new(Screen::LoginWindow);
+                    let mac = Fake(Rc::new(inner));
+                    let turns = Turns::new(mac.clone());
+                    assert!(turns.log_in(&alice()).await.is_none(), "she has no card");
+                    let started = Instant::now();
+                    let login = turns.log_in(&bob()).await.unwrap();
+                    assert_eq!(turns.turn(&alice()), Some(Turn::LoginBusy { name: bob().name }));
+                    turns.logged_in(&login, &bob()).await;
+                    assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
+                    assert_eq!(turns.turn(&bob()), Some(Turn::Own));
+                    let mut session = None;
+                    if stays {
+                        drop(login);
+                        session = Some(turns.passed(&Turn::Own, &bob()));
+                    } else {
+                        login.gone();
+                    }
+                    sleep(Duration::from_secs(5)).await;
+                    let locked = if stays { vec![] } else { vec![(502, Request::Lock)] };
+                    assert_eq!(*mac.0.requests.borrow(), locked);
+                    sleep(CLAIM_TIME * 4).await;
+                    assert_eq!(*mac.0.requests.borrow(), locked);
+                    drop(session);
+                })
+                .await;
+        }
+    }
+
+    /// A card that can't log in keeps the client from the login window for some seconds at most.
+    #[tokio::test(start_paused = true)]
+    async fn a_card_that_fails_leaves_the_login_window_to_the_client() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let Ok(mut inner) = Rc::try_unwrap(mac().0) else { panic!() };
+                let card = FakeCard::default();
+                card.pins.set(2);
+                inner.card = Some(Rc::new(card));
+                inner.screen = RefCell::new(Screen::LoginWindow);
+                let turns = Turns::new(Fake(Rc::new(inner)));
+                let login = turns.log_in(&bob()).await.unwrap();
+                let started = Instant::now();
+                turns.logged_in(&login, &bob()).await;
+                assert!(started.elapsed() < LOGIN_TIME + POLL * 2);
+                assert_eq!(turns.turn(&bob()), Some(Turn::LoginWindow));
+                assert_eq!(turns.turn(&alice()), Some(Turn::LoginBusy { name: bob().name }));
+            })
+            .await;
     }
 
     /// Bob's client is gone after his login, or comes back in time.

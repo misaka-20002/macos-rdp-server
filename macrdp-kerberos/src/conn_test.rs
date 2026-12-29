@@ -3038,6 +3038,8 @@ enum Route {
     StolenSocket,
     /// Another person has the Mac's screen, so the front door itself serves the client.
     WaitingRoom,
+    /// Through the front door, which logs Alice in at the Mac's login window first.
+    LoginCard,
     /// Through the front door, which says that the user may not log on remotely.
     NoRight,
 }
@@ -3191,7 +3193,7 @@ async fn kerberos_logon_with(user: &str, credssp: bool, kerberos: bool, remote_g
                     tls,
                     front_door_key,
                     Some(users),
-                    FakeMac(uid, dir.clone(), screen),
+                    FakeMac(uid, dir.clone(), screen, (route == Route::LoginCard).then(std::rc::Rc::default)),
                     None,
                 );
                 tokio::select! {
@@ -3275,6 +3277,12 @@ async fn the_front_door_passes_a_logged_on_client_to_its_server() -> anyhow::Res
     kerberos_logon_with("alice", true, true, false, Route::FrontDoor).await
 }
 
+/// With a login card, the client's one connection goes from the logon to the desktop, past the login window.
+#[tokio::test]
+async fn the_front_door_logs_in_before_it_passes_the_client_on() -> anyhow::Result<()> {
+    kerberos_logon_with("alice", true, true, false, Route::LoginCard).await
+}
+
 /// Without a server of the account, or with its server elsewhere, the client still gets a session with a page in it.
 #[tokio::test]
 async fn a_client_that_has_to_wait_gets_a_page_from_the_front_door() -> anyhow::Result<()> {
@@ -3302,12 +3310,42 @@ async fn the_front_door_refuses_everyone_else() {
 }
 
 /// The Mac of a front door: the user and the folder of Alice's server, and what is on the screen.
-struct FakeMac(u32, std::path::PathBuf, Option<crate::console::Screen>);
+/// With a login card, it shows the login window until that got its PIN.
+struct FakeMac(
+    u32,
+    std::path::PathBuf,
+    Option<crate::console::Screen>,
+    Option<std::rc::Rc<std::cell::Cell<bool>>>,
+);
+
+struct FakeCard(std::rc::Rc<std::cell::Cell<bool>>);
+
+impl crate::unlock::Card for FakeCard {
+    fn pin(&self) -> crate::takeover::Pin {
+        crate::takeover::Pin("123456".to_owned())
+    }
+    fn was_read(&self) -> bool {
+        true
+    }
+    fn was_opened(&self) -> bool {
+        self.0.get()
+    }
+    fn refusals(&self) -> u8 {
+        0
+    }
+}
 
 #[async_trait::async_trait(?Send)]
 impl crate::turns::Mac for FakeMac {
     fn screen(&self) -> Option<crate::console::Screen> {
-        self.2.clone()
+        use crate::console::Screen;
+        match &self.3 {
+            None => self.2.clone(),
+            Some(opened) if opened.get() => {
+                Some(Screen::Person { uid: self.0, account: "alice-mac".to_owned(), name: "Alice".to_owned() })
+            }
+            Some(_) => Some(Screen::LoginWindow),
+        }
     }
     fn destination(&self, account: &str) -> anyhow::Result<crate::turns::Destination> {
         assert_eq!(account, "alice-mac");
@@ -3326,15 +3364,26 @@ impl crate::turns::Mac for FakeMac {
     async fn request(
         &self,
         _to: &crate::turns::Destination,
-        _request: &crate::takeover::Request,
+        request: &crate::takeover::Request,
     ) -> anyhow::Result<crate::takeover::Reply> {
-        anyhow::bail!("no server")
+        use crate::takeover::{Reply, Request};
+        let opened = self.3.as_ref().context("no server")?;
+        Ok(match request {
+            Request::Ping => Reply::Ready { in_use: false },
+            Request::Locked if !opened.get() => Reply::Locked,
+            Request::Locked => Reply::Open,
+            Request::Unlock { .. } => {
+                opened.set(true);
+                Reply::Failed
+            }
+            _ => Reply::Hidden,
+        })
     }
     fn has_card(&self, _person: &crate::turns::Person) -> bool {
-        false
+        self.3.is_some()
     }
     async fn card(&self, _person: &crate::turns::Person) -> anyhow::Result<Box<dyn crate::unlock::Card>> {
-        anyhow::bail!("no card")
+        Ok(Box::new(FakeCard(self.3.clone().context("no card")?)))
     }
 }
 
@@ -3384,7 +3433,7 @@ async fn the_front_door_counts_only_refused_logons() -> anyhow::Result<()> {
             server_tls_acceptor(),
             vec![0; 32],
             Some(users.clone()),
-            FakeMac(0, dir.join("none"), None),
+            FakeMac(0, dir.join("none"), None, None),
             Some(Box::new(Verdicts(sender))),
         );
         let client = async move {

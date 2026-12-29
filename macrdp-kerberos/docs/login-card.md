@@ -5,17 +5,17 @@ smart card do that. So the server has a smart card of its own in software (`src/
 supports without another driver, in the virtual reader of [smart-card redirection](smart-card-redirection.md)
 (`ifd-handler`). Behind the [front door](several-users.md) it works like this (`src/unlock.rs`):
 
-1. The client logs on with Kerberos, and the front door passes it on to the login window or to its person's locked
-   desktop.
+1. The client logs on with Kerberos. If its person's desktop is on the screen but locked, the front door passes the
+   client on to it. At the login window the client waits until step 3 is done, and is then passed on to the desktop.
 2. The front door puts that person's card into the reader, with a new PIN.
 3. The server there types the PIN, and keeps the client's keys out meanwhile. macOS logs the person in, or unlocks the
    desktop. If the PIN didn't arrive whole, it is typed once more.
 4. The card goes out after some seconds.
 
-If something fails, the client is at the login window or the lock screen as before, and the password works.
+If something fails, within about 15 seconds the client is at the login window or the lock screen as before, and the password works.
 
-**State:** on macOS 27.3.1 it unlocks a desktop in about 3.5 seconds, and logs in at the login window in about 4. Then the
-client connects again, to the desktop.
+**State:** on macOS 27.3.1 it unlocks a desktop in about 3.5 seconds, and logs in at the login window in about 4. Keeping the client waiting
+until then is new and not tried on a Mac yet.
 
 ## Turning it on
 

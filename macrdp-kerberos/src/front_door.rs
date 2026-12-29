@@ -22,14 +22,14 @@ use ironrdp_server::{ConnectionHandler, ConnectionSource as _, ServerError, Serv
 use sspi::credssp::KerberosAuthorizer;
 use sspi::kerberos::ClientPrincipal;
 use sspi::KerberosServerConfig;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, DuplexStream};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream};
 use tokio::net::UnixStream;
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 use tracing::{info, warn};
 
 use crate::rights::{Accounts as _, Users};
-use crate::turns::{Destination, End, Mac, Person, ThisMac, Turns};
+use crate::turns::{Destination, End, Mac, Person, ThisMac, Turn, Turns};
 use crate::{auth_guard, kerberos, local_socket, proxy_v2, rights, tcp_drop, waiting_room};
 
 /// `macrdp --front-door <options>`.
@@ -109,6 +109,22 @@ async fn hand_over<S>(client: &AdmittedClient<S>, peer: SocketAddr, local: Socke
     first.extend_from_slice(&client.replay);
     server.write_all(&first).await.context("passing the client on")?;
     Ok(server)
+}
+
+/// Ends when the client hangs up. What it sends until then is kept for its server.
+async fn hung_up<S>(client: &mut AdmittedClient<S>)
+where
+    S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
+{
+    /// Far more than a client sends before a server answers.
+    const MOST: usize = 256 * 1024;
+    let mut buffer = [0; 4096];
+    while client.replay.len() < MOST {
+        match client.stream.read(&mut buffer).await {
+            Ok(0) | Err(_) => return,
+            Ok(read) => client.replay.extend_from_slice(&buffer[..read]),
+        }
+    }
 }
 
 /// Joins the client to the page session at the other end of `near`.
@@ -207,7 +223,27 @@ impl<M: Mac + 'static> FrontDoor<M> {
     ) where
         S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
     {
-        let turn = if self.off_screen_desktops { None } else { self.turns.turn(&person) };
+        let mut turn = if self.off_screen_desktops { None } else { self.turns.turn(&person) };
+        // With a card, the client is passed on once, to the desktop. It waits as for a server that is slow to answer.
+        let mut login = None;
+        if turn == Some(Turn::LoginWindow) {
+            login = self.turns.log_in(&person).await;
+        }
+        if let Some(started) = login.take() {
+            info!(%peer, account = person.account, "logging in with the login card first");
+            let stays = tokio::select! {
+                () = self.turns.logged_in(&started, &person) => true,
+                () = hung_up(&mut client) => false,
+            };
+            if !stays {
+                info!(%peer, account = person.account, "the client hung up during the login");
+                started.gone();
+                return;
+            }
+            turn = self.turns.turn(&person);
+            // Otherwise it ends here, before the client is passed on to the desktop.
+            login = (turn == Some(Turn::LoginWindow)).then_some(started);
+        }
         let to = match &turn {
             None => Some(own),
             Some(turn) => self.turns.server(turn, &person).await,
@@ -226,7 +262,7 @@ impl<M: Mac + 'static> FrontDoor<M> {
             (Some(mut server), turn) => {
                 info!(%peer, account, ?turn, "passed on");
                 client.replay = Vec::new();
-                let _passed = turn.as_ref().map(|turn| self.turns.passed(turn, &person));
+                let _passed = login.or_else(|| turn.as_ref().map(|turn| self.turns.passed(turn, &person)));
                 let over = async {
                     match &turn {
                         Some(turn) => self.turns.over(turn, &person).await,
