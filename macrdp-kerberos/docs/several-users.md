@@ -47,6 +47,9 @@ client ── TLS, Kerberos ──> macrdp --front-door ──┬── session.
 - If a Mac account was deleted while it was logged in, its login session goes on, and macOS gives its user ID to the next
   new account. The front door ends such a session, with everything open in it, before it logs in the person with that user
   ID, or if it is on the Mac's screen.
+- Log an account out before you delete it, and give a new one a user ID that was never used (`sysadminctl -addUser` with
+  `-UID`). On macOS 27.3.1, the first login to an account with the ID of a deleted one stopped before the desktop, because
+  macOS couldn't unlock its keys. The same account with a new ID worked.
 
 ## Privacy
 

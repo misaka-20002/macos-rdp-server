@@ -42,7 +42,7 @@ Windows shows the desktop about 10 seconds after it connects, without connecting
 
 The card brings back a desktop that is running, locked or behind another person's. A new login, for example after a restart
 or after logging out, takes the password of the Mac account at the login window: macOS doesn't unlock the account's keys at
-a login with a card, and the first login to an account stops before the desktop then.
+a login with a card.
 
 ## Security
 
