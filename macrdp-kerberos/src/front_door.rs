@@ -249,6 +249,9 @@ impl<M: Mac + 'static> FrontDoor<M> {
             // Otherwise it ends here, before the client is passed on to the desktop.
             login = (turn == Some(Turn::LoginWindow)).then_some(started);
         }
+        if let Some(now) = turn {
+            turn = Some(self.turns.or_entering(now, &person).await);
+        }
         let to = match &turn {
             None => Some(own),
             Some(turn) => self.turns.server(turn, &person).await,

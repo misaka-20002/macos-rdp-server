@@ -141,6 +141,9 @@ pub enum Turn {
     /// Its person's desktop, which is on the screen.
     Own,
     LoginWindow,
+    /// Its person has logged in, but macOS asks something before the desktop starts, such as the password for a new
+    /// keychain at the first login. The server at the login window still runs, and shows it.
+    Entering,
     /// The login window, but another person's client has it.
     LoginBusy { name: String },
     Other { account: String, name: String },
@@ -303,11 +306,19 @@ impl<M: Mac + 'static> Turns<M> {
         })
     }
 
+    /// [`Turn::Entering`] instead of `turn` if it is that.
+    pub async fn or_entering(&self, turn: Turn, person: &Person) -> Turn {
+        let entering = turn == Turn::Own
+            && self.server(&turn, person).await.is_none()
+            && self.server(&Turn::Entering, person).await.is_some();
+        if entering { Turn::Entering } else { turn }
+    }
+
     /// The server for `turn`, if it takes clients.
     pub async fn server(&self, turn: &Turn, person: &Person) -> Option<Destination> {
         let to = match turn {
             Turn::Own => self.mac.destination(&person.account).ok()?,
-            Turn::LoginWindow => self.mac.login_window(),
+            Turn::LoginWindow | Turn::Entering => self.mac.login_window(),
             _ => return None,
         };
         self.in_use(&to).await.map(|_| to)
@@ -342,8 +353,8 @@ impl<M: Mac + 'static> Turns<M> {
     }
 
     fn start(self: &Rc<Self>, turn: &Turn, person: &Person, ahead: bool) -> Passed<M> {
-        let login = (*turn == Turn::LoginWindow).then(|| self.reserve(person, None));
-        if login.is_none() {
+        let login = matches!(turn, Turn::LoginWindow | Turn::Entering).then(|| self.reserve(person, None));
+        if *turn != Turn::LoginWindow {
             self.state.borrow_mut().served.insert(person.uid, Instant::now());
         }
         let client = Rc::new(());
@@ -400,10 +411,13 @@ impl<M: Mac + 'static> Turns<M> {
         }
         let desktop = async {
             // Twice, because a server whose desktop comes back to the screen starts again.
-            let mut ready = 0;
+            let (mut ready, mut entering) = (0, 0);
             let (silent, mut asked) = (Instant::now(), false);
-            while ready < 2 {
+            // The server at the login window ends at once if the desktop starts.
+            while ready < 2 && entering < 6 {
                 self.start_silent(person.uid, silent, &mut asked).await;
+                let now = self.or_entering(Turn::Own, person).await;
+                entering = if now == Turn::Entering { entering + 1 } else { 0 };
                 ready = if self.server(&Turn::Own, person).await.is_some() { ready + 1 } else { 0 };
                 sleep(POLL).await;
             }
@@ -422,7 +436,7 @@ impl<M: Mac + 'static> Turns<M> {
                 None => true,
                 Some(Screen::LoginWindow) => *turn == Turn::LoginWindow,
                 Some(Screen::Person { uid, account, .. }) => {
-                    *turn == Turn::Own && self.is_theirs(uid, &account, person)
+                    matches!(turn, Turn::Own | Turn::Entering) && self.is_theirs(uid, &account, person)
                 }
             };
             away = if same { 0 } else { away + 1 };
@@ -474,7 +488,7 @@ impl<M: Mac + 'static> Turns<M> {
         loop {
             let Some(turn) = self.turn(person) else { return End::Reconnect };
             let end = match &turn {
-                Turn::Own | Turn::LoginWindow => self.wait_for_server(room, person, &turn).await,
+                Turn::Own | Turn::LoginWindow | Turn::Entering => self.wait_for_server(room, person, &turn).await,
                 Turn::LoginBusy { name } => {
                     room.show(Page {
                         title: l("请稍候", "Please wait"),
@@ -537,7 +551,7 @@ impl<M: Mac + 'static> Turns<M> {
                 if *turn == Turn::Own {
                     self.start_silent(person.uid, silent, &mut asked).await;
                 }
-                if self.server(turn, person).await.is_some() {
+                if self.server(&self.or_entering(turn.clone(), person).await, person).await.is_some() {
                     return true;
                 }
                 sleep(POLL).await;
@@ -568,12 +582,12 @@ impl<M: Mac + 'static> Turns<M> {
     }
 
     async fn ask(&self, room: &mut Room, person: &Person, turn: &Turn, account: &str, name: &str) -> Option<End> {
-        let server = self.mac.destination(account).ok();
+        let mut server = self.mac.destination(account).ok();
         let mut in_use = match &server {
             Some(server) => self.in_use(server).await,
             None => None,
         };
-        if let (Some(server), None) = (&server, in_use) {
+        if let (Some(theirs), None) = (&server, in_use) {
             room.show(Page {
                 title: l("请稍候", "Please wait"),
                 message: l(
@@ -585,15 +599,20 @@ impl<M: Mac + 'static> Turns<M> {
             let answers = async {
                 let (silent, mut asked) = (Instant::now(), false);
                 while in_use.is_none() && silent.elapsed() < ASK_TIME {
-                    self.start_silent(server.uid, silent, &mut asked).await;
+                    self.start_silent(theirs.uid, silent, &mut asked).await;
                     sleep(POLL).await;
-                    in_use = self.in_use(server).await;
+                    in_use = self.in_use(theirs).await;
                 }
             };
             tokio::select! {
                 () = answers => {}
                 () = self.changes(person, turn) => return None,
                 _ = room.chosen() => return Some(End::Leave),
+            }
+            // They haven't got to their desktop yet. The server at the login window hides what they see.
+            if in_use.is_none() {
+                server = Some(self.mac.login_window());
+                in_use = self.in_use(&self.mac.login_window()).await;
             }
         }
         let (Some(server), Some(in_use)) = (server, in_use) else {
@@ -900,6 +919,7 @@ mod tests {
     async fn a_client_without_a_server_is_told_so() {
         let mac = mac();
         mac.0.own_server_runs.set(false);
+        mac.0.login_window_runs.set(false);
         let turns = Turns::new(mac.clone());
         assert_eq!(bob_waits(&turns, &[]).await, (End::Leave, vec![
             "Please wait".to_owned(),
@@ -927,6 +947,36 @@ mod tests {
             // Nobody clicks there.
             assert_eq!((end, asked), if titles[0] == "Please wait" { (End::Leave, true) } else { (End::Reconnect, false) });
         }
+    }
+
+    /// Bob has logged in, but macOS asks him something. He gets to see it, and Alice can still have the Mac.
+    #[tokio::test(start_paused = true)]
+    async fn a_question_before_the_desktop_reaches_its_person() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let Ok(mut inner) = Rc::try_unwrap(mac().0) else { panic!() };
+                inner.card = Some(Rc::default());
+                inner.screen = RefCell::new(Screen::LoginWindow);
+                inner.own_server_runs.set(false);
+                let mac = Fake(Rc::new(inner));
+                let turns = Turns::new(mac.clone());
+                let login = turns.log_in(&Turn::LoginWindow, &bob()).await.unwrap();
+                let started = Instant::now();
+                turns.logged_in(&login, &bob()).await;
+                assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+                drop(login);
+                let turn = turns.or_entering(turns.turn(&bob()).unwrap(), &bob()).await;
+                assert_eq!(turn, Turn::Entering);
+                assert_eq!(turns.server(&turn, &bob()).await.unwrap().uid, 0);
+                let session = turns.passed(&turn, &bob());
+                assert!(timeout(Duration::from_secs(60), turns.over(&turn, &bob())).await.is_err());
+                // He leaves then, so the desktop is locked once there is one.
+                mac.0.own_server_runs.set(true);
+                drop(session);
+                sleep(CLAIM_TIME * 2).await;
+                assert_eq!(*mac.0.requests.borrow(), [(502, Request::Lock)]);
+            })
+            .await;
     }
 
     /// Carol's account is gone. Bob has her user ID now, or she has the screen, or she is in nobody's way.
