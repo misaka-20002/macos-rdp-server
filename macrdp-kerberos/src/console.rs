@@ -1,9 +1,9 @@
 //! Whether this login session is the one on the Mac's own screen.
 //!
 //! macOS can keep a second person's desktop running off the screen (fast user switching, Screen
-//! Sharing). There, events posted at the HID level and virtual HID devices don't reach this session:
-//! they belong to the desktop on the screen, which is another person's. New virtual displays go to
-//! that desktop too. So off the screen, input is posted to this session only, and the session is
+//! Sharing). There, events posted at the HID level don't reach this session, and virtual HID devices
+//! may act on the desktop on the screen, which is another person's. New virtual displays go to that
+//! desktop. So off the screen, input is posted to this session only, and the session is
 //! captured on the display that macOS gave it.
 
 #[cfg(target_os = "macos")]

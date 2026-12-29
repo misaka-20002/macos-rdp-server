@@ -42,7 +42,9 @@ command again after an update of the app or to change the list. `front-door.sh o
   the logon.
 - Tried on macOS 27: a desktop that isn't on the Mac's own screen can be captured and gets the client's clicks, while
   another person uses the desktop on the screen. The keyboard, clipboard and sound there are still to be tried.
-- Such a desktop has one display, with the size that macOS gave it. It can't get a virtual display of its own or a
-  virtual touch screen (touch acts as the mouse), because macOS gives those to the desktop on the screen.
+- Such a desktop has one display, with the size that macOS gave it. It can't get a virtual display of its own, because
+  macOS gives that to the desktop on the screen.
+- Touch acts as the mouse there. Whether a virtual touch screen would work is to be tested, with
+  `MACRDP_TOUCH_OFF_SCREEN=1`. If it doesn't, the fingers land on the desktop on the screen.
 - Kerberos only, and no UDP.
 - It can't be used together with the managed setting `AllowedUser`, which allows one person.
