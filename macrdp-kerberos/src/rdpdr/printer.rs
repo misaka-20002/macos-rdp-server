@@ -247,7 +247,7 @@ async fn serve(
                 Ok(())
             };
             if let Err(e) = printed.await {
-                warn!(device_id, error = %e, "printer: a job wasn't printed");
+                warn!(device_id, error = format!("{e:#}"), "printer: a job wasn't printed");
             }
             // The stream closes only now, so the job shows as printing until then.
         });

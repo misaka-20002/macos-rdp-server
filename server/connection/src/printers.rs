@@ -48,6 +48,7 @@ impl Printers {
             if let Err(error) = client.use_xps(printer) {
                 warn!(error = format!("{error:#}"), "the client can't be told about XPS");
             }
+            info!(printer, "jobs for this printer are XPS");
         }
     }
 
@@ -58,7 +59,12 @@ impl Printers {
         };
         let desktop = desktop.clone();
         tokio::spawn(async move {
+            info!(printer, bytes = job.len(), "a job for the client's printer");
             let printed = client.print(printer, &job).await;
+            match &printed {
+                Ok(()) => info!(printer, "the client has the job"),
+                Err(error) => warn!(printer, error = format!("{error:#}"), "the client didn't take the job"),
+            }
             answer(&desktop, ask, Some(printed.map(|()| Vec::new())));
         });
     }

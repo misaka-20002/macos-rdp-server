@@ -568,18 +568,36 @@ impl RdpdrHandle {
         create_disposition: CreateDisposition,
         create_options: CreateOptions,
     ) -> Result<u32> {
+        self.open_shared(
+            device_id,
+            path,
+            desired_access,
+            // Broad share access so we can open files the OS (or another
+            // process) already holds open for reading/writing — common for
+            // C:\ system files; a narrow FILE_SHARE_READ would SHARING_VIOLATION.
+            SharedAccess::FILE_SHARE_READ | SharedAccess::FILE_SHARE_WRITE | SharedAccess::FILE_SHARE_DELETE,
+            create_disposition,
+            create_options,
+        )
+        .await
+    }
+
+    async fn open_shared(
+        &self,
+        device_id: u32,
+        path: &str,
+        desired_access: DesiredAccess,
+        shared_access: SharedAccess,
+        create_disposition: CreateDisposition,
+        create_options: CreateOptions,
+    ) -> Result<u32> {
         let (completion_id, rx) = self.router.register();
         self.send(ServerDriveIoRequest::ServerCreateDriveRequest(DeviceCreateRequest {
             device_io_request: self.io_header(device_id, completion_id, MajorFunction::Create),
             desired_access,
             allocation_size: 0,
             file_attributes: FileAttributes::empty(),
-            // Broad share access so we can open files the OS (or another
-            // process) already holds open for reading/writing — common for
-            // C:\ system files; a narrow FILE_SHARE_READ would SHARING_VIOLATION.
-            shared_access: SharedAccess::FILE_SHARE_READ
-                | SharedAccess::FILE_SHARE_WRITE
-                | SharedAccess::FILE_SHARE_DELETE,
+            shared_access,
             create_disposition,
             create_options,
             path: path.to_owned(),
@@ -656,24 +674,28 @@ impl RdpdrHandle {
 
     /// Prints one document on the client's printer, in the format that the printer wants.
     pub async fn print(&self, device_id: u32, document: &[u8]) -> Result<()> {
-        // Small, so that the picture and the sound get through in between.
-        const CHUNK: usize = 128 * 1024;
+        // What a Windows server sends in the examples of [MS-RDPEPC] 4.1.7 and 4.1.9. Small, so that the picture and
+        // the sound get through in between.
+        const CHUNK: usize = 64 * 1024;
         let file_id = self
-            .open_with(
+            .open_shared(
                 device_id,
                 "",
-                DesiredAccess::FILE_WRITE_DATA_OR_FILE_ADD_FILE,
-                CreateDisposition::FILE_OPEN_IF,
+                DesiredAccess::from_bits_retain(0x0012_019f),
+                SharedAccess::FILE_SHARE_READ | SharedAccess::FILE_SHARE_WRITE,
+                CreateDisposition::FILE_OPEN,
                 CreateOptions::FILE_NON_DIRECTORY_FILE,
             )
-            .await?;
+            .await
+            .context("the client didn't open the printer")?;
         let result = async {
             let mut sent = 0;
             while sent < document.len() {
                 let chunk = &document[sent..document.len().min(sent + CHUNK)];
-                let written = self.write(device_id, file_id, sent as u64, chunk).await? as usize;
+                let written = self.write(device_id, file_id, sent as u64, chunk).await;
+                let written = written.with_context(|| format!("the client stopped after {sent} bytes"))? as usize;
                 if written == 0 || written > chunk.len() {
-                    return Err(anyhow!("the client took {written} of {} bytes", chunk.len()));
+                    return Err(anyhow!("the client took {written} of {} bytes after {sent}", chunk.len()));
                 }
                 sent += written;
             }

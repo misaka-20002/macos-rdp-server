@@ -152,6 +152,7 @@ says otherwise.
   NUL, over 255 UTF-16 units), since the client decides both how many entries it sends and their names.
   Printers: `AnnouncedDevice::printer` (`PrinterAnnounce` in `ironrdp-rdpdr`'s `epc.rs`),
   `RdpdrHandle::use_xps` and `print`, and the printer capability only if the handler `wants_printers`.
+  `print` opens the printer and splits the job as Windows does in the examples of MS-RDPEPC 4.1.
   `DeviceCreateRequest` sends an empty path with length 0, as MS-RDPEPC 2.2.2.7 requires.
 - **(12)** Configuration stays on `RdpServer` (`MtState`); each connection's state is an
   `MtConnection` in `ConnectionState`, and its `Drop` retires the tunnel (lowers the handles and the
