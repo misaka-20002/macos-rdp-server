@@ -14,8 +14,8 @@ supports without another driver, in the virtual reader of [smart-card redirectio
 
 If something fails, the client is at the login window or the lock screen as before, and the password works.
 
-**State:** on macOS 27.3.1 it unlocked a desktop in about 3.5 seconds, and logged in at the login window with the second
-try; macOS got a wrong PIN from the first one.
+**State:** on macOS 27.3.1 it unlocks a desktop in about 3.5 seconds, and logs in at the login window in about 4. Then the
+client connects again, to the desktop.
 
 ## Turning it on
 
