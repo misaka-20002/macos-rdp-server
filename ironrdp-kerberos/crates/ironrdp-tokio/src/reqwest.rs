@@ -1,6 +1,9 @@
 use core::net::{IpAddr, Ipv4Addr};
 use core::time::Duration;
+use std::collections::BTreeMap;
 use std::io;
+use std::sync::{Mutex, PoisonError};
+use std::time::Instant;
 
 use ironrdp_connector::sspi::{self, Error, ErrorKind};
 use ironrdp_connector::{ConnectorResult, custom_err};
@@ -117,12 +120,38 @@ impl ReqwestNetworkClient {
     }
 }
 
+/// Connects to a KDC. One that is off gives no answer at all, and DNS can go on naming it, so it is remembered: for a
+/// while the next logons give it only a moment. It still gets that moment, as it can be the only one or back again.
+async fn connect(addr: &str) -> io::Result<TcpStream> {
+    const LIMIT: Duration = Duration::from_secs(2);
+    const LIMIT_IF_SILENT: Duration = Duration::from_millis(500);
+    const REMEMBERED: Duration = Duration::from_secs(10 * 60);
+    static SILENT: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
+
+    let silent = || SILENT.lock().unwrap_or_else(PoisonError::into_inner);
+    let was_silent = silent().get(addr).is_some_and(|since| since.elapsed() < REMEMBERED);
+    let limit = if was_silent { LIMIT_IF_SILENT } else { LIMIT };
+    match tokio::time::timeout(limit, TcpStream::connect(addr)).await {
+        Ok(connected) => {
+            silent().remove(addr);
+            connected
+        }
+        Err(_) => {
+            // From the first time on, so that it gets its full time again now and then.
+            if !was_silent {
+                silent().insert(addr.to_owned(), Instant::now());
+            }
+            Err(io::ErrorKind::TimedOut.into())
+        }
+    }
+}
+
 /// The answer with its length in front, as it came.
 async fn ask_over_tcp(addr: &str, data: &[u8]) -> io::Result<Vec<u8>> {
     /// Far more than a KDC sends. The length comes before anything that proves who sent it.
     const MAX_LENGTH: u32 = 1024 * 1024;
 
-    let mut stream = TcpStream::connect(addr).await?;
+    let mut stream = connect(addr).await?;
     stream.write_all(data).await?;
     let len = stream.read_u32().await?;
     if len > MAX_LENGTH {

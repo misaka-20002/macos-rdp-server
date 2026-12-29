@@ -3234,6 +3234,36 @@ async fn a_kdc_that_fails_once_is_asked_again() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A domain controller that is off is given up soon, and sooner the next time.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_silent_kdc_is_given_up_soon() -> anyhow::Result<()> {
+    // Once its queue is full, a listener that accepts nobody leaves further connections without an answer.
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    socket.bind((Ipv4Addr::LOCALHOST, 0).into())?;
+    let kdc = socket.listen(0)?;
+    let addr = kdc.local_addr()?;
+    let mut waiting = Vec::new();
+    while let Ok(client) =
+        tokio::time::timeout(std::time::Duration::from_millis(200), tokio::net::TcpStream::connect(addr)).await
+    {
+        waiting.push(client?);
+    }
+    let request = sspi::generator::NetworkRequest {
+        protocol: sspi::network_client::NetworkProtocol::Tcp,
+        url: format!("tcp://{addr}").parse()?,
+        data: b"question".to_vec(),
+    };
+    let mut client = ironrdp_tokio::reqwest::ReqwestNetworkClient::new();
+    for (least, most) in [(1500, 4000), (300, 1400)] {
+        let asked = std::time::Instant::now();
+        assert!(client.send_request(&request).await.is_err());
+        let took = asked.elapsed().as_millis();
+        assert!((least..most).contains(&took), "{took} ms");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn the_allowed_kerberos_user_gets_a_session() -> anyhow::Result<()> {
     kerberos_logon("alice", true, true).await
