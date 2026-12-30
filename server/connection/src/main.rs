@@ -26,7 +26,7 @@ use sspi::kerberos::ClientPrincipal;
 use sspi::KerberosServerConfig;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{oneshot, Notify, Semaphore};
 use tokio_rustls::TlsAcceptor;
 use tracing::{info, warn};
 
@@ -169,8 +169,6 @@ impl RdpServerDisplayUpdates for Pointer {
 struct Watch {
     events: ToHub,
     ready: Arc<Notify>,
-    #[cfg(test)]
-    who: Who,
 }
 
 impl ConnectionHandler for Watch {
@@ -179,11 +177,6 @@ impl ConnectionHandler for Watch {
             .client_general_capabilities
             .as_ref()
             .is_some_and(|general| general.major_platform_type == MajorPlatformType::OSX);
-        // The tests have no Kerberos.
-        #[cfg(test)]
-        {
-            *self.who.lock().unwrap() = Some((vec![info.client_name.clone()], "TEST".into()));
-        }
         self.events.send(FromClient::Keyboard(link::Keyboard { layout: info.keyboard_layout, mac }));
         self.ready.notify_one();
     }
@@ -219,12 +212,7 @@ fn server(address: SocketAddr, security: Security, who: &Who, ready: Arc<Notify>
     };
     let graphics =
         graphics::Factory { events: events.clone(), size: Arc::clone(&size), to_client: Arc::default() };
-    let watch = Watch {
-        events: events.clone(),
-        ready,
-        #[cfg(test)]
-        who: Arc::clone(who),
-    };
+    let watch = Watch { events: events.clone(), ready };
     let mut server = builder
         .with_input_handler(Input(events.clone()))
         .with_display_handler(Display { size, events: events.clone() })
@@ -254,13 +242,27 @@ async fn serve(stream: TcpStream, security: Security, events: ToHub) {
     let mut server = server(address, security, &who, Arc::clone(&ready), &events);
     events.send(FromClient::Connects { who: Arc::clone(&who), end: server.error_info_disconnect_handle() });
     events.send(FromClient::Device(devices::Event::HasChannels(server.event_sender().clone())));
+    // Its desktop is unlocked before its window opens, as on Windows.
+    let session = async {
+        let pending = server.run_connection_handshake(stream).await?;
+        // The tests have no Kerberos.
+        #[cfg(test)]
+        {
+            *who.lock().unwrap() = tests::name_of(peer).map(|name| (vec![name], "TEST".into()));
+        }
+        let (go_on, may_go_on) = oneshot::channel();
+        events.send(FromClient::LoggedOn(go_on));
+        let _ = may_go_on.await;
+        info!(client, ms = started.elapsed().as_millis(), "the client goes on");
+        server.run_connection_session(pending).await
+    };
     let too_long = async {
         if tokio::time::timeout(LOGON_TIME, ready.notified()).await.is_ok() {
             std::future::pending::<()>().await;
         }
     };
     let end = tokio::select! {
-        end = server.run_connection(stream) => end.map_err(|error| chain(&error)),
+        end = session => end.map_err(|error| chain(&error)),
         () = too_long => Err("it took too long to log on".into()),
     };
     // Without the name, the logs would tell who failed to log on only by address.

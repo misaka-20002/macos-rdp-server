@@ -8,15 +8,20 @@ use std::time::Duration;
 
 use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
 use ironrdp_server::{ErrorInfoDisconnectHandle, KeyboardEvent, MouseEvent};
-use link::control::{self, Choice, FromService, Reason, ToService};
+use link::control::{self, Choice, FromService, Page, Reason, ToService};
 use link::{FromAgent, Keyboard};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::sync::oneshot;
+use tokio::time::Instant;
 use tracing::{info, warn};
 
 use crate::devices::{self, Agent, Devices};
 use crate::domain::Checker;
 use crate::graphics::Graphics;
 use crate::stage::{Shows, Stage};
+
+/// How long the login card may take before the client sees what happens. mstsc gives up after 30 seconds.
+const WAITS: Duration = Duration::from_secs(15);
 
 /// The Kerberos name of a client, and its realm, once it has logged on.
 pub type Who = Arc<Mutex<Option<(Vec<String>, String)>>>;
@@ -35,6 +40,8 @@ pub enum Event {
 pub enum FromClient {
     /// A connection began.
     Connects { who: Who, end: ErrorInfoDisconnectHandle },
+    /// Its ticket is good. It waits until this is used or dropped, and its user sees "Configuring remote session".
+    LoggedOn(oneshot::Sender<()>),
     Keyboard(Keyboard),
     /// It can show pictures.
     Ready(Graphics),
@@ -49,8 +56,21 @@ pub enum FromClient {
     Left,
 }
 
+/// What the manager wants a client to see.
+#[derive(Clone)]
+enum View {
+    Page(Page),
+    Desktop { uid: u32, permit: u32 },
+    /// It has to leave.
+    End(Reason),
+}
+
 struct Client {
     who: Who,
+    logged_on: bool,
+    /// While its desktop is made ready.
+    waits: Option<(Instant, oneshot::Sender<()>)>,
+    view: Option<View>,
     end: ErrorInfoDisconnectHandle,
     keyboard: Keyboard,
     fingers: u16,
@@ -103,6 +123,9 @@ impl Hub {
 
     fn tick(&mut self) {
         for (id, client) in &mut self.clients {
+            if client.waits.take_if(|(since, _)| since.elapsed() > WAITS).is_some() {
+                info!(client = *id, "the desktop takes long: the client sees a page");
+            }
             let late = client.stage.as_mut().and_then(Stage::tick);
             if let (Some(permit), Some(manager)) = (late, &self.manager) {
                 let _ = manager.send((FromService::NoPicture { client: *id, permit }, Vec::new()));
@@ -142,7 +165,7 @@ impl Hub {
                 info!("the manager is there");
                 self.manager = Some(manager);
                 for (id, client) in &self.clients {
-                    if client.stage.is_some() {
+                    if client.logged_on {
                         self.came(*id, client);
                     }
                 }
@@ -151,8 +174,11 @@ impl Hub {
             Event::ManagerGone => {
                 warn!("the manager is gone");
                 self.manager = None;
-                for stage in self.clients.values_mut().filter_map(|client| client.stage.as_mut()) {
-                    stage.show_page(None);
+                for client in self.clients.values_mut() {
+                    (client.waits, client.view) = (None, None);
+                    if let Some(stage) = &mut client.stage {
+                        stage.show_page(None);
+                    }
                 }
             }
         }
@@ -167,26 +193,16 @@ impl Hub {
     fn manager_says(&mut self, message: ToService) {
         match message {
             ToService::Page { client, page } => {
-                if let Some(stage) = self.stage(client) {
-                    info!(client, ?page, "a page");
-                    stage.show_page(Some(page));
-                }
+                info!(client, ?page, "a page");
+                self.view(client, View::Page(page));
             }
             ToService::Desktop { client, uid, permit } => {
-                let agent = self.agents.get(&uid).cloned();
-                if let Some(stage) = self.stage(client) {
-                    info!(client, uid, permit, agent = agent.is_some(), "a desktop");
-                    stage.show_desktop(uid, permit, agent);
-                }
+                info!(client, uid, permit, agent = self.agents.contains_key(&uid), "a desktop");
+                self.view(client, View::Desktop { uid, permit });
             }
             ToService::End { client, reason } => {
-                if let Some(ended) = self.clients.get_mut(&client) {
-                    info!(client, ?reason, "the client has to leave");
-                    if let Some(mut stage) = ended.stage.take() {
-                        stage.leave_desktop();
-                    }
-                    let _ = ended.end.disconnect(code(reason));
-                }
+                info!(client, ?reason, "the client has to leave");
+                self.view(client, View::End(reason));
             }
             ToService::Check { ask } => {
                 let (checker, manager) = (self.checker.clone(), self.manager.clone());
@@ -198,17 +214,65 @@ impl Hub {
         }
     }
 
-    fn stage(&mut self, client: u32) -> Option<&mut Stage<Graphics>> {
-        self.clients.get_mut(&client)?.stage.as_mut()
+    fn view(&mut self, id: u32, view: View) {
+        let Some(client) = self.clients.get_mut(&id) else { return };
+        // There is nothing to see or to choose yet with these.
+        if !matches!(view, View::Page(Page::Opening | Page::Switching)) {
+            client.waits = None;
+        }
+        client.view = Some(view);
+        self.shows(id);
+    }
+
+    /// Shows the client what it should see. One that can't show anything yet comes back to this when it can.
+    fn shows(&mut self, id: u32) {
+        let Some(client) = self.clients.get_mut(&id) else { return };
+        let Some(stage) = &mut client.stage else { return };
+        match client.view.clone() {
+            _ if self.manager.is_none() => stage.show_page(None),
+            None => stage.show_page(Some(Page::Opening)),
+            Some(View::Page(page)) => stage.show_page(Some(page)),
+            Some(View::Desktop { uid, permit }) => stage.show_desktop(uid, permit, self.agents.get(&uid).cloned()),
+            Some(View::End(reason)) => {
+                stage.leave_desktop();
+                client.stage = None;
+                let _ = client.end.disconnect(code(reason));
+            }
+        }
+    }
+
+    /// The manager hears of a client as soon as it has logged on.
+    fn logged_on(&mut self, id: u32) {
+        if let Some(client) = self.clients.get_mut(&id).filter(|client| !client.logged_on) {
+            client.logged_on = true;
+            let client = &self.clients[&id];
+            self.came(id, client);
+        }
     }
 
     fn client(&mut self, id: u32, event: FromClient) {
         if let FromClient::Connects { who, end } = event {
-            self.clients.insert(id, Client { who, end, keyboard: Keyboard::default(), fingers: 0, devices: Rc::default(), stage: None });
+            self.clients.insert(id, Client {
+                who,
+                logged_on: false,
+                waits: None,
+                view: None,
+                end,
+                keyboard: Keyboard::default(),
+                fingers: 0,
+                devices: Rc::default(),
+                stage: None,
+            });
             return;
         }
         let Some(client) = self.clients.get_mut(&id) else { return };
         let chosen: Option<Choice> = match event {
+            FromClient::LoggedOn(go_on) => {
+                // Without the manager it sees at once that something is wrong.
+                client.waits = self.manager.is_some().then(|| (Instant::now(), go_on));
+                self.logged_on(id);
+                None
+            }
             FromClient::Keyboard(keyboard) => {
                 client.keyboard = keyboard;
                 None
@@ -217,8 +281,8 @@ impl Hub {
                 let (size, shows) = (graphics.client_size(), self.shows.clone());
                 let stage = Stage::new(graphics, size, client.keyboard, client.fingers, Rc::clone(&client.devices), shows);
                 client.stage = Some(stage);
-                let client = &self.clients[&id];
-                self.came(id, client);
+                self.logged_on(id);
+                self.shows(id);
                 None
             }
             FromClient::TouchScreen { fingers } => {

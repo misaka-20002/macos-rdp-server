@@ -338,6 +338,14 @@ impl DvcProcessor for Key {
 
 impl DvcClientProcessor for Key {}
 
+/// Who connects from where, instead of a ticket.
+static NAMES: Mutex<Vec<(SocketAddr, String)>> = Mutex::new(Vec::new());
+
+pub fn name_of(client: SocketAddr) -> Option<String> {
+    let names = NAMES.lock().unwrap();
+    names.iter().rev().find(|(address, _)| *address == client).map(|(_, name)| name.clone())
+}
+
 /// Connects, and does what the server says until the connection ends.
 async fn client(
     name: &str,
@@ -369,7 +377,9 @@ async fn client(
         .with_static_channel(channel)
         .with_static_channel(sound)
         .with_static_channel(drive);
-    let mut framed = TokioFramed::new(TcpStream::connect(address).await?);
+    let stream = TcpStream::connect(address).await?;
+    NAMES.lock().unwrap().push((stream.local_addr()?, name.to_owned()));
+    let mut framed = TokioFramed::new(stream);
     let upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector).await?;
     let mut tls = rustls::ClientConfig::builder()
         .dangerous()
@@ -694,6 +704,7 @@ impl Desktop for FakeDesktop {
 
 /// Someone who connects.
 struct Someone {
+    pages: u32,
     shown: UnboundedReceiver<Shown>,
     keys: UnboundedSender<FastPathInputEvent>,
     client: tokio::task::JoinHandle<Result<()>>,
@@ -702,7 +713,7 @@ struct Someone {
 impl Someone {
     fn comes(name: &'static str, address: SocketAddr) -> Self {
         let ((to, shown), (keys, pressed)) = (unbounded_channel(), unbounded_channel());
-        Self { shown, keys, client: tokio::task::spawn_local(client(name, address, to, pressed)) }
+        Self { pages: 0, shown, keys, client: tokio::task::spawn_local(client(name, address, to, pressed)) }
     }
 
     /// Presses Return on every page until the desktop is there, with its clipboard, sound, drive, printer, microphone and authenticator. Nobody else's may show
@@ -735,7 +746,10 @@ impl Someone {
                         assert_eq!(job, uid.to_le_bytes().repeat(50_000));
                         printed = true;
                     }
-                    Some(Shown::Screen(now, _)) => assert_eq!(now, u32::from(PAGE.0), "not a page"),
+                    Some(Shown::Screen(now, _)) => {
+                        assert_eq!(now, u32::from(PAGE.0), "not a page");
+                        self.pages += 1;
+                    }
                     Some(_) => {}
                     None => panic!("the client ended: {:?}", (&mut self.client).await),
                 },
@@ -812,6 +826,7 @@ async fn two_people_change_ten_times() -> Result<()> {
         assert!(found.iter().all(|found| found.level == link::check::Level::Good), "{found:?}");
         let mut before = Someone::comes("ann", address);
         before.gets_to(ANN, &mac).await;
+        assert_eq!(before.pages, 0, "nobody else is there: the desktop is the first thing to see");
         for change in 1..=10 {
             let (name, uid, other) = if change % 2 == 0 { ("ann", ANN, BOB) } else { ("bob", BOB, ANN) };
             let mut now = Someone::comes(name, address);

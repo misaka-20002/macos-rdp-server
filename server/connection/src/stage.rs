@@ -82,7 +82,7 @@ pub struct Stage<C> {
 }
 
 impl<C: Client> Stage<C> {
-    /// Begins with a page.
+    /// Shows nothing until it is told to.
     pub fn new(
         client: C,
         window: (u16, u16),
@@ -91,7 +91,7 @@ impl<C: Client> Stage<C> {
         devices: Rc<RefCell<Devices>>,
         shows: Shows,
     ) -> Self {
-        let mut stage = Self {
+        Self {
             client,
             devices,
             shows,
@@ -108,9 +108,7 @@ impl<C: Client> Stage<C> {
             keyboard,
             fingers,
             held: None,
-        };
-        stage.draw();
-        stage
+        }
     }
 
     fn change(&mut self, on: On) {
