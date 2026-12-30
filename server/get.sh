@@ -7,6 +7,8 @@
 # macOS runs only signed programs. With an Apple developer certificate, this signs with it, and the name on it can be
 # seen on this Mac. Without one, or with SELF_SIGNED=1, it makes a certificate that is only for this Mac; the speaker,
 # microphone, camera, passkeys and touch screen are left out then, because macOS wants Apple's for their drivers.
+#
+# UNTESTED: nobody has installed it with such a certificate on a real Mac yet, nor run this script on one.
 set -euo pipefail
 
 # The release puts them in.
@@ -70,6 +72,8 @@ if [ "${own:-0}" = 1 ]; then
     server/trial.sh certificate
     CODESIGN_IDENTITY="$(server/trial.sh own)"
     export CODESIGN_IDENTITY DRIVERS=0
+    l "注意：用自签名证书安装还没有在真机上实测过。请留着另一种进入这台 Mac 的方式。" \
+        "Note: nobody has tried an installation with a self-signed certificate on a real Mac yet. Keep another way into this Mac."
     l "用只属于这台 Mac 的证书签名，不带驱动。macOS 问 codesign 能不能使用钥匙时，输入登录密码并选“始终允许”。" \
         "Signing with a certificate that is only for this Mac, without the drivers. When macOS asks whether codesign may use the key, type your login password and choose \"Always Allow\"."
 else

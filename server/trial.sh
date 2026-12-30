@@ -6,7 +6,7 @@
 #                                  but macOS only runs that with System Integrity Protection off (not tested)
 #   trial.sh certificate           makes a certificate of your own to sign with, in your login keychain, for a Mac without
 #                                  an Apple developer certificate. "build" then leaves out the drivers. Keep it: only what
-#                                  it signed can update what it signed
+#                                  it signed can update what it signed (not tested on a Mac)
 #   trial.sh package               the Admin Console for other Macs like this one, notarized by Apple, as a disk image in
 #                                  target/package. Without the drivers, which only run on Macs of the developer account.
 #                                  Needs a Developer ID Application certificate, and NOTARY_PROFILE=<name>, made once with
