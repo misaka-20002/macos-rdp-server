@@ -1,12 +1,14 @@
 #!/bin/bash
 # Write a configuration profile for MDM (Intune, Jamf and the like) that fixes settings of "macOS RDP Server" and
 # allows it to use the keyboard and mouse. Nothing can allow it to see the screen except someone at the Mac.
+# The app's ID is as for make-app.sh: see app-id.sh.
 #   [BUNDLE_ID=…] make-profile.sh <team ID of the app's certificate> [<key>=<value> …] > macos-rdp-server.mobileconfig
 # Keys: Mode (control, extend, mirror), SignIn (kerberos, password), AllowedUser, OtherNames, DomainController,
 # UserName, IdleLimit and SessionLimit (minutes), and with true or false: LockOnDisconnect (with Mode=control), MultipleMonitors, Clipboard, Drives, Printers, Camera, Microphone, SecurityKeys, Touch.
 # What isn't named stays the user's choice. It is the same profile at every run, so MDM replaces the one before.
 set -euo pipefail
-exec python3 -I - "${BUNDLE_ID:-io.github.misaka-20002.macos-rdp-server}" "$@" <<'P'
+ID="$("$(dirname "$0")/app-id.sh")"
+exec python3 -I - "$ID" "$@" <<'P'
 import plistlib, re, sys, uuid
 
 app, team, *settings = sys.argv[1:] if len(sys.argv) > 2 else sys.exit("which team ID?")

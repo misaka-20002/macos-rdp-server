@@ -1,5 +1,7 @@
 target*/
 .DS_Store
+# Everyone's own: see macrdp-kerberos/packaging-kerberos/app-id.sh.
+/app-id
 # Never commit these: the keytab is as good as a password.
 *.keytab
 *.p12

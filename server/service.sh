@@ -17,6 +17,7 @@
 #   - the manager, which runs as root, and an agent in each login session and at the login window.
 # The first time, the keytab and the list of users can come from the front door of macrdp-kerberos.
 set -euo pipefail
+# Names the jobs and signs the programs without a window. The agent has the App ID of whoever built it.
 ID=io.github.misaka-20002.macos-rdp-server
 FRONT_DOOR='/Library/Application Support/macOS RDP Server/front-door'
 D='/Library/Application Support/macrdp-main-service'
@@ -112,7 +113,8 @@ job() {
 
 team() { { codesign -dv "$1" 2>&1 || true; } | sed -n 's/^TeamIdentifier=//p'; }
 
-# The programs in folder $1 are ours, unchanged, and of the same developer team as those before.
+# The programs in folder $1, whose agent has the App ID $2, are ours, unchanged, and of the same developer team as those
+# before.
 ours() {
     local team before program
     team="$(team "$1/manager")"
@@ -120,7 +122,7 @@ ours() {
     before="$(cat "$D/team" 2> /dev/null || true)"
     [ -z "$before" ] || [ "$team" = "$before" ] ||
         { echo "the programs are signed by the team $team, not $before as before" >&2; exit 1; }
-    for program in "manager:$MANAGER" "connection:$CONNECTION" "Session Agent.app:$ID"; do
+    for program in "manager:$MANAGER" "connection:$CONNECTION" "Session Agent.app:$2"; do
         codesign --verify --strict -R="anchor apple generic and identifier \"${program#*:}\" and certificate leaf[subject.OU] = \"$team\"" \
             "$1/${program%%:*}" || { echo "${program%%:*} was changed after it was signed" >&2; exit 1; }
     done
@@ -129,7 +131,7 @@ ours() {
 
 on() {
     root
-    local port=3393 names='' kdc='' keytab='' from='' keys_of="${SUDO_USER:-root}" options=() keys=() uid file settings name value
+    local port=3393 names='' kdc='' keytab='' from='' keys_of="${SUDO_USER:-root}" options=() keys=() uid file settings name value app_id
     # What was chosen before. Only root can write there.
     while IFS='=' read -r name value; do
         case "$name" in port) port="$value" ;; names) names="$value" ;; kdc) kdc="$value" ;; esac
@@ -164,7 +166,9 @@ on() {
     chown -R root:wheel "$D/new"
     chmod -R u=rwX,go=rX "$D/new"
     chmod 755 "$D/new/service.sh"
-    ours "$D/new"
+    app_id="$(plutil -extract CFBundleIdentifier raw "$D/new/Session Agent.app/Contents/Info.plist")"
+    [[ "$app_id" =~ ^[A-Za-z0-9.-]+$ ]] || { echo "not an App ID: $app_id" >&2; exit 1; }
+    ours "$D/new" "$app_id"
 
     # The keyboard and the mouse as in the installed server of the person who runs this, if that can be found. A long
     # name is on a line of its own.
@@ -203,12 +207,12 @@ on() {
 
     file="/Library/LaunchDaemons/$MANAGER.plist"
     job "$file" "$MANAGER" "$D/manager" --run "$RUN" --service-uid "$uid" --service-identifier "$CONNECTION" \
-        --agent-identifier "$ID" --agent-job "$AGENT" --users "$D/users"
+        --agent-identifier "$app_id" --agent-job "$AGENT" --users "$D/users"
     plutil -insert StandardErrorPath -string "$LOGS/manager.log" "$file"
 
     file="/Library/LaunchDaemons/$CONNECTION.plist"
     job "$file" "$CONNECTION" "$D/connection" --listen "0.0.0.0:$port" --keytab "$D/keytab" \
-        --cert-dir "$D/private/cert" --run "$RUN" --agent-identifier "$ID" ${options[@]+"${options[@]}"}
+        --cert-dir "$D/private/cert" --run "$RUN" --agent-identifier "$app_id" ${options[@]+"${options[@]}"}
     plutil -insert UserName -string "$ACCOUNT" "$file"
     plutil -insert StandardErrorPath -string "$LOGS/connection.log" "$file"
 

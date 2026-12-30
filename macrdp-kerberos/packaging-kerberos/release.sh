@@ -15,6 +15,8 @@ VERSION="$(grep -m1 '^version' "$ROOT/Cargo.toml" | cut -d'"' -f2)"
 ARCH="$(uname -m)"
 OUT="$ROOT/target/release-files"
 NAME="macos-rdp-server-$VERSION-$ARCH.dmg"
+ID="$("$ROOT/packaging-kerberos/app-id.sh")"
+export BUNDLE_ID="$ID"
 
 RELEASE=1 PASSKEYS=0 STAGE_ONLY=1 "$ROOT/packaging-kerberos/make-app.sh"
 APP="$ROOT/target/macOS RDP Server.app"
@@ -39,7 +41,7 @@ cask "macos-rdp-server" do
 
   app "macOS RDP Server.app"
 
-  uninstall quit: "io.github.misaka-20002.macos-rdp-server"
+  uninstall quit: "$ID"
 
   zap trash: "~/Library/Application Support/macOS RDP Server"
 end

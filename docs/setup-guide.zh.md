@@ -103,7 +103,17 @@ git clone https://github.com/misaka-20002/macos-rdp-server.git
 cd macos-rdp-server
 ```
 
-**3.1 “macOS RDP Server” 应用**
+**3.1 你自己的 App ID**
+
+App ID 只能属于一个开发者团队，所以仓库里没有写，要自己取一个。按倒过来的域名写，以后不要再改，否则 macOS 会当成另一个应用，权限要重新给：
+
+```bash
+echo com.example.macos-rdp-server > app-id
+```
+
+完整版（见下一步）还要给它打开一项能力：在开发者网站的 [Identifiers](https://developer.apple.com/account/resources/identifiers/list) 里新建这个 App ID，勾选 **HID Virtual Device**。其余的 Xcode 会自己登记。
+
+**3.2 “macOS RDP Server” 应用**
 
 新服务用到它带的扬声器、麦克风、摄像头、通行密钥和触摸屏驱动。**先装它，再编译服务**，因为服务要用它的签名描述文件。
 
@@ -111,7 +121,7 @@ cd macos-rdp-server
 macrdp-kerberos/packaging-kerberos/make-app.sh
 ```
 
-完整版的 App ID 属于本项目的开发者团队，别的团队多半注册不了。编译因此失败时，用不带这些驱动的版本：
+完整版要付费的 Apple 开发者账户。没有的话，或者因为签名编译失败时，用不带这些驱动的版本：
 
 ```bash
 PASSKEYS=0 macrdp-kerberos/packaging-kerberos/make-app.sh
@@ -121,7 +131,7 @@ PASSKEYS=0 macrdp-kerberos/packaging-kerberos/make-app.sh
 
 这个应用里面还有旧的单人版服务。**不用点它的“启动”，也不要打开“登录时启动”**，否则它会占用 3389。
 
-**3.2 服务和设置窗口**
+**3.3 服务和设置窗口**
 
 ```bash
 server/trial.sh build
@@ -259,7 +269,7 @@ sudo openssl x509 -noout -fingerprint -sha256 -in "/Library/Application Support/
 
 - **断开**：直接关掉窗口就行。桌面会马上锁上，程序继续运行。
 - **别人在用**：会看到一页说明，可以请对方让出。对方有 30 秒，不回答就算同意。对方的程序继续运行。
-- **更新**：先退出设置窗口，运行 `git pull`，按第 3 步重新编译（应用没有改动时只要 3.2），再打开设置窗口点“更新…”。所有人会断开；端口、名字、keytab、证书和名单都会保留。
+- **更新**：先退出设置窗口，运行 `git pull`，按第 3 步重新编译（应用没有改动时只要 3.3），再打开设置窗口点“更新…”。所有人会断开；端口、名字、keytab、证书和名单都会保留。
 - **重启 Mac**：文件保险箱打开时，重启后要有人在 Mac 跟前输入一次密码，之后才能远程连接。人不在时不要重启，也留意自动更新。
 - **不再让某人连接**：普通账户移出远程用户组：
 

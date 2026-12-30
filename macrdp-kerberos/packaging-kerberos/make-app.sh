@@ -11,11 +11,12 @@
 # CODESIGN_IDENTITY=- needs no certificate, for trying a build: permissions are then lost at every rebuild.
 # VIRTUAL_HID=1 with PASSKEYS=0 adds the virtual security key and touch screen without a developer account. macOS
 # kills such an app unless System Integrity Protection is off (see the README). Not tested.
+# The App ID is your own: see app-id.sh.
 #   [SKIP_BUILD=1] [STAGE_ONLY=1] [APP_DIR=/Applications] [BUNDLE_ID=…] [CODESIGN_IDENTITY=…] packaging-kerberos/make-app.sh
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_DIR="${APP_DIR:-/Applications}"
-ID="${BUNDLE_ID:-io.github.misaka-20002.macos-rdp-server}"
+ID="$("$ROOT/packaging-kerberos/app-id.sh")"
 APP="$APP_DIR/macOS RDP Server.app"
 STAGE="$ROOT/target/macOS RDP Server.app"
 IDENTITY="${CODESIGN_IDENTITY:-$(security find-identity -v -p codesigning |

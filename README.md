@@ -31,6 +31,10 @@ changes.
 
 ## Build
 
+Choose an App ID of your own first, since one belongs to a single developer team:
+`echo com.example.macos-rdp-server > app-id` at the top of the repository. Without it, an update takes the App ID of the
+installed app.
+
 ```bash
 cd macrdp-kerberos && cargo build --release
 ```

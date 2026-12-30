@@ -5,5 +5,6 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
 cargo test --locked --bin macrdp
-NOTARIZE=0 CODESIGN_IDENTITY=- packaging-kerberos/release.sh
+# It isn't installed, so any App ID will do.
+BUNDLE_ID="${BUNDLE_ID:-com.example.macos-rdp-server}" NOTARIZE=0 CODESIGN_IDENTITY=- packaging-kerberos/release.sh
 packaging-kerberos/check-app.sh "target/macOS RDP Server.app" target/pictures

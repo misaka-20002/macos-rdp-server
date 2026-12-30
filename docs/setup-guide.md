@@ -103,7 +103,17 @@ git clone https://github.com/misaka-20002/macos-rdp-server.git
 cd macos-rdp-server
 ```
 
-**3.1 The app "macOS RDP Server"**
+**3.1 An App ID of your own**
+
+An App ID belongs to one developer team, so the repository has none, and you choose your own. Write it like a domain name backwards. Don't change it later, or macOS takes the app for another one and wants its permissions again:
+
+```bash
+echo com.example.macos-rdp-server > app-id
+```
+
+The full app of the next step also needs a capability: register this App ID under [Identifiers](https://developer.apple.com/account/resources/identifiers/list) on the developer site, with **HID Virtual Device** ticked. Xcode registers the rest by itself.
+
+**3.2 The app "macOS RDP Server"**
 
 It brings the drivers for the speaker, microphone, camera, passkeys and touch screen that the service uses. **Install it before you build the service**, which takes its provisioning profile from it.
 
@@ -111,7 +121,7 @@ It brings the drivers for the speaker, microphone, camera, passkeys and touch sc
 macrdp-kerberos/packaging-kerberos/make-app.sh
 ```
 
-The App ID of the full app belongs to this project's developer team, so another team probably can't register it. If the build fails because of that, build it without the drivers:
+The full app needs a paid Apple Developer account. Without one, or if signing makes the build fail, build it without the drivers:
 
 ```bash
 PASSKEYS=0 macrdp-kerberos/packaging-kerberos/make-app.sh
@@ -121,7 +131,7 @@ Then there is no microphone, camera or passkey, fingers act as the mouse, and th
 
 The app also contains the older server for one person. **You don't need its "Start", and shouldn't let it start at login**: it would take port 3389.
 
-**3.2 The service and its setup window**
+**3.3 The service and its setup window**
 
 ```bash
 server/trial.sh build
@@ -259,7 +269,7 @@ sudo openssl x509 -noout -fingerprint -sha256 -in "/Library/Application Support/
 
 - **To leave**, just close the window. The desktop locks at once, and the programs go on running.
 - **If another person uses the Mac**, a page says so, and you can ask them for it. They have 30 seconds, and no answer is a yes. Their programs go on running.
-- **To update**, quit the setup window, run `git pull`, build again as in step 3 (only 3.2 if the app didn't change), open the setup window and click "Update…". Everyone is disconnected. The port, names, keytab, certificate and list of people stay.
+- **To update**, quit the setup window, run `git pull`, build again as in step 3 (only 3.3 if the app didn't change), open the setup window and click "Update…". Everyone is disconnected. The port, names, keytab, certificate and list of people stay.
 - **Restarting the Mac:** with FileVault on, someone has to type a password at the Mac itself before anyone can connect again. Don't restart it when nobody is there, and mind automatic updates.
 - **To stop someone from connecting**, take a standard account out of the group for remote users:
 

@@ -3,7 +3,7 @@ name: release
 # Builds a pushed tag v<version in macrdp-kerberos/Cargo.toml> and makes a draft release of it, to publish by
 # hand after trying it. Needs these secrets: DEVELOPER_ID_P12 (the Developer ID Application certificate with its
 # key, base64), DEVELOPER_ID_P12_PASSWORD, and an App Store Connect API key: NOTARY_KEY (the .p8 file's text),
-# NOTARY_KEY_ID and NOTARY_ISSUER.
+# NOTARY_KEY_ID and NOTARY_ISSUER. The variable BUNDLE_ID is the App ID.
 on:
   push:
     tags: ['v*']
@@ -39,6 +39,7 @@ jobs:
           NOTARY_KEY: ${{ secrets.NOTARY_KEY }}
           NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
           NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER }}
+          BUNDLE_ID: ${{ vars.BUNDLE_ID }}
         run: |
           [ -n "$DEVELOPER_ID_P12" ] && [ -n "$NOTARY_KEY" ] || { echo "the signing secrets are missing; see this file" >&2; exit 1; }
           umask 077
