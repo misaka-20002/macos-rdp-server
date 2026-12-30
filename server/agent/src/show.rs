@@ -307,6 +307,7 @@ impl Desktop for ThisDesktop {
     fn lock(&mut self) {
         self.client.left();
         if !at_login_window() {
+            crate::input::end_screenshot();
             lock_desktop();
         }
     }

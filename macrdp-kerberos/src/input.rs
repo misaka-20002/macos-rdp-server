@@ -1436,7 +1436,7 @@ mod keystate;
 pub(crate) use macos::gather_windows_onto_display;
 
 #[cfg(target_os = "macos")]
-pub use macos::password_field_length;
+pub use macos::{end_screenshot, password_field_length};
 
 #[cfg(target_os = "macos")]
 mod macos {
@@ -6136,12 +6136,41 @@ mod macos {
         };
         let now = chrono_like_filename();
         let path = home.join("Desktop").join(format!("Screenshot {now}.png"));
-        let res = Command::new("/usr/sbin/screencapture")
-            .args(args)
-            .arg(&path)
-            .spawn();
-        if let Err(e) = res {
+        let mut command = Command::new("/usr/sbin/screencapture");
+        command.args(args).arg(&path);
+        if args.contains(&"-i") {
+            select_region(command);
+        } else if let Err(e) = command.spawn() {
             warn!(error = %e, "screencapture spawn failed");
+        }
+    }
+
+    /// The one that runs. While a region is being selected, it takes all keys, also those for the lock screen.
+    static SCREENSHOT: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
+
+    fn select_region(mut command: Command) {
+        let mut running = SCREENSHOT.lock().unwrap_or_else(|e| e.into_inner());
+        // Another key press while a region is being selected starts over.
+        if let Some(mut before) = running.take() {
+            let _ = before.kill();
+            let _ = before.wait();
+        }
+        match command.stdin(std::process::Stdio::null()).spawn() {
+            Ok(child) => *running = Some(child),
+            Err(e) => warn!(error = %e, "screencapture spawn failed"),
+        }
+    }
+
+    /// For locking the screen: an unfinished screenshot would keep the PIN or password from arriving there.
+    pub fn end_screenshot() {
+        let running = SCREENSHOT.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(mut child) = running {
+            let unfinished = matches!(child.try_wait(), Ok(None));
+            let _ = child.kill();
+            let _ = child.wait();
+            if unfinished {
+                tracing::info!("ended an unfinished screenshot");
+            }
         }
     }
 
@@ -6161,7 +6190,8 @@ mod macos {
             WindowsShortcut::SnipToClipboard => {
                 let mut c = Command::new("/usr/sbin/screencapture");
                 c.args(["-i", "-c"]);
-                c
+                select_region(c);
+                return;
             }
             WindowsShortcut::LockScreen => {
                 std::thread::spawn(lock_screen_now);
@@ -6193,6 +6223,7 @@ mod macos {
     /// Lock the screen, as Ctrl+Cmd+Q does. That shortcut itself needs a real
     /// keyboard, so this calls the private function behind it.
     pub(super) fn lock_screen_now() {
+        end_screenshot();
         let path = c"/System/Library/PrivateFrameworks/login.framework/Versions/Current/login";
         let sym = unsafe {
             let handle = libc::dlopen(path.as_ptr(), libc::RTLD_LAZY);
