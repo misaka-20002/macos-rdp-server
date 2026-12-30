@@ -25,8 +25,26 @@ service() {
     tail -1 "$W/pids" > "$W/service.pid"
 }
 
+# set_on <account> <attribute> <value>
+set_on() {
+    "$SAMBA_PYTHON" - "$W" "$@" <<'PY'
+import sys
+from samba.samdb import SamDB
+from samba.auth import system_session
+from samba.param import LoadParm
+folder, account, attribute, value = sys.argv[1:]
+lp = LoadParm()
+lp.load(folder + "/dc/etc/smb.conf")
+db = SamDB(url=folder + "/dc/private/sam.ldb", session_info=system_session(), lp=lp)
+dn = db.search(expression=f"(sAMAccountName={account})", attrs=[])[0].dn
+db.modify_ldif(f"dn: {dn}\nchangetype: modify\nreplace: {attribute}\n{attribute}: {value}\n")
+PY
+}
+
 new_account() {
     tool computer create MAC-TRIAL
+    # As the setup window's command does: AES256 only.
+    set_on 'MAC-TRIAL$' msDS-SupportedEncryptionTypes 16
     tool user setpassword 'MAC-TRIAL$' --newpassword='One-time-trial-1'
     (umask 077; echo "{\"name\":\"$NAME\",\"realm\":\"EXAMPLE.COM\",\"account\":\"MAC-TRIAL\",\"password\":\"One-time-trial-1\"}" > "$W/private/from")
 }
@@ -66,18 +84,9 @@ start() {
     if [ "${1:-}" = keytab ]; then
         tool user create svc-mac 'Service-trial-1'
         name old
-        "$SAMBA_PYTHON" - "$W" "$NAME" <<'PY'
-import sys, ldb
-from samba.samdb import SamDB
-from samba.auth import system_session
-from samba.param import LoadParm
-w, name = sys.argv[1:]
-lp = LoadParm(); lp.load(w + "/dc/etc/smb.conf")
-db = SamDB(url=w + "/dc/private/sam.ldb", session_info=system_session(), lp=lp)
-dn = db.search(expression="(sAMAccountName=svc-mac)", attrs=[])[0].dn
-# What ktpass does.
-db.modify_ldif(f"dn: {dn}\nchangetype: modify\nreplace: userPrincipalName\nuserPrincipalName: TERMSRV/{name}@EXAMPLE.COM\n-\nreplace: msDS-SupportedEncryptionTypes\nmsDS-SupportedEncryptionTypes: 16\n")
-PY
+        # What ktpass does.
+        set_on svc-mac userPrincipalName "TERMSRV/$NAME@EXAMPLE.COM"
+        set_on svc-mac msDS-SupportedEncryptionTypes 16
         "$SAMBA_PYTHON" /usr/bin/samba-tool domain exportkeytab "$W/private/keytab" --principal="TERMSRV/$NAME" -s "$W/dc/etc/smb.conf" >> "$W/tool.log" 2>&1
         chmod 600 "$W/private/keytab"
     else

@@ -1,6 +1,6 @@
 # 计算机账户方案
 
-状态：方案。第 0 步的试验程序（`server/connection/examples/computer_account.rs`）在 Samba 的测试域和真实的 Windows 域里都全部通过：登录、马上换两次密码、“用户对用户”登录。第 1 步也写好了（`server/connection/src/computer.rs`，用 `--computer <文件>` 代替 `--keytab`），用假的域控制器和 Samba 的测试域试过。第 2 步也通过了：在真实的 Windows 域里，mstsc（`/remoteGuard`）用这个账户登录并看到说明页；连着的时候更换密码不断线，这一点是在测试域里用 FreeRDP 试的。安装脚本和设置窗口还不会用它。确定后再译成英文。
+状态：第 0 到 3 步的代码写好了。真实的 Windows 域里试过：账户登录、换密码，mstsc（`/remoteGuard`）用它登录。测试域（Samba）里试过：从 keytab 换过来、再退回去，一直连着的人不断线。设置窗口和安装脚本还没有在 Mac 上真的用过。确定后再译成英文。
 
 目标：不再需要在 AD 里手工建服务账户、运行 `ktpass`、传 keytab。Mac 在 AD 里是一台普通的计算机，和 Windows 主机一样；密钥只在 Mac 上，自己定期更换。
 
@@ -54,8 +54,16 @@ Linux 上的 Samba（`net ads join`）、[adcli](https://gitlab.freedesktop.org/
 1. **任何时候断电或断网，都不会丢掉仍然有效的密码。** 新密码先写到磁盘，再发给域控制器；确认能用新密码登录之后，才删旧的。
 2. 随机密码只写在 Mac 上只有服务账户和 root 能读的文件里。不进日志，也不出现在命令行参数里。
 3. 更换密码不打断正在用的人。
-4. 从 keytab 换过来时，10 分钟内没有人用新方式打开桌面，就自动退回 keytab。人不在 Mac 旁边也不会被锁在外面。
+4. 从 keytab 换过来和退回去，都只在域控制器上运行一条命令，不需要碰 Mac。这样连不上 Mac 的时候也能退回。
 5. 一个名字的 SPN 在域里只能属于一个账户。换过来之前先确认，不自动删别人的 SPN。
+
+## 从 keytab 换过来
+
+一个名字在域里只属于一个账户。名字移交之后，域就不再为旧账户发票，这时 Mac 单方面退回 keytab 没有用，定时自动退回反而会弄坏能用的登录。所以：
+
+- 服务同时留着 keytab 和计算机账户。每 15 秒用计算机账户向域要一次这个名字的票，要得到就用计算机账户，连续两次被拒绝就用 keytab，域没有回应就不变。结果存在磁盘上，重启后接着用。
+- 顺序是：先建账户（不带名字）并加入，确认能登录、密码换好；这时用的还是 keytab。再运行移交名字的命令。
+- 移交后到服务发现之前（最多约 15 秒，退回时约 30 秒），新的登录可能失败。已经连着的人不受影响。
 
 ## 怎么做
 
@@ -98,7 +106,7 @@ Linux 上的 Samba（`net ads join`）、[adcli](https://gitlab.freedesktop.org/
 | `sspi-kerberos` | 用 `MAC-RDP$` 这样的计算机账户登录；同一个服务名可以有两个密钥（现在只认第一个）；让外面能用 salt 算出密钥 |
 | `server/connection` | 新文件 `computer.rs`：读写状态、加入、更换。登录配置能在运行中替换，只影响新连接 |
 | `server/link`、`server/manager` | 检查里多几条：是否已加入、上次更换的时间、失败原因 |
-| `server/service.sh` | `join`、`rejoin` 和退回。一次性密码经由 0600 的文件传递 |
+| `server/service.sh` | `join` 和 `on --computer`。一次性密码经由 0600 的文件传递，由 `_macrdp` 账户运行 `connection join` 去试，成功才换 |
 | `server/setup` | 登录方式的选择、生成命令、“继续”和“重新加入…” |
 | `docs/setup-guide*.md` | 第 2 节改成先讲这种方式，keytab 放在后面 |
 
@@ -126,16 +134,8 @@ Linux 上的 Samba（`net ads join`）、[adcli](https://gitlab.freedesktop.org/
 | **0. 试验** | 一个小命令行程序：加入、换密码、用新密码登录。用一个新的测试账户和新名字，不碰现在的服务和 SPN | 在真实的域里三步都成功 |
 | **1. 状态和更换** | `computer.rs` 和 `sspi-kerberos` 的改动 | 用假的域控制器测试：在每一步断掉，重启后都还能登录 |
 | **2. 真连接** | 另起一个只到登录为止的连接服务（3394，测试名字，没有主管），正式服务照常运行 | mstsc 登录成功并看到一页说明；连着的时候更换密码不断线 |
-| **3. 设置窗口** | 加入、检查、重新加入、10 分钟自动退回 | 从 keytab 换过来，再退回去 |
+| **3. 设置窗口** | 加入、检查、重新加入、移交和交还名字的命令 | 从 keytab 换过来，再退回去 |
 | **4. 说明** | 更新配置指南 | 按指南从头做一遍 |
-
-第 0 步要管理员在域控制器上运行一条建测试账户的命令，做完再删掉它：
-
-```bash
-cd server && cargo build --release --locked -p connection --example computer_account
-target/release/examples/computer_account prepare --name mac-trial.example.com --realm EXAMPLE.COM --account MAC-TRIAL --state ~/mac-trial.json
-target/release/examples/computer_account try --state ~/mac-trial.json
-```
 
 ## 不在这次范围
 
