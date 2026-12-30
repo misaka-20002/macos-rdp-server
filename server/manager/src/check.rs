@@ -190,9 +190,9 @@ fn service(known: &Known, found: &mut Vec<Finding>) {
                     format!("The Mac has joined as {account}, but {name} still belongs to the old account"),
                 ),
                 l(
-                    "现在用的还是 keytab。在域控制器上运行设置窗口里移交名字的命令，大约半分钟后会自动换过来，没有人会断开。",
-                    "The keytab is used until then. Run the command that the setup window has for it on the domain \
-                     controller; the change follows within half a minute, and nobody is disconnected.",
+                    "现在用的还是 keytab。在设置窗口的“计算机账户”里把名字移交给它，大约半分钟后会自动换过来，没有人会断开。",
+                    "The keytab is used until then. Give the account the name in the setup window, under Computer \
+                     account; the change follows within half a minute, and nobody is disconnected.",
                 ),
             ));
         }

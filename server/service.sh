@@ -227,6 +227,9 @@ on() {
     if [ -f "$D/keytab" ]; then
         chown "$uid:$uid" "$D/keytab"
         options+=(--keytab "$D/keytab")
+        # For the settings window, which can't read the keytab: whose name it is.
+        /usr/sbin/ktutil -k "$D/keytab" list 2>/dev/null | sed -n 's|.*TERMSRV/\([^@ ]*\)@.*|\1|p' | head -1 > "$D/keytab-name" || true
+        chmod 644 "$D/keytab-name"
     fi
     if [ ! -f "$D/users" ]; then
         file="$FRONT_DOOR/users"

@@ -414,8 +414,8 @@ async fn start(args: Args) -> Result<()> {
     let names = with_short(args.names);
     let kdc = args.kdc.as_deref();
     let keytab = args.keytab.map(|keytab| kerberos::server_config(&keytab, &names, kdc)).transpose()?;
-    let computer = computer::Keeper::open(args.computer, keytab, names.clone(), args.kdc)?;
-    let names = with_short(computer.name().map(str::to_owned).into_iter().chain(names).collect());
+    let computer = computer::Keeper::open(args.computer, keytab, names, args.kdc)?;
+    let names = computer.names();
     let (to_clients, config) = watch::channel(computer.config()?);
     let (to_check, state) = watch::channel(computer.state());
     let name = names.first().map_or("macos-rdp-server", String::as_str);

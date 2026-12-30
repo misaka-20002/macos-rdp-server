@@ -102,6 +102,10 @@ final class Service: ObservableObject {
     private var joinsAt: String?
     /// There is a keytab too: the account is used only once the name is its.
     @Published private(set) var hasKeytab = false
+    /// What ktpass made the keytab for.
+    @Published private(set) var keytabName = ""
+    /// All that clients may be using.
+    var allNames: String { [names.trimmed, keytabName].filter { !$0.isEmpty }.joined(separator: ",") }
 
     /// The programs in this app.
     private let programs = Bundle.main.resourceURL?.appendingPathComponent("service").path ?? ""
@@ -133,7 +137,7 @@ final class Service: ObservableObject {
         state = .current
         door = .open
         (names, port, accounts) = ("mac.example.com", "3389", ["ann", "bob"])
-        hasKeytab = true
+        (hasKeytab, keytabName) = (true, "old.example.com")
         choice = Computer(name: "mac.example.com", realm: "EXAMPLE.COM", account: "MAC-RDP")
         if sampleJoined { joined = choice }
     }
@@ -141,6 +145,7 @@ final class Service: ObservableObject {
     private func look() {
         let files = FileManager.default
         hasKeytab = files.fileExists(atPath: Self.folder + "/keytab")
+        keytabName = ((try? String(contentsOfFile: Self.folder + "/keytab-name", encoding: .utf8)) ?? "").trimmed
         let computer = Self.lines(of: "computer")
         joined = computer["account"].map { Computer(name: computer["name"] ?? "", realm: computer["realm"] ?? "", account: $0) }
         door = files.fileExists(atPath: Self.folder + "/old") ? .away
@@ -232,8 +237,8 @@ final class Service: ObservableObject {
 
     /// Gives the Mac's names to the computer account, or back to the account of the keytab.
     func giveNames(to computer: Computer, takes: Bool, admin: String, password: String) async {
-        let which = takes ? ["take", "--account", computer.account] : ["give", "--name", computer.name]
-        let services = ["--services", computer.services(names).joined(separator: ",")]
+        let which = takes ? ["take", "--account", computer.account] : ["give", "--name", keytabName]
+        let services = ["--services", computer.services(allNames).joined(separator: ",")]
         guard await inDomain(which + services, computer, admin, [password]) != nil else { return }
         busy = L("服务正在跟上…", "The service follows…")
         try? await Task.sleep(for: .seconds(35))

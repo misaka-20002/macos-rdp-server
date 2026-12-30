@@ -64,8 +64,8 @@ struct Computer: Equatable {
     }
 
     /// What domain.sh does with "give": to the account of the keytab, which ktpass has given this name for logging on.
-    func givesNamesBack(_ others: String) -> String {
-        "$to = Get-ADObject -LDAPFilter '(userPrincipalName=TERMSRV/\(name)@\(realm.uppercased()))'; if (-not $to) { throw 'no such account' }; foreach ($spn in \(list(others))) { "
+    func givesNamesBack(_ others: String, keytab: String) -> String {
+        "$to = Get-ADObject -LDAPFilter '(userPrincipalName=TERMSRV/\(keytab)@\(realm.uppercased()))'; if (-not $to) { throw 'no such account' }; foreach ($spn in \(list(others))) { "
             + "$has = Get-ADObject -LDAPFilter \"(servicePrincipalName=$spn)\"; "
             + "if ($has.ObjectGUID -ne $to.ObjectGUID) { "
             + "$has | ForEach-Object { \"$spn <- $($_.Name)\"; Set-ADObject $_ -Remove @{servicePrincipalName=$spn} }; "
@@ -90,7 +90,7 @@ struct ComputerSection: View {
                     Spacer()
                     Button(L("重新加入…", "Join Again…")) { joinsAgain = true }
                 }
-                if service.hasKeytab { names(joined) }
+                if service.hasKeytab, !service.keytabName.isEmpty { names(joined) }
             } else if let password = service.oneTime, !service.joinsItself {
                 command(password)
             } else {
@@ -197,7 +197,7 @@ struct ComputerSection: View {
             Text(L("**先把下面这条存到别处。** 换过来后连不上时，在域控制器上运行它，就又能用 keytab 登录，不需要碰 Mac。",
                    "**Keep a copy of this elsewhere first.** If nobody can connect afterwards, run it on a domain controller: the keytab works again, without anyone at the Mac."))
                 .font(.callout).foregroundStyle(.secondary)
-            Command(text: joined.givesNamesBack(service.names))
+            Command(text: joined.givesNamesBack(service.allNames, keytab: service.keytabName))
         }
     }
 

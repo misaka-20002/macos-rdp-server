@@ -301,6 +301,8 @@ async fn whoever_has_the_name_in_the_domain_is_used() {
     domain.has_name = true;
     keeper.look(&mut domain, START + 120).await;
     assert!(!uses_keytab(&keeper));
+    let old = keytab().kerberos_config.client_computer_name;
+    assert!(keeper.names().contains(&old), "clients go on using the keytab's name");
     // Also after a restart while the domain is silent.
     assert!(!uses_keytab(&Keeper::open(disk.path(), Some(keytab()), vec![], None).unwrap()));
     domain.fault = Fault::Silent;
@@ -377,7 +379,7 @@ async fn a_real_domain_takes_the_account_and_its_tickets() {
     let kdc = std::env::var("COMPUTER_KDC").unwrap();
     let path = PathBuf::from(std::env::var_os("COMPUTER_ACCOUNT").unwrap());
     let mut keeper = Keeper::open(path, None, vec![], Some(kdc.clone())).unwrap();
-    let name = keeper.name().unwrap().to_owned();
+    let name = keeper.names()[0].to_owned();
     let mut domain = Controllers::new(Some(&kdc)).unwrap();
     let mut changes = async |keeper: &mut Keeper| {
         let account = keeper.account.as_mut().unwrap();
@@ -444,7 +446,7 @@ async fn log_on(keeper: &Keeper, mut client: Client, user_to_user: bool, token: 
     use sspi::{BufferType::Token, SecurityBuffer, SecurityStatus, ServerRequestFlags as Flags, SspiImpl as _};
 
     let config = keeper.config().unwrap();
-    let (name, user) = (keeper.name().unwrap(), keeper.account.as_ref().unwrap().user());
+    let (name, user) = (&*keeper.names()[0], keeper.account.as_ref().unwrap().user());
     let mut credentials = config.server_properties.user.clone();
     let mut service = Kerberos::new_server_from_config(config.kerberos_config, config.server_properties).unwrap();
     let mut to_service = match token {

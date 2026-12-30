@@ -432,15 +432,19 @@ pub struct Keeper {
 
 impl Keeper {
     /// `names` are what clients connect to besides the account's own.
-    pub fn open(path: PathBuf, keytab: Option<KerberosServerConfig>, names: Vec<String>, kdc: Option<String>) -> Result<Self> {
+    pub fn open(path: PathBuf, keytab: Option<KerberosServerConfig>, mut names: Vec<String>, kdc: Option<String>) -> Result<Self> {
         let account = if path.exists() { Some(Account::load(&path)?) } else { None };
         ensure!(account.is_some() || keytab.is_some(), "neither a keytab nor a computer account");
+        // Clients go on using it after the change to the account.
+        names.extend(keytab.iter().map(|keytab| keytab.kerberos_config.client_computer_name.clone()));
         let (salt, trouble, seen) = (None, None, Arc::default());
         Ok(Self { path, account, keytab, names, kdc, salt, again: 0, refusals: 0, trouble, seen })
     }
 
-    pub fn name(&self) -> Option<&str> {
-        self.account.as_ref().map(|account| account.name.as_str())
+    /// All that clients can use, the account's own first.
+    pub fn names(&self) -> Vec<String> {
+        let own = self.account.as_ref().map(|account| account.name.clone());
+        crate::with_short(own.into_iter().chain(self.names.iter().cloned()).collect())
     }
 
     /// The account, if clients log on with it and not with the keytab.
