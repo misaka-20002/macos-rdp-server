@@ -4,6 +4,11 @@
 #                                  touch screen, speaker, microphone, camera and passkeys, which need Xcode and a paid
 #                                  developer account. With VIRTUAL_HID=1 as well, there is a touch screen without one,
 #                                  but macOS only runs that with System Integrity Protection off (not tested)
+#   trial.sh package               the setup window for other Macs like this one, notarized by Apple, as a disk image in
+#                                  target/package. Without the drivers, which only run on Macs of the developer account.
+#                                  Needs a Developer ID Application certificate, and NOTARY_PROFILE=<name>, made once with
+#                                  "xcrun notarytool store-credentials <name>". With NOTARIZE=0 it is only a try: other
+#                                  Macs refuse it
 #   sudo trial.sh on [option ...]  installs what "build" made; the options are those of service.sh
 #   trial.sh check                 says whether everything is in place, for administrators
 #   sudo trial.sh off              removes all of it but the logs
@@ -15,6 +20,10 @@ ID=io.github.misaka-20002.macos-rdp-server
 PARTS=../macrdp-kerberos/packaging-kerberos
 MANAGER=$ID.manager CONNECTION=$ID.connection
 
+# Apple notarizes only what has the hardened runtime and a time from Apple. The agent usually has the part of it that keeps
+# other code out.
+SIGN=(--force) AGENT_OPTIONS=library AGENT_ENTITLEMENTS=''
+
 # Builds the reader of the login cards as the bundle $1, signed as $2.
 reader() {
     local version
@@ -23,7 +32,7 @@ reader() {
     mkdir -p "$1/Contents/MacOS"
     cp ../macrdp-kerberos/ifd-handler/target/release/libifd_macrdp.dylib "$1/Contents/MacOS/"
     sed -e "s/__VERSION__/$version/g" -e "s/__BUNDLE_ID__/$ID.reader/g" ../macrdp-kerberos/packaging/ifd-Info.plist > "$1/Contents/Info.plist"
-    codesign --force --options runtime -s "$2" "$1"
+    codesign "${SIGN[@]}" --options runtime -s "$2" "$1"
 }
 
 build() {
@@ -48,8 +57,8 @@ build() {
 <key>LSUIElement</key><true/>
 </dict></plist>
 PLIST
-    codesign --force --options runtime -s "$identity" --identifier "$CONNECTION" "$OUT/connection"
-    codesign --force --options runtime -s "$identity" --identifier "$MANAGER" "$OUT/manager"
+    codesign "${SIGN[@]}" --options runtime -s "$identity" --identifier "$CONNECTION" "$OUT/connection"
+    codesign "${SIGN[@]}" --options runtime -s "$identity" --identifier "$MANAGER" "$OUT/manager"
     team="$(codesign -dv "$OUT/manager" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
     # The virtual touch screen and installing drivers need entitlements, which macOS takes only with a profile.
     local entitled=() stub='' camera='' microphone='' profile="$OUT/profile"
@@ -64,9 +73,11 @@ PLIST
         entitled=(--entitlements "$OUT/entitlements")
     elif [ "${VIRTUAL_HID:-0}" = 1 ]; then
         entitled=(--entitlements $PARTS/virtual-hid.entitlements)
+    elif [ -n "$AGENT_ENTITLEMENTS" ]; then
+        entitled=(--entitlements "$AGENT_ENTITLEMENTS")
     fi
     local requirement="designated => anchor apple generic and identifier \"$app_id\" and certificate leaf[subject.OU] = \"$team\""
-    codesign --force --options library -s "$identity" ${entitled[@]+"${entitled[@]}"} \
+    codesign "${SIGN[@]}" --options "$AGENT_OPTIONS" -s "$identity" ${entitled[@]+"${entitled[@]}"} \
         -r="$requirement" "$app"
     codesign --verify --strict "$app"
     local setup="$OUT/macOS RDP Setup.app"
@@ -89,16 +100,36 @@ PLIST
         pluginkit -r "$stub/Contents/PlugIns/PasskeyProvider.appex" 2>/dev/null || true
         rm -rf "$stub" "$(dirname "$stub")/PasskeyProvider.appex"
     fi
-    codesign --force --options runtime -s "$identity" ${entitled[@]+"${entitled[@]}"} -r="$requirement" "$setup"
+    codesign "${SIGN[@]}" --options runtime -s "$identity" ${entitled[@]+"${entitled[@]}"} -r="$requirement" "$setup"
     codesign --verify --strict "$setup"
     echo "built $OUT"
+}
+
+package() {
+    local version name notarize="${NOTARIZE:-1}"
+    CODESIGN_IDENTITY="${CODESIGN_IDENTITY:-$(security find-identity -v -p codesigning | awk '/Developer ID Application/ { id = $2 } END { print id }')}"
+    [ -n "$CODESIGN_IDENTITY" ] || { echo "no Developer ID Application certificate" >&2; exit 1; }
+    [ "$notarize" = 0 ] || [ -n "${NOTARY_PROFILE:-}" ] || { echo "NOTARY_PROFILE is missing; see trial.sh" >&2; exit 1; }
+    export CODESIGN_IDENTITY
+    OUT="$PWD/target/package"
+    SIGN=(--force --timestamp) AGENT_OPTIONS=runtime AGENT_ENTITLEMENTS="$PARTS/release.entitlements"
+    DRIVERS=0 VIRTUAL_HID=0
+    build
+    version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)-$(git rev-parse --short HEAD)"
+    name="macos-rdp-setup-$version-$(uname -m).dmg"
+    [ "$notarize" = 0 ] || ../macrdp-kerberos/packaging/notarize.sh "$OUT/macOS RDP Setup.app"
+    rm -f "$OUT/"*.dmg "$OUT/"*.dmg.sha256
+    NOTARIZE="$notarize" OUT_DIR="$OUT" DMG_NAME="$name" VOL_NAME="macOS RDP Setup" \
+        ../macrdp-kerberos/packaging/make-dmg.sh "$OUT/macOS RDP Setup.app"
+    (cd "$OUT" && shasum -a 256 "$name" > "$name.sha256")
+    echo "packed $OUT/$name"
 }
 
 command="${1:-}"
 [ $# -eq 0 ] || shift
 case "$command" in
-    build) build ;;
+    build | package) "$command" ;;
     on) exec ./service.sh on --from "$OUT" "$@" ;;
     off | check) exec ./service.sh "$command" "$@" ;;
-    *) sed -n '2,9s/^# //p' "$0" >&2; exit 2 ;;
+    *) sed -n '2,14s/^# //p' "$0" >&2; exit 2 ;;
 esac

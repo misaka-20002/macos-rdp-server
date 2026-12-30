@@ -308,6 +308,9 @@ on() {
     app_id="$(plutil -extract CFBundleIdentifier raw "$D/new/Session Agent.app/Contents/Info.plist")"
     [[ "$app_id" =~ ^[A-Za-z0-9.-]+$ ]] || { echo "not an App ID: $app_id" >&2; exit 1; }
     ours "$D/new" "$app_id"
+    # launchd doesn't start programs that macOS still has to ask somebody about, as it does after a download. Whoever
+    # installs this has opened the window that they are in.
+    xattr -dr com.apple.quarantine "$D/new" 2> /dev/null || true
     # Before anything stops.
     [ -z "$computer" ] || join_with "$D/new/connection" "$computer" "$kdc"
 

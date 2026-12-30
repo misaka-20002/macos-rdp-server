@@ -43,5 +43,8 @@ sudo ./trial.sh on --computer account.json --names mac.example.com     # service
 sudo ./trial.sh off
 ```
 
+`NOTARY_PROFILE=<name> ./trial.sh package` makes a disk image of the setup window for other Macs, without the drivers
+(not tried yet). It publishes nothing.
+
 An update keeps the port, the names, the computer account, the certificate and the list of users. The
 virtual display is Apple's undocumented `CGVirtualDisplay`, as in other programs of this kind: macOS has no public one.
