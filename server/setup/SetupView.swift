@@ -7,11 +7,13 @@ struct SetupView: View {
     @State private var user = ""
     @State private var choosesKeytab = false
     @State private var asksToRemove = false
+    @State private var asksToTake = false
 
     var body: some View {
         Form {
             if service.state != .missing { checks }
             settings
+            if service.state == .current, service.door != .none { door }
             if service.state != .missing { people }
         }
         .formStyle(.grouped)
@@ -90,6 +92,31 @@ struct SetupView: View {
         } footer: {
             Text(L("安装或更新会断开正在用的人，他们的程序不会关闭。",
                    "Installing or updating disconnects whoever is connected. Their programs keep running."))
+        }
+    }
+
+    private var door: some View {
+        Section {
+            HStack {
+                Text(service.door == .open ? L("3389 现在由旧服务使用", "The old server has port 3389")
+                    : L("3389 现在由这个服务使用，旧服务已收起", "This service has port 3389, and the old server is put away"))
+                Spacer()
+                Button(service.door == .open ? L("接管…", "Take Over…") : L("退回旧服务…", "Go Back…")) { asksToTake = true }
+            }
+        } header: {
+            Text(L("平常的端口 3389", "The usual port, 3389"))
+        }
+        .confirmationDialog(service.door == .open ? L("让这个服务接管 3389？", "Give port 3389 to this service?")
+            : L("把 3389 交还给旧服务？", "Give port 3389 back to the old server?"), isPresented: $asksToTake) {
+            Button(service.door == .open ? L("接管", "Take Over") : L("退回", "Go Back")) {
+                let takes = service.door == .open
+                Task { await service.take(takes) }
+            }
+        } message: {
+            Text(service.door == .open
+                ? L("所有人都会断开。之后请用 3389 重新连接：10 分钟内没有人打开桌面，就会自动退回旧服务。",
+                    "Everyone is disconnected. Connect again on port 3389: if nobody gets to a desktop in 10 minutes, the old server comes back by itself.")
+                : L("所有人都会断开。这个服务会回到 3393。", "Everyone is disconnected. This service goes back to port 3393."))
         }
     }
 

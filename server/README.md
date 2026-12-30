@@ -42,8 +42,12 @@ or, without the window:
 ```
 sudo ./trial.sh on --names mac.example.com     # port 3393, beside the installed server
 ./trial.sh check         # for administrators: says what works, and what to do about the rest
+sudo ./trial.sh take     # port 3389 instead of the front door; "back" undoes it
 sudo ./trial.sh off
 ```
+
+`take`, also in the window, puts the front door away without deleting anything of it. If nobody gets to a desktop in the
+next 10 minutes, or a step fails, the front door comes back by itself, so that the Mac can't be lost from afar.
 
 An update keeps the port, the names, the keytab, the certificate and the list of users. The first installation takes the
 keytab and the users of the front door of `../macrdp-kerberos`, if there is one and no other keytab is chosen. The

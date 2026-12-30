@@ -65,7 +65,11 @@ final class Service: ObservableObject {
 
     enum State { case missing, older, current }
 
+    /// Who has the usual port, 3389, if the front door of macrdp-kerberos is there.
+    enum Door { case none, open, away }
+
     @Published private(set) var state = State.missing
+    @Published private(set) var door = Door.none
     @Published private(set) var findings: [Finding] = []
     /// What is being done right now.
     @Published private(set) var busy: String?
@@ -84,6 +88,11 @@ final class Service: ObservableObject {
 
     init() {
         look()
+        read()
+    }
+
+    /// What was chosen at the last installation.
+    private func read() {
         for line in (try? String(contentsOfFile: Self.folder + "/settings", encoding: .utf8))?.split(separator: "\n") ?? [] {
             let parts = line.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
             guard parts.count == 2 else { continue }
@@ -99,11 +108,14 @@ final class Service: ObservableObject {
     init(sample: [Finding]) {
         findings = sample
         state = .current
+        door = .open
         (names, port, accounts) = ("mac.example.com", "3389", ["ann", "bob"])
     }
 
     private func look() {
         let files = FileManager.default
+        door = files.fileExists(atPath: Self.folder + "/old") ? .away
+            : files.fileExists(atPath: "/Library/LaunchDaemons/io.github.misaka-20002.macos-rdp-server.front-door.plist") ? .open : .none
         guard files.fileExists(atPath: Self.folder + "/manager") else { return state = .missing }
         let same = ["manager", "connection", "service.sh", "Session Agent.app/Contents/MacOS/agent"].allSatisfy {
             files.contentsEqual(atPath: "\(Self.folder)/\($0)", andPath: "\(programs)/\($0)")
@@ -147,6 +159,13 @@ final class Service: ObservableObject {
 
     func remove() async {
         if await does(L("正在移除…", "Removing…"), programs, ["off"]) { findings = [] }
+        await check()
+    }
+
+    /// Gives port 3389 to this service, or back to the front door.
+    func take(_ takes: Bool) async {
+        _ = await does(L("正在切换端口…", "Changing the port…"), Self.folder, [takes ? "take" : "back"])
+        read()
         await check()
     }
 

@@ -6,6 +6,9 @@
 #   sudo service.sh allow <Mac account>               the same without naming the domain user
 #   sudo service.sh pair <Mac account>                makes its login card, so that nobody types the Mac's password
 #   sudo service.sh awake                             keeps the Mac from going to sleep
+#   sudo service.sh take               moves to port 3389 and puts the front door away; if nobody gets to a desktop in
+#                                      10 minutes, everything goes back by itself
+#   sudo service.sh back               back to port 3393, and the front door is on again
 #   service.sh check [--json]                         says what works, for administrators
 #   sudo service.sh off                               removes all of it but the logs
 # "on" installs, for everyone on this Mac:
@@ -20,6 +23,10 @@ D='/Library/Application Support/macrdp-main-service'
 RUN="/var/run/$ID" LOGS=/Library/Logs/macrdp-main-service
 MANAGER=$ID.manager CONNECTION=$ID.connection AGENT=$ID.agent
 ACCOUNT=_macrdp
+# The front door's jobs (macrdp-kerberos/packaging-kerberos/front-door.sh), and where "take" keeps them.
+DOOR="/Library/LaunchDaemons/$ID.front-door.plist"
+DOOR_AGENTS=("/Library/LaunchAgents/$ID.server.plist" "/Library/LaunchAgents/$ID.login-window.plist")
+OLD="$D/old"
 # As in macrdp-kerberos/src/rights.rs.
 GROUP=macrdp_remote_users
 
@@ -51,6 +58,7 @@ stop() {
 off() {
     root
     stop
+    ! [ -d "$OLD" ] || door_back
     rm -rf "$D"
     ! dscl . -read "/Users/$ACCOUNT" UniqueID > /dev/null 2>&1 || dscl . -delete "/Users/$ACCOUNT"
     ! dscl . -read "/Groups/$ACCOUNT" PrimaryGroupID > /dev/null 2>&1 || dscl . -delete "/Groups/$ACCOUNT"
@@ -134,6 +142,7 @@ on() {
     done
     [ $# -eq 0 ] && [ -n "$from" ] || usage
     [[ "$port" =~ ^[0-9]{1,5}$ && "$names$kdc" =~ ^[A-Za-z0-9.,:_/-]*$ ]] || { echo "not a port or a name" >&2; exit 1; }
+    [ "$port" != 3389 ] || [ ! -f "$DOOR" ] || { echo "the front door has port 3389: use \"take\"" >&2; exit 1; }
     if [ -z "$keytab" ] && [ ! -f "$D/keytab" ]; then keytab="$FRONT_DOOR/keytab"; fi
     [ -z "$keytab" ] || [ -f "$keytab" ] || { echo "no keytab: $keytab" >&2; exit 1; }
 
@@ -244,18 +253,95 @@ awake() {
     pmset -c sleep 0
 }
 
+# Makes the connection service listen on another port.
+listen() {
+    local file="/Library/LaunchDaemons/$CONNECTION.plist" i
+    gone "system/$CONNECTION"
+    plutil -replace ProgramArguments.2 -string "0.0.0.0:$1" "$file"
+    sed -i '' "s/^port=.*/port=$1/" "$D/settings"
+    launchctl bootstrap system "$file"
+    for ((i = 0; i < 40; i++)); do
+        [ -z "$(netstat -anv -p tcp | grep LISTEN | grep "\*\.$1 " | grep " connection:" || true)" ] || return 0
+        sleep 0.5
+    done
+    return 1
+}
+
+door_back() {
+    local file uid
+    for file in "$DOOR" "${DOOR_AGENTS[@]}"; do
+        [ ! -f "$OLD/${file##*/}" ] || mv "$OLD/${file##*/}" "$file"
+    done
+    for uid in $(people); do launchctl enable "user/$uid/$ID.login" || true; done
+    # It starts the server of an account when somebody connects.
+    (gone "system/$ID.front-door") || true
+    launchctl bootstrap system "$DOOR"
+    rm -rf "$OLD"
+}
+
+take() {
+    root
+    [ -f "/Library/LaunchDaemons/$CONNECTION.plist" ] || { echo "the main service isn't installed" >&2; exit 1; }
+    [ -f "$DOOR" ] && [ ! -d "$OLD" ] || { echo "there is no front door to take over from" >&2; exit 1; }
+    local file uid i server='^/Applications/macOS RDP Server.app/Contents/MacOS/macrdp --bind '
+    # Whatever fails from here on, clients must be able to connect afterwards.
+    trap 'echo "it failed; everything goes back" >&2; back' EXIT
+    mkdir -m 700 "$OLD"
+    opened > "$OLD/opened"
+    gone "system/$ID.front-door"
+    for file in "$DOOR" "${DOOR_AGENTS[@]}"; do [ ! -f "$file" ] || mv "$file" "$OLD/"; done
+    pkill -U 0 -f "^/Library/Application Support/macOS RDP Server/front-door/macrdp.app/Contents/MacOS/macrdp " || true
+    # Without the front door, the server of an account would listen on port 3389 itself.
+    for uid in $(people); do launchctl disable "user/$uid/$ID.login" || true; done
+    pkill -f "$server" || true
+    for ((i = 0; i < 60; i++)); do pgrep -qf "$server" || break; sleep 0.5; done
+    pkill -KILL -f "$server" || true
+    listen 3389 || { echo "the main service doesn't get port 3389" >&2; exit 1; }
+    trap - EXIT
+    nohup /bin/bash "$D/service.sh" watch < /dev/null >> "$LOGS/take.log" 2>&1 &
+    echo "The main service has port 3389. Connect within 10 minutes, or it goes back by itself."
+}
+
+# How often a desktop was opened so far. The words are those of manager/src/turns.rs.
+opened() { grep -c "the desktop is in use" "$LOGS/manager.log" || true; }
+
+# Runs after "take".
+watch() {
+    root
+    local i
+    for ((i = 0; i < 120; i++)); do
+        [ -f "$OLD/opened" ] || return 0
+        if [ "$(opened)" -gt "$(cat "$OLD/opened")" ]; then
+            rm -f "$OLD/opened"
+            echo "$(date -u +%FT%TZ) somebody got to a desktop: port 3389 stays with the main service"
+            return 0
+        fi
+        sleep 5
+    done
+    echo "$(date -u +%FT%TZ) nobody got to a desktop: going back"
+    back
+}
+
+back() {
+    root
+    [ -d "$OLD" ] || { echo "the front door isn't put away" >&2; exit 1; }
+    (listen 3393) || echo "the main service doesn't listen on port 3393" >&2
+    door_back
+    echo "The front door has port 3389 again, and the main service port 3393."
+}
+
 check() {
     [ -x "$D/manager" ] || { echo "The main service isn't installed." >&2; exit 1; }
     "$D/manager" check "$RUN" "$@"
 }
 
-usage() { sed -n '2,11s/^# //p' "$0" >&2; exit 2; }
+usage() { sed -n '2,14s/^# //p' "$0" >&2; exit 2; }
 
 main() {
     local command="${1:-}"
     [ $# -eq 0 ] || shift
     case "$command" in
-        on | off | add | pair | awake | check) "$command" "$@" ;;
+        on | off | add | pair | awake | take | back | watch | check) "$command" "$@" ;;
         allow) add "${1:-}" ;;
         *) usage ;;
     esac
