@@ -666,14 +666,21 @@ mod tests {
     fn a_slow_client_gets_only_a_few_frames() {
         let mut session = Session::new();
         session.acknowledge = false;
-        let until = Instant::now() + Duration::from_millis(600);
+        let most = MAX_IN_FLIGHT as usize;
+        let started = Instant::now();
+        // A slow machine takes a while for these. After them, more would come within a frame's time or two.
+        let mut full: Option<Instant> = None;
         let mut shift = 0;
-        while Instant::now() < until {
+        while full.is_none_or(|full| full.elapsed() < ACK_TIMEOUT / 4) {
+            assert!(started.elapsed() < Duration::from_secs(20), "the first frames never came");
             session.progressive.offer(&screen(320, 200, 0, shift), 320 * 4, (320, 200), false);
             shift += 1;
             session.run(Duration::from_millis(10));
+            if session.screen.lock().unwrap().frames >= most {
+                full.get_or_insert_with(Instant::now);
+            }
         }
-        assert_eq!(session.screen.lock().unwrap().frames, MAX_IN_FLIGHT as usize);
+        assert_eq!(session.screen.lock().unwrap().frames, most);
     }
 
     #[test]
