@@ -347,6 +347,7 @@ fn initiator_accepts_mic_token_with_invalid_seq_number() {
 }
 
 #[test]
+#[cfg(not(feature = "__mic-number-zero"))]
 fn acceptor_rejects_mic_token_with_invalid_seq_number() {
     let mut server = test_data::fake_server();
     server.remote_seq_number = 10;

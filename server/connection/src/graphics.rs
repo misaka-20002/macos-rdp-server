@@ -7,6 +7,7 @@ use std::time::Instant;
 use ironrdp_dvc::encode_dvc_messages;
 use ironrdp_egfx::pdu::{Avc420Region, CapabilitiesAdvertisePdu, CapabilitySet};
 use ironrdp_egfx::server::{GraphicsPipelineHandler, GraphicsPipelineServer};
+use ironrdp_pdu::gcc::{Monitor, MonitorFlags};
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 use ironrdp_server::{
     EgfxServerMessage, GfxContext, GfxDvcBridge, GfxServerFactory, GfxServerHandle, ServerEvent, ServerEventSender,
@@ -134,7 +135,14 @@ impl Graphics {
     fn start(&mut self, (width, height): (u16, u16)) {
         self.size = (width, height);
         self.surface = self.with(|server| {
-            server.resize(width, height);
+            // Some clients (FreeRDP) refuse a screen without monitors.
+            server.resize_with_monitors(width, height, vec![Monitor {
+                left: 0,
+                top: 0,
+                right: i32::from(width) - 1,
+                bottom: i32::from(height) - 1,
+                flags: MonitorFlags::PRIMARY,
+            }]);
             let id = server.create_surface(width, height)?;
             server.map_surface_to_output(id, 0, 0);
             Some(id)

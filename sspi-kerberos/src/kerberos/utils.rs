@@ -36,7 +36,8 @@ pub(crate) fn validate_mic_token(
     let token = MicToken::decode(raw_token)?;
     let token_flags = token.flags;
 
-    if enforce_seq_number && token.seq_num != expected_seq_number {
+    let is_exempt = cfg!(feature = "__mic-number-zero") && token.seq_num == 0;
+    if enforce_seq_number && !is_exempt && token.seq_num != expected_seq_number {
         return Err(Error::new(
             ErrorKind::InvalidToken,
             format!(

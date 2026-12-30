@@ -106,6 +106,8 @@ aws-lc-rs = ["rustls?/aws-lc-rs"]
 
 __test-data = ["dep:tracing-subscriber"]
 __rustls-used = ["dep:rustls"]
+# An acceptor also takes a mechListMIC with the sequence number 0, as FreeRDP sends it. For trying a server only.
+__mic-number-zero = []
 
 [dependencies]
 bitflags = "2.11"

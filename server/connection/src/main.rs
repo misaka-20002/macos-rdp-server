@@ -30,6 +30,9 @@ use tokio::sync::{oneshot, watch, Notify, Semaphore};
 use tokio_rustls::TlsAcceptor;
 use tracing::{info, warn};
 
+#[cfg(all(feature = "verify", target_os = "macos"))]
+compile_error!("\"verify\" leaves out a check of logons, so nobody may use such a build");
+
 #[allow(dead_code)]
 #[path = "../../../macrdp-kerberos/src/allowed_user.rs"]
 mod allowed_user;
