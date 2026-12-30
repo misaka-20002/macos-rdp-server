@@ -1,6 +1,6 @@
 #!/bin/bash
 # Makes the Mac's computer account in Active Directory with the rights of a domain user who may, as joining any computer
-# to a domain does. For the setup window; not for root.
+# to a domain does. For the Admin Console; not for root.
 #   domain.sh --realm R --admin U --account A --name N [--kdc host] [--services S,S] [--take yes]
 # makes the account A for the Mac N, or takes over the one that N had, and gives it the service names. One that another
 # account has stays there, and "held=<name> <account>" is printed; with "--take" it moves, and "from=" is printed.

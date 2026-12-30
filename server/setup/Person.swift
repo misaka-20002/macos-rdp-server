@@ -8,7 +8,7 @@ import SwiftUI
 @MainActor
 enum Main {
     static let name = "macOS RDP"
-    static let size = NSSize(width: 480, height: 640)
+    static let size = NSSize(width: 480, height: 620)
 
     static func main() {
         let arguments = CommandLine.arguments
@@ -73,11 +73,7 @@ struct PersonView: View {
                 key("windows-shortcuts", L("Windows 快捷键", "Windows shortcuts"),
                     L("Win 聚焦搜索，Win+E 访达，Win+Shift+S 截图，Win+空格 换输入法，Ctrl+Alt+L 锁屏。",
                       "Win: Spotlight. Win+E: Finder. Win+Shift+S: screenshot. Win+Space: input source. Ctrl+Alt+L: lock."))
-                key("alt-tab-switch", L("Alt+Tab 切换应用", "Alt+Tab switches apps"), L("和 ⌘Tab 一样。", "Like ⌘Tab."))
-                key("alt-backtick-switch", L("Alt+` 切换窗口", "Alt+` switches windows"), L("和 ⌘` 一样。", "Like ⌘`."))
-                key("unminimize-on-switch", L("切换时还原最小化的窗口", "Switching restores minimized windows"), L("和 Windows 一样。", "As on Windows."))
-                key("alt-space-spotlight", L("Alt+空格 打开聚焦搜索", "Alt+Space opens Spotlight"), L("和 ⌘空格 一样。", "Like ⌘Space."))
-                key("alt-q-quit", L("Alt+Q 退出应用", "Alt+Q quits the app"), L("和 ⌘Q 一样。", "Like ⌘Q."))
+                DisclosureGroup(L("更多", "More")) { more }
             } header: {
                 Text(L("快捷键", "Shortcuts"))
             }
@@ -111,6 +107,14 @@ struct PersonView: View {
         .frame(minWidth: 400, minHeight: 360)
         // Back from System Settings.
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in Task { await person.look() } }
+    }
+
+    @ViewBuilder private var more: some View {
+        key("alt-tab-switch", L("Alt+Tab 切换应用", "Alt+Tab switches apps"), L("和 ⌘Tab 一样。", "Like ⌘Tab."))
+        key("alt-backtick-switch", L("Alt+` 切换窗口", "Alt+` switches windows"), L("和 ⌘` 一样。", "Like ⌘`."))
+        key("unminimize-on-switch", L("切换时还原最小化的窗口", "Switching restores minimized windows"), L("和 Windows 一样。", "As on Windows."))
+        key("alt-space-spotlight", L("Alt+空格 打开聚焦搜索", "Alt+Space opens Spotlight"), L("和 ⌘空格 一样。", "Like ⌘Space."))
+        key("alt-q-quit", L("Alt+Q 退出应用", "Alt+Q quits the app"), L("和 ⌘Q 一样。", "Like ⌘Q."))
     }
 
     private func key(_ option: String, _ what: String, _ more: String) -> some View {

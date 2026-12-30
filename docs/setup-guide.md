@@ -156,7 +156,7 @@ Click "Make Card…" next to the account under "Users" in the Admin Console. A P
 
 The keys of the cards are in a folder that only root can read. Whoever can read them can log in to these Mac accounts.
 
-**5.4 The first login**
+**5.5 The first login**
 
 At their first connection, and after the Mac was restarted or they logged out, people type the Mac's password once at its login window. The card only brings back a desktop that is running. A new account shows macOS's Setup Assistant first.
 
@@ -227,7 +227,7 @@ Look at "Status" and "Users" in the Admin Console first. They say what is wrong 
 | The name "doesn't belong to" the computer account | Another account of the domain has the name. If it isn't used any more, click "Join Again…" and choose to take the names |
 | The clock is off by more than 5 minutes | Have it set automatically in System Settings → General → Date & Time |
 | "You can't use this Mac" | The domain account has no Mac account, or that one may not log on remotely: see 5.2 |
-| The Mac's password is needed each time | There is no login card or no reader: see 5.3 |
+| The Mac's password is needed each time | There is no login card or no reader: see 5.4 |
 | No picture, or no input | A permission is missing: see 4.2. A big update of macOS may want them again |
 
 The logs are in `/Library/Logs/macrdp-main-service/`, with times in UTC:

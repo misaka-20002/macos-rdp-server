@@ -78,6 +78,13 @@ struct Sign: View {
     }
 }
 
+/// Outside of all screens, and looks like one that is used.
+private final class Elsewhere: NSWindow {
+    override func constrainFrameRect(_ frame: NSRect, to screen: NSScreen?) -> NSRect { frame }
+    override var isKeyWindow: Bool { true }
+    override var isMainWindow: Bool { true }
+}
+
 /// An app with one window, that ends with it.
 @MainActor
 final class OneWindow: NSObject, NSApplicationDelegate {
@@ -98,8 +105,11 @@ final class OneWindow: NSObject, NSApplicationDelegate {
         withExtendedLifetime(self) { app.run() }
     }
 
-    private func make() -> NSWindow {
-        let window = NSWindow(contentViewController: NSHostingController(rootView: view))
+    private func make(_ kind: NSWindow.Type = NSWindow.self) -> NSWindow {
+        let controller = NSHostingController(rootView: view)
+        // A view inside can say the title.
+        controller.sceneBridgingOptions = [.title, .toolbars]
+        let window = kind.init(contentViewController: controller)
         window.title = title
         window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         window.setContentSize(size)
@@ -118,16 +128,22 @@ final class OneWindow: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { true }
 
-    /// Draws the window into a PNG file without showing it, for looking at its layout.
+    /// Draws the window into a PNG file, for looking at its layout. Nobody sees it meanwhile. macOS has to allow the
+    /// program that starts this to record the screen.
     func render(to path: String) -> Bool {
-        _ = NSApplication.shared
-        let window = make()
+        NSApplication.shared.setActivationPolicy(.accessory)
+        let window = make(Elsewhere.self)
         window.appearance = NSAppearance(named: .aqua)
-        RunLoop.current.run(until: Date().addingTimeInterval(1))
-        guard let all = window.contentView?.superview, let image = all.bitmapImageRepForCachingDisplay(in: all.bounds) else { return false }
-        all.cacheDisplay(in: all.bounds, to: image)
-        guard let png = image.representation(using: .png, properties: [:]) else { return false }
-        return (try? png.write(to: URL(fileURLWithPath: path))) != nil
+        window.setFrameOrigin(NSPoint(x: -9000, y: -9000))
+        window.orderBack(nil)
+        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        let picture = Process()
+        picture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+        picture.arguments = ["-x", "-o", "-l", String(window.windowNumber), path]
+        guard (try? picture.run()) != nil else { return false }
+        picture.waitUntilExit()
+        window.orderOut(nil)
+        return picture.terminationStatus == 0 && FileManager.default.fileExists(atPath: path)
     }
 
     /// Without it, Cmd-V doesn't work in the text fields.

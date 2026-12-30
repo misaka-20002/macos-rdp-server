@@ -172,8 +172,8 @@ fn service(known: &Known, found: &mut Vec<Finding>) {
                 format!("The domain {realm} refuses this Mac's computer account {named}"),
             ),
             l(
-                format!("它可能被删除、停用或重设过密码。在设置窗口里点“重新加入…”。（{why}）"),
-                format!("It may be deleted, turned off, or have another password. Choose Join Again in the setup window. ({why})"),
+                format!("它可能被删除、停用或重设过密码。在 Admin Console 里点“重新加入…”。（{why}）"),
+                format!("It may be deleted, turned off, or have another password. Choose Join Again in the Admin Console. ({why})"),
             ),
         ),
     });
@@ -187,8 +187,8 @@ fn service(known: &Known, found: &mut Vec<Finding>) {
                     format!("In the domain, {name} doesn't belong to {account}, so clients can't log on"),
                 ),
                 l(
-                    "在设置窗口里重新加入，并选“名字被别的账户占用时，移交过来”。",
-                    "Join again in the setup window, and choose to take the names from the account that has them.",
+                    "在 Admin Console 里重新加入，并选“名字被别的账户占用时，移交过来”。",
+                    "Join again in the Admin Console, and choose to take the names from the account that has them.",
                 ),
             ));
         }
@@ -217,7 +217,7 @@ fn people(known: &Known, found: &mut Vec<Finding>) {
                 l(format!("{account} 没有对应的域账户"), format!("No domain account belongs to {account}")),
                 l(
                     "这个 Mac 账户只能在本机用。要远程用，就在这里加上它的域账户，或在它里面设置 Platform SSO。",
-                    "It can only be used at the Mac. Add its domain account in the setup window, or set up Platform \
+                    "It can only be used at the Mac. Add its domain account in the Admin Console, or set up Platform \
                      SSO in it.",
                 ),
             ),
@@ -354,7 +354,7 @@ fn system(known: &Known, found: &mut Vec<Finding>) {
     found.push(more(
         Level::Note,
         l(format!("客户端的{zh}在 Mac 上用不了"), format!("The client's {en} can't be used on the Mac")),
-        l("在设置窗口的“设备”里安装它的驱动。", "Install its driver under Devices in the setup window."),
+        l("在 Admin Console 的“设备”里安装它的驱动。", "Install its driver under Devices in the Admin Console."),
     ));
 }
 

@@ -456,7 +456,7 @@ check() {
     "$D/manager" check "$RUN" "$@"
 }
 
-usage() { sed -n '2,25s/^# //p' "$0" >&2; exit 2; }
+usage() { sed -n '2,24s/^# //p' "$0" >&2; exit 2; }
 
 main() {
     local command="${1:-}"
