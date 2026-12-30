@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 /// Both sides have to have the same.
-pub const VERSION: u32 = 14;
+pub const VERSION: u32 = 15;
 
 /// A check of a Mac with many accounts has a long answer.
 const MAX_VALUE: usize = 1024 * 1024;
@@ -74,6 +74,15 @@ pub struct Monitor {
     pub height: u16,
 }
 
+/// A part of a monitor, in pixels from its top left corner.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Area {
+    pub left: u16,
+    pub top: u16,
+    pub width: u16,
+    pub height: u16,
+}
+
 /// What of the client's can see or hear the person there. It is on only while an app on the Mac uses it.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Recorder {
@@ -93,6 +102,8 @@ pub enum ToAgent {
     Hide,
     /// The client has one more of the pictures of this monitor. See [`IN_FLIGHT`].
     Seen { monitor: u8 },
+    /// The client has one more [`FromAgent::Sharp`] of this monitor.
+    SeenSharp { monitor: u8 },
     /// A key by its PC scan code.
     Key { code: u8, extended: bool, down: bool },
     /// A UTF-16 unit, from a client's on-screen keyboard.
@@ -140,8 +151,11 @@ pub enum FromAgent {
     /// The first message.
     Hello { version: u32 },
     /// A picture of the monitor with this number in the list, in H.264 (Annex B), comes with this. The first one of each
-    /// monitor is a key frame. A monitor that the Mac has no display for gets none.
-    Picture { show: u32, monitor: u8, width: u16, height: u16, key: bool },
+    /// monitor is a key frame. A monitor that the Mac has no display for gets none. Only the `areas` change for the client.
+    Picture { show: u32, monitor: u8, width: u16, height: u16, key: bool, areas: Vec<Area> },
+    /// Parts of the monitor without loss come with this, in ClearCodec (MS-RDPEGFX 2.2.4.1) one after the other, each as
+    /// long as it says here. The last picture had the same size.
+    Sharp { show: u32, monitor: u8, width: u16, height: u16, areas: Vec<(Area, u32)> },
     /// The pointer has this shape now, or is hidden. Its pixels come with this: blue, green, red, alpha, the lowest row
     /// first.
     Pointer { show: u32, shape: Option<PointerShape> },
@@ -196,7 +210,8 @@ mod tests {
 
     #[tokio::test]
     async fn messages_arrive_as_they_were_sent() {
-        let picture = FromAgent::Picture { show: 7, monitor: 0, width: 1920, height: 1080, key: true };
+        let areas = vec![Area { left: 64, top: 0, width: 64, height: 32 }];
+        let picture = FromAgent::Picture { show: 7, monitor: 0, width: 1920, height: 1080, key: true, areas };
         let mut wire = Vec::new();
         write(&mut wire, &picture, &[1, 2, 3]).await.unwrap();
         write(&mut wire, &ToAgent::Hide, &[]).await.unwrap();

@@ -35,6 +35,16 @@ impl<P> Flow<P> {
         Some(picture)
     }
 
+    /// The last one needn't be sent.
+    pub fn not_sent(&mut self) {
+        self.in_flight = self.in_flight.saturating_sub(1);
+    }
+
+    /// The client has enough of them for now.
+    pub fn is_full(&self) -> bool {
+        self.in_flight >= IN_FLIGHT || self.waiting.is_some()
+    }
+
     pub fn seen(&mut self) -> Option<P> {
         self.in_flight = self.in_flight.saturating_sub(1);
         let picture = self.waiting.take()?;
@@ -62,6 +72,10 @@ mod tests {
         assert_eq!(sent, [0, 1, 2]);
         assert_eq!((flow.seen(), flow.seen()), (Some(5), None));
         assert_eq!((flow.picture(6), flow.picture(7)), (Some(6), None));
+        assert!(flow.is_full());
+        assert_eq!(flow.seen(), Some(7));
+        flow.not_sent();
+        assert!(!flow.is_full());
     }
 
     #[tokio::test(start_paused = true)]

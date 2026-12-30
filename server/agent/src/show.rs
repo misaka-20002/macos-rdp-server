@@ -1,10 +1,11 @@
 //! Captures the client's displays, encodes them and sends them, each on its own. What is on the screen when the client has caught up is
-//! sent last, however many pictures were left out before.
+//! sent last, however many pictures were left out before. Text that stays the same follows without loss, see [`Sharp`].
 
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context as _, Result};
@@ -13,13 +14,14 @@ use ironrdp_pdu::gcc::{Monitor, MonitorFlags};
 use link::control::Pin;
 use link::{FromAgent, ToAgent};
 use screencapturekit::cm::CMSampleBuffer;
-use screencapturekit::cv::CVPixelBuffer;
+use screencapturekit::cv::{CVPixelBuffer, CVPixelBufferLockGuard};
 use screencapturekit::prelude::{
     CMTime, PixelFormat, SCContentFilter, SCStream, SCStreamConfiguration, SCStreamOutputType,
 };
+use screencapturekit::screenshot_manager::SCScreenshotManager;
 use screencapturekit::shareable_content::{SCDisplay, SCShareableContent};
 use screencapturekit::stream::delegate_trait::ErrorHandler;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::choices::Choices;
 use crate::client::Client;
@@ -30,6 +32,7 @@ use crate::screen::{fit_or_main, places, Screen};
 use crate::videotoolbox::{EncodedFrame, Encoder};
 use agent::flow::Flow;
 use agent::serve::{Desktop, Outgoing, Wanted};
+use agent::sharp::{Pixels, Planes, Sharp, Tiles};
 
 const FPS: u32 = 60;
 /// What H.264 level 5.2 and mstsc can show.
@@ -38,27 +41,67 @@ const LARGEST: (u16, u16) = (4096, 2304);
 /// How long a new display may take to be known everywhere.
 const APPEARS: Duration = Duration::from_secs(2);
 
+/// mstsc shows a picture only when more of them follow, so the last one is sent this often again.
+const REPEATS: u32 = 2;
+/// How long after the last picture, and how often tiles that stay the same are looked for.
+const SOON: Duration = Duration::from_millis(20);
+/// macOS isn't asked for single pictures more often than this.
+const BETWEEN: Duration = Duration::from_millis(100);
+/// How often a capture that is over is noticed.
+const RARELY: Duration = Duration::from_secs(1);
+
+type SharedSharp = Arc<Mutex<Sharp>>;
+
+struct Encoding {
+    encoder: Encoder,
+    sharp: SharedSharp,
+    /// Runs [`sharpen`].
+    sharpener: Thread,
+}
+
 #[derive(Default)]
 struct Pipeline {
     /// None until the capture starts.
-    encoder: Option<Encoder>,
+    encoding: Option<Encoding>,
     /// Bits per second.
     bitrate: u32,
     flow: Flow<CVPixelBuffer>,
+    /// The picture that was sent last, when, and how often again.
+    last: Option<(CVPixelBuffer, Instant, u32)>,
 }
 
 impl Pipeline {
     /// What `next` gives goes to the encoder.
     fn send(&mut self, next: impl FnOnce(&mut Flow<CVPixelBuffer>) -> Option<CVPixelBuffer>) {
-        let (Some(picture), Some(encoder)) = (next(&mut self.flow), &mut self.encoder) else { return };
+        let (Some(picture), Some(Encoding { encoder, sharp, sharpener })) = (next(&mut self.flow), &mut self.encoding) else {
+            return;
+        };
+        let mut sharp = lock(sharp);
+        let new = compare(&sharp, self.last.as_ref().map(|(last, ..)| last), &picture);
+        if !sharp.is_news(&new) {
+            return self.flow.not_sent();
+        }
+        let again = self.last.as_ref().filter(|_| !new.contains(&true)).map_or(0, |(.., again)| again + 1);
+        sharp.encodes(encoder.next_pts(), new);
         if let Err(error) = encoder.encode_pixel_buffer(&picture, false) {
             warn!(error = format!("{error:#}"), "can't encode a picture");
+        }
+        self.last = Some((picture, Instant::now(), again));
+        sharpener.unpark();
+    }
+
+    /// Sends the last picture again if nothing new has come.
+    fn repeat(&mut self) {
+        let last = self.last.as_ref().filter(|(_, at, again)| *again < REPEATS && at.elapsed() >= SOON);
+        if let Some((picture, ..)) = last.filter(|_| !self.flow.is_full()) {
+            let picture = picture.clone();
+            self.send(|flow| flow.picture(picture));
         }
     }
 
     fn set_bitrate(&mut self, bitrate: u32) {
         self.bitrate = bitrate;
-        if let Some(Err(error)) = self.encoder.as_ref().map(|encoder| encoder.set_bitrate(bitrate)) {
+        if let Some(Err(error)) = self.encoding.as_ref().map(|encoding| encoding.encoder.set_bitrate(bitrate)) {
             warn!(error = format!("{error:#}"), "the pictures stay as large as they are");
         }
     }
@@ -68,8 +111,79 @@ impl Pipeline {
 /// the capture is known to have started.
 type SharedPipeline = Arc<Mutex<Pipeline>>;
 
-fn lock(pipeline: &SharedPipeline) -> MutexGuard<'_, Pipeline> {
-    pipeline.lock().unwrap_or_else(PoisonError::into_inner)
+fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
+    what.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn planes<'a>(picture: &'a CVPixelBufferLockGuard<'a>) -> Option<Planes<'a>> {
+    Some(Planes {
+        light: picture.plane_data(0)?,
+        light_row: picture.bytes_per_row_of_plane(0),
+        color: picture.plane_data(1)?,
+        color_row: picture.bytes_per_row_of_plane(1),
+    })
+}
+
+/// The tiles that differ. All of them if that can't be told.
+fn compare(sharp: &Sharp, before: Option<&CVPixelBuffer>, now: &CVPixelBuffer) -> Tiles {
+    let nothing = Planes { light: &[], light_row: 0, color: &[], color_row: 0 };
+    let (before, now) = (before.and_then(|before| before.lock_read_only().ok()), now.lock_read_only().ok());
+    sharp.compare(before.as_ref().and_then(planes), now.as_ref().and_then(planes).unwrap_or(nothing))
+}
+
+/// Sends the tiles that stay the same without loss, until the capture is over.
+fn sharpen(
+    (show, monitor): (u32, u8),
+    (width, height): (u16, u16),
+    pipeline: Weak<Mutex<Pipeline>>,
+    sharp: SharedSharp,
+    (filter, config): (SCContentFilter, SCStreamConfiguration),
+    to: Outgoing,
+) {
+    let mut taken: Option<(CMSampleBuffer, Instant, Tiles)> = None;
+    let mut asked = Instant::now();
+    loop {
+        let (full, bitrate, again) = {
+            let Some(pipeline) = pipeline.upgrade() else { return };
+            let mut pipeline = lock(&pipeline);
+            pipeline.repeat();
+            let again = pipeline.last.as_ref().is_some_and(|(.., again)| *again < REPEATS);
+            (pipeline.flow.is_full(), pipeline.bitrate, again)
+        };
+        if !full && lock(&sharp).may_send() {
+            if taken.is_none() && asked.elapsed() >= BETWEEN {
+                let quiet = lock(&sharp).quiet();
+                if let Some(tiles) = quiet {
+                    asked = Instant::now();
+                    match SCScreenshotManager::capture_sample_buffer(&filter, &config) {
+                        Ok(picture) => taken = Some((picture, asked, tiles)),
+                        Err(error) => {
+                            warn!(?error, monitor, "macOS gives no single pictures: colored text stays blurred");
+                            return lock(&sharp).give_up();
+                        }
+                    }
+                    debug!(monitor, ms = asked.elapsed().as_millis(), "took a picture without loss");
+                }
+            }
+            if let Some((picture, since, tiles)) = &mut taken {
+                let picture = picture.image_buffer();
+                let picture = picture.as_ref().and_then(|picture| picture.lock_read_only().ok());
+                let pixels = picture.as_ref().map(|picture| Pixels { bytes: picture.as_slice(), row: picture.bytes_per_row() });
+                // Still locked while it is sent, so that no picture gets in between.
+                let mut sharp = lock(&sharp);
+                if let Some(part) = pixels.and_then(|pixels| sharp.part(tiles, (*since).into(), pixels, bitrate)) {
+                    let message = FromAgent::Sharp { show, monitor, width, height, areas: part.areas };
+                    if to.send((message, part.bytes)).is_err() {
+                        return;
+                    }
+                    continue;
+                }
+            }
+            taken = None;
+        }
+        let busy = again || lock(&sharp).is_blurred();
+        std::thread::park_timeout(if busy { SOON } else { RARELY });
+    }
 }
 
 /// A display that is being sent.
@@ -158,19 +272,41 @@ fn capture(
     let bitrate = lock(&pipeline).bitrate;
     let mut encoder = Encoder::new(width, height, FPS, bitrate, 60.0)?;
     let encoded = encoder.take_receiver().context("no output")?;
-    let to = to.clone();
+    let sharp = Arc::new(Mutex::new(Sharp::new((width, height))));
+    let (pictures_to, tiles) = (to.clone(), Arc::clone(&sharp));
     std::thread::Builder::new().name("encoded".into()).spawn(move || {
         // Ends with the encoder, or with the connection service.
         for frame in encoded {
-            let message = FromAgent::Picture { show, monitor, width, height, key: frame.is_keyframe };
-            if to.send((message, annex_b(&frame))).is_err() {
+            let h264 = annex_b(&frame);
+            // Still locked while it is sent, so that nothing gets in between.
+            let mut tiles = lock(&tiles);
+            let (key, areas) = (frame.is_keyframe, tiles.encoded(frame.pts));
+            if pictures_to.send((FromAgent::Picture { show, monitor, width, height, key, areas }, h264)).is_err() {
                 return;
             }
         }
     })?;
+
+    let config = |format| {
+        SCStreamConfiguration::new()
+            .with_width(width.into())
+            .with_height(height.into())
+            .with_pixel_format(format)
+            // The client draws the pointer, in the shape that `pointer` tells it.
+            .with_shows_cursor(false)
+            .with_scales_to_fit(true)
+            .with_preserves_aspect_ratio(true)
+    };
+    let filter = SCContentFilter::create().with_display(&display).with_excluding_windows(&[]).build();
+    let sharpener = {
+        let (sharp, single, to) = (Arc::clone(&sharp), (filter.clone(), config(PixelFormat::BGRA)), to.clone());
+        let pipeline = Arc::downgrade(&pipeline);
+        let sharpener = std::thread::Builder::new().name("sharp".into());
+        sharpener.spawn(move || sharpen((show, monitor), (width, height), pipeline, sharp, single, to))?.thread().clone()
+    };
     {
         let mut pipeline = lock(&pipeline);
-        pipeline.encoder = Some(encoder);
+        pipeline.encoding = Some(Encoding { encoder, sharp, sharpener });
         // It may have changed in between.
         if pipeline.bitrate != bitrate {
             let bitrate = pipeline.bitrate;
@@ -178,18 +314,10 @@ fn capture(
         }
     }
 
-    let config = SCStreamConfiguration::new()
-        .with_width(width.into())
-        .with_height(height.into())
-        .with_pixel_format(PixelFormat::YCbCr_420f)
+    let config = config(PixelFormat::YCbCr_420f)
         .with_minimum_frame_interval(&CMTime::new(1, FPS as i32))
-        // The client draws the pointer, in the shape that `pointer` tells it.
-        .with_shows_cursor(false)
-        .with_scales_to_fit(true)
-        .with_preserves_aspect_ratio(true)
-        // The encoder and `waiting` hold some.
+        // The encoder, `waiting` and `last` hold some.
         .with_queue_depth(8);
-    let filter = SCContentFilter::create().with_display(&display).with_excluding_windows(&[]).build();
     let stopped = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&stopped);
     let pictures = Arc::new(AtomicU32::new(0));
@@ -488,6 +616,14 @@ impl Desktop for ThisDesktop {
     fn seen(&mut self, monitor: usize) {
         if let Some(pipeline) = self.pipelines.get(monitor) {
             lock(pipeline).send(Flow::seen);
+        }
+    }
+
+    fn seen_sharp(&mut self, monitor: usize) {
+        let pipeline = self.pipelines.get(monitor).map(|pipeline| lock(pipeline));
+        if let Some(Encoding { sharp, sharpener, .. }) = pipeline.as_ref().and_then(|pipeline| pipeline.encoding.as_ref()) {
+            lock(sharp).seen();
+            sharpener.unpark();
         }
     }
 

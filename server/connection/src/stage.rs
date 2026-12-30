@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use ironrdp_server::{KeyboardEvent, MouseButton, MouseEvent};
 use link::control::{Choice, Page};
-use link::{Button, Finger, FromAgent, Keyboard, ToAgent};
+use link::{Area, Button, Finger, FromAgent, Keyboard, ToAgent};
 use tokio::time::Instant;
 use tracing::{info, warn};
 
@@ -44,14 +44,20 @@ pub trait Client {
     fn round_trip(&self) -> Option<Duration>;
     fn pointer(&mut self, pointer: Pointer);
     /// All pictures of a monitor have the same size. The number of this one, or None if it wasn't sent.
-    fn picture(&mut self, monitor: usize, size: (u16, u16), h264: &[u8]) -> Option<u32>;
+    fn picture(&mut self, monitor: usize, size: (u16, u16), areas: &[Area], h264: &[u8]) -> Option<u32>;
+    /// Parts of the monitor in ClearCodec, with how long each is. The number, as for a picture.
+    fn sharp(&mut self, monitor: usize, size: (u16, u16), areas: &[(Area, u32)], bytes: &[u8]) -> Option<u32>;
 }
 
 /// A picture that the client hasn't confirmed.
 struct Unseen {
     number: u32,
     monitor: u8,
-    picture: speed::Picture,
+    sent: Instant,
+    /// These are parts without loss.
+    sharp: bool,
+    /// What it says about the network: nothing if there are parts without loss on the way.
+    speed: Option<speed::Picture>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -150,7 +156,7 @@ impl<C: Client> Stage<C> {
 
     /// Tells the agent which pictures count as seen. A client that is far away gets more of them ahead.
     fn count(&mut self, monitor: u8) {
-        let on_the_way = self.unseen.iter().filter(|unseen| unseen.monitor == monitor).count();
+        let on_the_way = self.unseen.iter().filter(|unseen| unseen.monitor == monitor && !unseen.sharp).count();
         let Some(&counted) = self.counted.get(usize::from(monitor)) else { return };
         let left = counted.min(on_the_way.saturating_sub(self.speed.ahead()));
         self.counted[usize::from(monitor)] = left;
@@ -269,8 +275,11 @@ impl<C: Client> Stage<C> {
     pub fn agent_says(&mut self, uid: u32, message: &FromAgent, bytes: &[u8]) -> Option<u32> {
         let desktop = self.desktop.as_ref().filter(|desktop| desktop.uid == uid)?;
         match *message {
-            FromAgent::Picture { show, monitor, width, height, key } if show == self.show => {
-                self.picture(monitor, (width, height), key, bytes);
+            FromAgent::Picture { show, monitor, width, height, key, ref areas } if show == self.show => {
+                self.picture(monitor, (width, height), key, areas, bytes);
+            }
+            FromAgent::Sharp { show, monitor, width, height, ref areas } if show == self.show => {
+                self.sharp(monitor, (width, height), areas, bytes);
             }
             // It can come before the first picture, and not again.
             FromAgent::Pointer { show, shape } if show == self.show && self.on != On::Page => {
@@ -300,7 +309,7 @@ impl<C: Client> Stage<C> {
         None
     }
 
-    fn picture(&mut self, monitor: u8, (width, height): (u16, u16), key: bool, h264: &[u8]) {
+    fn picture(&mut self, monitor: u8, (width, height): (u16, u16), key: bool, areas: &[Area], h264: &[u8]) {
         // Behind a page.
         if self.on == On::Page {
             return self.tell(ToAgent::Seen { monitor });
@@ -319,14 +328,16 @@ impl<C: Client> Stage<C> {
                 self.devices.borrow_mut().desktop_comes(agent);
             }
         }
-        let sent = self.client.picture(monitor.into(), (width, height), h264);
+        let sent = self.client.picture(monitor.into(), (width, height), areas, h264);
         if let Some(number) = sent {
             if self.first.is_none() && self.unseen.is_empty() && key {
                 self.first = Some(number);
             }
             if !self.silent {
-                let picture = speed::Picture { sent: Instant::now(), bytes: h264.len(), key };
-                self.unseen.push_back(Unseen { number, monitor, picture });
+                let sent = Instant::now();
+                let alone = !self.unseen.iter().any(|unseen| unseen.sharp);
+                let speed = alone.then_some(speed::Picture { sent, bytes: h264.len(), key });
+                self.unseen.push_back(Unseen { number, monitor, sent, sharp: false, speed });
                 let monitors = self.counted.len().max(usize::from(monitor) + 1);
                 self.counted.resize(monitors, 0);
                 self.counted[usize::from(monitor)] += 1;
@@ -334,6 +345,22 @@ impl<C: Client> Stage<C> {
             }
         }
         self.tell(ToAgent::Seen { monitor });
+    }
+
+    fn sharp(&mut self, monitor: u8, size: (u16, u16), areas: &[(Area, u32)], bytes: &[u8]) {
+        let sent = (self.on == On::Desktop).then(|| self.client.sharp(monitor.into(), size, areas, bytes)).flatten();
+        match sent.filter(|_| !self.silent) {
+            Some(number) => self.unseen.push_back(Unseen { number, monitor, sent: Instant::now(), sharp: true, speed: None }),
+            None => self.tell(ToAgent::SeenSharp { monitor }),
+        }
+    }
+
+    /// The agent may send one more.
+    fn answer(&mut self, unseen: &Unseen) {
+        match unseen.sharp {
+            false => self.count(unseen.monitor),
+            true => self.tell(ToAgent::SeenSharp { monitor: unseen.monitor }),
+        }
     }
 
     /// The client has decoded this picture and those before it. `silent` if it won't confirm the next ones.
@@ -350,9 +377,9 @@ impl<C: Client> Stage<C> {
             seen.push(unseen);
         }
         for unseen in &seen {
-            self.count(unseen.monitor);
+            self.answer(unseen);
         }
-        let pictures: Vec<_> = seen.iter().map(|unseen| unseen.picture).collect();
+        let pictures: Vec<_> = seen.iter().filter_map(|unseen| unseen.speed).collect();
         if !silent && self.speed.seen(&pictures) {
             self.new_bitrate();
         }
@@ -360,9 +387,9 @@ impl<C: Client> Stage<C> {
 
     /// The permit of a desktop that takes too long.
     pub fn tick(&mut self) -> Option<u32> {
-        while let Some(unseen) = self.unseen.pop_front_if(|unseen| unseen.picture.sent.elapsed() > UNSEEN) {
-            self.count(unseen.monitor);
-            if self.speed.lost(unseen.picture) {
+        while let Some(unseen) = self.unseen.pop_front_if(|unseen| unseen.sent.elapsed() > UNSEEN) {
+            self.answer(&unseen);
+            if unseen.speed.is_some_and(|picture| self.speed.lost(picture)) {
                 self.new_bitrate();
             }
         }
@@ -513,7 +540,12 @@ mod tests {
         fn pointer(&mut self, pointer: Pointer) {
             self.0.borrow_mut().push(format!("pointer {pointer:?}"));
         }
-        fn picture(&mut self, monitor: usize, _: (u16, u16), h264: &[u8]) -> Option<u32> {
+        fn sharp(&mut self, _: usize, _: (u16, u16), _: &[(Area, u32)], bytes: &[u8]) -> Option<u32> {
+            self.1 += 1;
+            self.0.borrow_mut().push(format!("sharp {}", bytes[0]));
+            Some(self.1)
+        }
+        fn picture(&mut self, monitor: usize, _: (u16, u16), _: &[Area], h264: &[u8]) -> Option<u32> {
             self.1 += 1;
             let of = if monitor == 0 { String::new() } else { format!(" of {monitor}") };
             self.0.borrow_mut().push(format!("picture {}{of}", h264[0]));
@@ -543,7 +575,7 @@ mod tests {
     }
 
     fn picture(show: u32, key: bool) -> FromAgent {
-        FromAgent::Picture { show, monitor: 0, width: 800, height: 600, key }
+        FromAgent::Picture { show, monitor: 0, width: 800, height: 600, key, areas: Vec::new() }
     }
 
     const SEEN: ToAgent = ToAgent::Seen { monitor: 0 };
@@ -679,7 +711,7 @@ mod tests {
         stage.tick();
         let Some(ToAgent::Show { show: 2, monitors, .. }) = told(&mut agent).pop() else { panic!("not asked for") };
         assert_eq!((monitors.len(), monitors[0].left, monitors[1].left), (2, -640, 0));
-        let picture = |monitor, key| FromAgent::Picture { show: 2, monitor, width: 640, height: 480, key };
+        let picture = |monitor, key| FromAgent::Picture { show: 2, monitor, width: 640, height: 480, key, areas: Vec::new() };
         stage.agent_says(501, &picture(1, true), &[1]);
         stage.agent_says(501, &picture(0, true), &[2]);
         stage.agent_says(501, &picture(1, false), &[3]);
@@ -702,6 +734,32 @@ mod tests {
         // Fingers count from the main monitor's corner.
         let finger = Finger { id: 1, x: x.into(), y: y.into(), down: false, canceled: false };
         assert_eq!(stage.touch(vec![finger]), Some(Choice::Open));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn parts_without_loss_are_no_pictures() {
+        let (mut stage, mut agent, log) = stage();
+        stage.agent_says(501, &picture(1, true), &[1]);
+        told(&mut agent);
+        let sharp = |show| FromAgent::Sharp { show, monitor: 0, width: 800, height: 600, areas: Vec::new() };
+        stage.agent_says(501, &sharp(1), &[2]);
+        stage.agent_says(501, &sharp(7), &[3]);
+        stage.agent_says(501, &picture(1, false), &[4]);
+        assert_eq!(*log.borrow(), ["desktop 800x600", "picture 1", "sharp 2", "picture 4"]);
+        // The picture had to wait for them, whatever the network.
+        assert_eq!(stage.unseen.iter().map(|unseen| unseen.speed.is_some()).collect::<Vec<_>>(), [true, false, false]);
+        stage.seen(3, false);
+        assert_eq!(told(&mut agent), [SEEN, SEEN, ToAgent::SeenSharp { monitor: 0 }]);
+        // Without an answer, and behind a page.
+        stage.agent_says(501, &sharp(1), &[5]);
+        advance(UNSEEN * 2).await;
+        stage.tick();
+        assert_eq!(told(&mut agent), [ToAgent::SeenSharp { monitor: 0 }]);
+        stage.show_page(Some(Page::Ends { idle: true }));
+        told(&mut agent);
+        stage.agent_says(501, &sharp(1), &[6]);
+        assert_eq!(told(&mut agent), [ToAgent::SeenSharp { monitor: 0 }]);
+        assert!(!log.borrow().contains(&"sharp 6".to_owned()));
     }
 
     #[tokio::test(start_paused = true)]

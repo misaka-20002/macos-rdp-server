@@ -17,8 +17,9 @@ use ironrdp_connector::{ClientConnector, Config, Credentials, DesktopSize as Cli
 use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_dvc::pdu::SoftSyncTunnelType;
 use ironrdp_dvc::{encode_dvc_messages, DrdynvcClient, DvcClientProcessor, DvcEncode, DvcMessage, DvcProcessor};
-use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler as ClientHandler, Surface};
+use ironrdp_egfx::client::{BitmapUpdate, GraphicsPipelineClient, GraphicsPipelineHandler as ClientHandler, Surface};
 use ironrdp_egfx::decode::{DecodedFrame, DecoderResult, H264Decoder};
+use ironrdp_graphics::clearcodec::ClearCodecEncoder;
 use ironrdp_pdu::PduResult;
 use ironrdp_rdpdr::pdu::efs::{self, CreateOptions, DeviceIoResponse, NtStatus, PrinterIoRequest, ServerDriveIoRequest};
 use ironrdp_rdpdr::pdu::{esc, RdpdrPdu};
@@ -31,7 +32,7 @@ use link::clipboard::{Format, Message};
 use link::control::Pin;
 use link::drive::{Drive, Work};
 use link::printer::Printer;
-use link::{FromAgent, ToAgent};
+use link::{Area, FromAgent, ToAgent};
 use manager::check::{Account, System};
 use manager::turns::{Facts, Person, Screen, LOGIN_WINDOW};
 use tokio::net::UnixStream;
@@ -69,6 +70,8 @@ enum Shown {
     Screen(u32, u32),
     Surface(u16, u16),
     Picture,
+    /// Whose desktop this part without loss came from.
+    Sharp(u8),
     OverUdp,
     /// Whose desktop it was pasted or came from.
     Pasted(u8),
@@ -171,12 +174,19 @@ impl ClientHandler for Watches {
     fn on_surface_created(&mut self, surface: &Surface) {
         let _ = self.0.send(Shown::Surface(surface.width, surface.height));
     }
+    fn on_bitmap_updated(&mut self, update: &BitmapUpdate) {
+        if update.codec_id == Codec1Type::ClearCodec {
+            assert_eq!((update.destination_rectangle.top, update.data.len()), (SHARP.top, 64 * 32 * 4));
+            assert!(update.data.chunks(4).all(|pixel| pixel == [update.data[0], 20, 10, 255]));
+            let _ = self.0.send(Shown::Sharp(update.data[0]));
+        }
+    }
     fn on_frame_complete(&mut self, _frame_id: u32) {
         let _ = self.0.send(Shown::Picture);
     }
 }
 
-use ironrdp_egfx::pdu::{CapabilitiesV81Flags, CapabilitySet};
+use ironrdp_egfx::pdu::{CapabilitiesV81Flags, CapabilitySet, Codec1Type};
 
 struct Gray;
 
@@ -623,6 +633,9 @@ impl manager::Mac for FakeMac {
     fn end_session(&self, _: u32) {}
 }
 
+/// What the desktops send without loss: one color.
+const SHARP: Area = Area { left: 64, top: 32, width: 64, height: 32 };
+
 struct FakeDesktop {
     mac: TheMac,
     uid: u32,
@@ -639,8 +652,13 @@ impl FakeDesktop {
         // What macOS captures is what is on the screen.
         let on_screen = self.mac.lock().unwrap().screen;
         for monitor in 0..*monitors {
-            let picture = FromAgent::Picture { show: *show, monitor, width: width(on_screen), height: HEIGHT, key };
-            let _ = to.send((picture, vec![0, 0, 0, 1, 0x65, ((width(on_screen) - 1600) / 16) as u8]));
+            let picture = FromAgent::Picture { show: *show, monitor, width: width(on_screen), height: HEIGHT, key, areas: vec![SHARP] };
+            let whose = ((width(on_screen) - 1600) / 16) as u8;
+            let _ = to.send((picture, vec![0, 0, 0, 1, 0x65, whose]));
+            let tile = ClearCodecEncoder::new().encode(&[10, 20, whose, 255].repeat(64 * 32), 64, 32);
+            let areas = vec![(SHARP, tile.len() as u32); 2];
+            let sharp = FromAgent::Sharp { show: *show, monitor, width: width(on_screen), height: HEIGHT, areas };
+            let _ = to.send((sharp, tile.repeat(2)));
         }
     }
 }
@@ -694,6 +712,7 @@ impl Desktop for FakeDesktop {
     fn seen(&mut self, _: usize) {
         self.picture(false);
     }
+    fn seen_sharp(&mut self, _: usize) {}
     fn input(&mut self, _: &ToAgent) {}
     fn device(&mut self, message: ToAgent, bytes: Vec<u8>, permit: u32, to: &Outgoing) {
         let whose = vec![(self.uid - 500) as u8; 4];
@@ -826,7 +845,7 @@ impl Someone {
         while let Some(shown) = self.shown.recv().await {
             match shown {
                 Shown::Screen(now, _) => assert_eq!(now, u32::from(width(uid))),
-                Shown::Pasted(from) | Shown::Heard(from) => assert_eq!(u32::from(from) + 500, uid),
+                Shown::Pasted(from) | Shown::Heard(from) | Shown::Sharp(from) => assert_eq!(u32::from(from) + 500, uid),
                 Shown::Folder(from) => assert_eq!(from, format!("\\{uid}")),
                 Shown::Printed(job) => assert_eq!(job, uid.to_le_bytes().repeat(50_000)),
                 Shown::Surface(..) | Shown::Picture | Shown::OverUdp => {}
@@ -947,12 +966,14 @@ async fn every_kind_of_client_gets_what_it_can_show() -> Result<()> {
         assert!(end.contains("TCP data for a channel selected by Soft-Sync"), "{end}");
         all_leave(mac).await;
         let mut fast = Someone::comes_with("ann", How::Udp, address);
-        let mut pictures = 0;
-        while pictures < 20 {
+        // More parts than the client counts to.
+        let (mut pictures, mut sharp) = (0, 0);
+        while pictures < 20 || sharp < 300 {
             let shown = tokio::time::timeout(Duration::from_secs(8), fast.shown.recv()).await.expect("no picture");
             match shown.expect("the client ended") {
                 Shown::OverUdp => panic!("it was offered UDP again"),
                 Shown::Picture => pictures += 1,
+                Shown::Sharp(_) => sharp += 1,
                 _ => {}
             }
         }

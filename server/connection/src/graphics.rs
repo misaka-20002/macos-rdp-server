@@ -4,14 +4,17 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use ironrdp_dvc::encode_dvc_messages;
+use ironrdp_dvc::{encode_dvc_messages, DvcEncode, DvcMessage};
 use ironrdp_egfx::pdu::{Avc420Region, CapabilitiesAdvertisePdu, CapabilitySet};
-use ironrdp_egfx::server::{GraphicsPipelineHandler, GraphicsPipelineServer};
+use ironrdp_egfx::server::{GraphicsPipelineHandler, GraphicsPipelineServer, MixedTilePayload};
+use ironrdp_graphics::zgfx::{compress_and_wrap_egfx, CompressionMode, Compressor, Decompressor};
 use ironrdp_pdu::geometry::ExclusiveRectangle;
+use ironrdp_pdu::{Encode, EncodeResult, WriteCursor};
 use ironrdp_server::{
     EgfxServerMessage, GfxContext, GfxDvcBridge, GfxServerFactory, GfxServerHandle, ServerEvent, ServerEventSender,
 };
 use ironrdp_svc::ChannelFlags;
+use link::Area;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch;
 use tracing::{info, warn};
@@ -64,6 +67,7 @@ impl GfxServerFactory for Factory {
             surfaces: Vec::new(),
             on_page: false,
             started: Instant::now(),
+            sharp: 0,
         });
         Some((GfxDvcBridge::new(Arc::clone(&server)), server))
     }
@@ -119,6 +123,43 @@ pub struct Graphics {
     /// What they were made for.
     on_page: bool,
     started: Instant,
+    /// How many ClearCodec bitmaps the client got. It counts them too, for the whole connection, and takes no other.
+    sharp: u8,
+}
+
+/// Already as the client expects it.
+struct Packed(Vec<u8>);
+
+impl Encode for Packed {
+    fn encode(&self, to: &mut WriteCursor<'_>) -> EncodeResult<()> {
+        to.write_slice(&self.0);
+        Ok(())
+    }
+    fn name(&self) -> &'static str {
+        "packed graphics messages"
+    }
+    fn size(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl DvcEncode for Packed {}
+
+/// These messages as a single compressed one. It refers to nothing before it, so the client may forget that.
+fn pack(messages: &[DvcMessage]) -> Option<DvcMessage> {
+    let mut all = Vec::new();
+    for message in messages {
+        let mut bytes = vec![0; message.size()];
+        message.encode(&mut WriteCursor::new(&mut bytes)).ok()?;
+        Decompressor::new().decompress(&bytes, &mut all).ok()?;
+    }
+    let packed = compress_and_wrap_egfx(&all, &mut Compressor::new(), CompressionMode::Auto).ok()?;
+    Some(Box::new(Packed(packed)))
+}
+
+fn rectangle(area: &Area) -> ExclusiveRectangle {
+    let (right, bottom) = (area.left.saturating_add(area.width), area.top.saturating_add(area.height));
+    ExclusiveRectangle { left: area.left, top: area.top, right, bottom }
 }
 
 impl Graphics {
@@ -133,11 +174,19 @@ impl Graphics {
 
     /// Runs `change`, and sends what it leads to.
     fn with<T>(&self, change: impl FnOnce(&mut GraphicsPipelineServer) -> Option<T>) -> Option<T> {
+        self.with_messages(change, |messages| messages)
+    }
+
+    fn with_messages<T>(
+        &self,
+        change: impl FnOnce(&mut GraphicsPipelineServer) -> Option<T>,
+        messages: impl FnOnce(Vec<DvcMessage>) -> Vec<DvcMessage>,
+    ) -> Option<T> {
         let server = self.server.upgrade()?;
         let mut server = server.lock().unwrap_or_else(PoisonError::into_inner);
         let result = change(&mut server);
         let channel = server.channel_id()?;
-        let messages = server.drain_output();
+        let messages = messages(server.drain_output());
         if !messages.is_empty() {
             match encode_dvc_messages(channel, messages, ChannelFlags::SHOW_PROTOCOL) {
                 Ok(messages) => {
@@ -238,14 +287,42 @@ impl Client for Graphics {
         self.pointer.send_replace(pointer);
     }
 
-    fn picture(&mut self, monitor: usize, (width, height): (u16, u16), h264: &[u8]) -> Option<u32> {
+    fn picture(&mut self, monitor: usize, (width, height): (u16, u16), areas: &[Area], h264: &[u8]) -> Option<u32> {
         let (surface, now) = (self.surface(monitor, (width, height))?.id, self.now());
+        let mut regions: Vec<_> = areas
+            .iter()
+            .map(rectangle)
+            .filter(|area| area.left < area.right && area.right <= width && area.top < area.bottom && area.bottom <= height)
+            .map(|area| Avc420Region::new(area.left, area.top, area.right, area.bottom, 22, 100))
+            .collect();
+        if regions.len() != areas.len() || regions.is_empty() {
+            regions = vec![Avc420Region::full_frame(width, height, 22)];
+        }
         self.with(|server| {
             server
-                .try_send_avc420_frame(surface, h264, &[Avc420Region::full_frame(width, height, 22)], now)
+                .try_send_avc420_frame(surface, h264, &regions, now)
                 .inspect_err(|error| warn!(?error, "can't send a picture"))
                 .ok()
         })
         .inspect(|number| self.way.sent(*number))
+    }
+
+    fn sharp(&mut self, monitor: usize, size: (u16, u16), areas: &[(Area, u32)], bytes: &[u8]) -> Option<u32> {
+        let (surface, now) = (self.surface(monitor, size)?.id, self.now());
+        let (mut tiles, mut rest, mut next) = (Vec::new(), bytes, self.sharp);
+        for (area, length) in areas {
+            let (tile, after) = rest.split_at_checked(*length as usize)?;
+            // The first byte would say that the client keeps something, or shows what it has kept.
+            let [0, _, content @ ..] = tile else { return None };
+            let bitmap_data = [&[0, next], content].concat();
+            tiles.push(MixedTilePayload::ClearCodec { destination: rectangle(area), bitmap_data });
+            next = next.wrapping_add(1);
+            rest = after;
+        }
+        let packed = |messages: Vec<DvcMessage>| pack(&messages).map_or(messages, |packed| vec![packed]);
+        let number = self.with_messages(|server| server.send_mixed_frame(surface, tiles, now), packed)?;
+        self.sharp = next;
+        self.way.sent(number);
+        Some(number)
     }
 }

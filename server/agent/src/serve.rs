@@ -50,6 +50,8 @@ pub trait Desktop {
     fn type_pin(&self, pin: Pin);
     /// The client has seen a picture of this monitor.
     fn seen(&mut self, monitor: usize);
+    /// The client has seen parts of this monitor without loss.
+    fn seen_sharp(&mut self, monitor: usize);
     /// The pictures that come may take this many bits per second, all monitors together.
     fn set_bitrate(&mut self, bitrate: u32);
     fn input(&mut self, message: &ToAgent);
@@ -126,6 +128,7 @@ impl<D: Desktop> Agent<D> {
                     self.hide();
                 }
                 ToAgent::Seen { monitor } => self.desktop.seen(monitor.into()),
+                ToAgent::SeenSharp { monitor } => self.desktop.seen_sharp(monitor.into()),
                 ToAgent::Bitrate { bitrate } => {
                     if let Some(wanted) = &mut self.wanted {
                         wanted.bitrate = bitrate;
@@ -391,6 +394,7 @@ mod tests {
             self.note("pin");
         }
         fn seen(&mut self, _: usize) {}
+        fn seen_sharp(&mut self, _: usize) {}
         fn set_bitrate(&mut self, _: u32) {}
         fn input(&mut self, _: &ToAgent) {
             self.note("input");

@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow = "1"
+ironrdp-graphics = "0.11"
 libc = "0.2"
 link = { path = "../link" }
 serde = "1"
@@ -39,7 +40,7 @@ objc2 = "0.5"
 objc2-app-kit = { version = "0.2", features = ["NSCursor", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSGraphics", "NSGraphicsContext", "NSPasteboard", "NSPasteboardItem", "NSWorkspace", "NSRunningApplication", "libc"] }
 objc2-foundation = { version = "0.2", features = ["NSArray", "NSEnumerator", "NSUserDefaults", "NSURL", "NSString", "NSBundle", "NSError", "NSDictionary", "NSNotification", "NSFileCoordinator", "NSFilePresenter", "NSOperation", "block2"] }
 rubato = "0.16"
-screencapturekit = { version = "2.1", features = ["async"] }
+screencapturekit = { version = "2.1", features = ["async", "macos_14_0"] }
 serde_json = "1"
 
 [dev-dependencies]
