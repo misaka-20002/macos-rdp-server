@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "permissions": {
+    "ask": [
+      "Bash(git push *main*)",
+      "Bash(git push *--force*)",
+      "Bash(git push *-f *)",
+      "Bash(sudo *)",
+      "Bash(*with administrator privileges*)",
+      "Bash(shutdown *)",
+      "Bash(reboot*)",
+      "Bash(pmset *)",
+      "Bash(launchctl *)",
+      "Bash(*make-app.sh*)",
+      "Read(**/*.keytab)",
+      "Read(**/mac-trial.json)",
+      "Read(**/login-cards/**)"
+    ]
+  }
+}
