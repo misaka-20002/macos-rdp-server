@@ -85,8 +85,8 @@ struct SetupView: View {
         } header: {
             Text(L("服务", "Service"))
         } footer: {
-            Text(L("安装或更新会断开正在用的人，他们的程序不会关闭。",
-                   "Installing or updating disconnects whoever is connected. Their programs keep running."))
+            Text(L("安装或更新会断开正在用的人，他们的程序不会关闭。更新后 10 分钟内没有人连进桌面，就自动换回原来的版本。",
+                   "Installing or updating disconnects whoever is connected. Their programs keep running. If nobody gets to a desktop within 10 minutes of an update, the version from before comes back."))
         }
     }
 

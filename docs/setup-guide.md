@@ -208,7 +208,7 @@ sudo openssl x509 -noout -fingerprint -sha256 -in "/Library/Application Support/
 
 - **To leave**, just close the window. The desktop locks at once, and the programs go on running.
 - **If another person uses the Mac**, a page says so, and you can ask them for it. They have 30 seconds, and no answer is a yes. Their programs go on running.
-- **To update**, quit the setup window, run `git pull`, build again as in 3.2, open the setup window from the build folder as in step 4 and click "Update…". Everyone is disconnected. The port, names, computer account, certificate and list of people stay.
+- **To update**, quit the setup window, run `git pull`, build again as in 3.2, open the setup window from the build folder as in step 4 and click "Update…". Everyone is disconnected. The port, names, computer account, certificate and list of people stay. Somebody has to get to a desktop within 10 minutes of the update, or the version and settings from before come back by themselves; see `/Library/Logs/macrdp-main-service/update.log`.
 - **Restarting the Mac:** with FileVault on, someone has to type a password at the Mac itself before anyone can connect again. Don't restart it when nobody is there, and mind automatic updates.
 - **To stop someone from connecting**, take a standard account out of the group for remote users:
 

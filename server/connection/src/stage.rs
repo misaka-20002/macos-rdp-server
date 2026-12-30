@@ -276,7 +276,9 @@ impl<C: Client> Stage<C> {
     pub fn seen(&mut self, number: u32, silent: bool) {
         if self.first == Some(number) {
             self.first = None;
-            info!(ms = self.since.elapsed().as_millis(), "the client shows the desktop");
+            // service.sh looks for this after an update.
+            let uid = self.desktop.as_ref().map(|desktop| desktop.uid);
+            info!(uid, ms = self.since.elapsed().as_millis(), "the client shows the desktop");
         }
         self.silent = silent;
         while self.unseen.front().is_some_and(|(sent, _)| silent || *sent <= number) {

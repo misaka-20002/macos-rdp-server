@@ -10,6 +10,7 @@
 #   sudo service.sh add <Mac account> [user@REALM]    may log on from now on, as that domain user
 #   sudo service.sh allow <Mac account>               the same without naming the domain user
 #   sudo service.sh pair <Mac account>                makes its login card, so that nobody types the Mac's password
+#   sudo service.sh back                              what was there before the last update, while that isn't proven
 #   sudo service.sh awake                             keeps the Mac from going to sleep
 #   service.sh check [--json]                         says what works, for administrators
 #   sudo service.sh off                               removes all of it but the logs
@@ -18,13 +19,17 @@
 #   - the password of the Mac's computer account, which only that account (and root) can read;
 #   - the manager, which runs as root, and an agent in each login session and at the login window;
 #   - the setup window with the drivers, in /Applications, because macOS takes drivers only from there.
+# After an update somebody has to get to a desktop within 10 minutes. Otherwise the programs and settings from before come
+# back by themselves: nobody could repair a logon that doesn't work from afar. The setup window stays the new one.
 set -euo pipefail
 # Names the jobs and signs the programs without a window. The agent has the App ID of whoever built it.
 ID=io.github.misaka-20002.macos-rdp-server
 D='/Library/Application Support/macrdp-main-service'
 SETUP='/Applications/macOS RDP Setup.app'
 RUN="/var/run/$ID" LOGS=/Library/Logs/macrdp-main-service
-MANAGER=$ID.manager CONNECTION=$ID.connection AGENT=$ID.agent
+MANAGER=$ID.manager CONNECTION=$ID.connection AGENT=$ID.agent WATCH=$ID.update-watch
+# What an update replaced, until the update is proven.
+BEFORE="$D/before"
 ACCOUNT=_macrdp
 # As in macrdp-kerberos/src/rights.rs.
 GROUP=macrdp_remote_users
@@ -45,7 +50,7 @@ gone() {
     launchctl bootout "$1" 2> /dev/null || true
     for ((i = 0; i < 20; i++)); do launchctl print "$1" > /dev/null 2>&1 || return 0; sleep 0.5; done
     echo "$1 doesn't stop" >&2
-    exit 1
+    return 1
 }
 
 stop() {
@@ -60,8 +65,94 @@ stop() {
     rm -rf "$RUN"
 }
 
+start() {
+    launchctl bootstrap system "/Library/LaunchDaemons/$MANAGER.plist"
+    launchctl bootstrap system "/Library/LaunchDaemons/$CONNECTION.plist"
+    for uid in $(people); do
+        ! launchctl print "gui/$uid" > /dev/null 2>&1 || launchctl bootstrap "gui/$uid" "/Library/LaunchAgents/$AGENT.plist" || true
+    done
+}
+
+# Keeps what is installed, and watches from now on whether the update works. An update that isn't proven is not kept.
+keep() {
+    gone "system/$WATCH"
+    if [ ! -d "$BEFORE" ]; then
+        rm -rf "$BEFORE.new"
+        mkdir -m 755 "$BEFORE.new"
+        ditto "$D/Session Agent.app" "$BEFORE.new/Session Agent.app"
+        cp -p "$D/manager" "$D/connection" "$D/service.sh" "$D/settings" "/Library/LaunchDaemons/$MANAGER.plist" \
+            "/Library/LaunchDaemons/$CONNECTION.plist" "/Library/LaunchAgents/$AGENT.plist" "$BEFORE.new/"
+        mv "$BEFORE.new" "$BEFORE"
+    fi
+    rm -f "$BEFORE/shown"
+    # The one from before doesn't have to know how to watch. launchd runs it, so that it survives this script.
+    cp "$HERE/service.sh" "$BEFORE/watch.sh"
+    job "/Library/LaunchDaemons/$WATCH.plist" "$WATCH" /bin/bash "$BEFORE/watch.sh" watch
+    plutil -replace KeepAlive -bool false "/Library/LaunchDaemons/$WATCH.plist"
+    plutil -insert StandardErrorPath -string "$LOGS/update.log" "/Library/LaunchDaemons/$WATCH.plist"
+    launchctl bootstrap system "/Library/LaunchDaemons/$WATCH.plist"
+}
+
+# How often a client has shown a person's desktop so far, and not only the login window. The words are those of
+# connection/src/stage.rs.
+shown() { grep "the client shows the desktop uid=" "$LOGS/connection.log" 2> /dev/null | grep -vc "uid=0 " || true; }
+
+say() { echo "$(date -u +%FT%TZ) $1" >&2; }
+
+# Has to be the last thing, because it ends the watch itself.
+unwatch() {
+    rm -f "/Library/LaunchDaemons/$WATCH.plist"
+    launchctl bootout "system/$WATCH" 2> /dev/null || true
+}
+
+watch() {
+    root
+    local i
+    for ((i = 0; i < 120; i++)); do
+        [ -d "$BEFORE" ] || { unwatch; return 0; }
+        if [ -f "$BEFORE/shown" ] && [ "$(shown)" -gt "$(cat "$BEFORE/shown")" ]; then
+            say "somebody got to a desktop: the update stays"
+            rm -rf "$BEFORE"
+            unwatch
+            return 0
+        fi
+        sleep 5
+    done
+    say "nobody got to a desktop within 10 minutes"
+    back
+}
+
+back() {
+    root
+    [ -d "$BEFORE" ] || { echo "there is no update to take back" >&2; exit 1; }
+    local file i
+    say "going back to what was there before the update"
+    # Each step is tried, whatever became of the one before.
+    set +e
+    stop
+    rm -rf "$D/Session Agent.app" "$D/new"
+    for file in "Session Agent.app" manager connection service.sh settings; do ditto "$BEFORE/$file" "$D/$file"; done
+    cp -p "$BEFORE/$MANAGER.plist" "$BEFORE/$CONNECTION.plist" /Library/LaunchDaemons/
+    cp -p "$BEFORE/$AGENT.plist" /Library/LaunchAgents/
+    # launchd doesn't always take a job right after it ended.
+    for ((i = 0; i < 10; i++)); do
+        start 2> /dev/null
+        launchctl print "system/$MANAGER" > /dev/null 2>&1 && launchctl print "system/$CONNECTION" > /dev/null 2>&1 && break
+        sleep 2
+    done
+    if ((i < 10)); then
+        rm -rf "$BEFORE"
+        say "the service from before is on again"
+    else
+        say "the service from before didn't start; its files are in $BEFORE"
+    fi
+    unwatch
+}
+
 off() {
     root
+    gone "system/$WATCH"
+    rm -f "/Library/LaunchDaemons/$WATCH.plist"
     stop
     rm -rf "$D" "$SETUP"
     ! dscl . -read "/Users/$ACCOUNT" UniqueID > /dev/null 2>&1 || dscl . -delete "/Users/$ACCOUNT"
@@ -207,7 +298,15 @@ on() {
         mv "$D/new/macOS RDP Setup.app" "$SETUP"
     fi
 
+    mkdir -p "$LOGS"
+    chown root:wheel "$LOGS"
+    chmod 755 "$LOGS"
+    if [ -x "$D/manager" ] && [ -f "/Library/LaunchDaemons/$CONNECTION.plist" ]; then
+        keep
+        trap 'say "the update failed"; back' EXIT
+    fi
     stop
+    [ ! -d "$BEFORE" ] || shown > "$BEFORE/shown"
     uid="$(account)"
     dscl . -read "/Groups/$GROUP" > /dev/null 2>&1 || dseditgroup -o create -r "Remote Desktop Users" "$GROUP"
     rm -rf "$D/Session Agent.app"
@@ -222,9 +321,6 @@ on() {
     [ -z "$names" ] || options+=(--names "$names")
     [ -z "$kdc" ] || options+=(--kdc "$kdc")
 
-    mkdir -p "$LOGS"
-    chown root:wheel "$LOGS"
-    chmod 755 "$LOGS"
     for person in 0 $(people); do agent_log "$person"; done
     # launchd opens it as the job's account, which can't make files there.
     touch "$LOGS/connection.log"
@@ -248,12 +344,10 @@ on() {
     plutil -insert LimitLoadToSessionType -json '["Aqua", "LoginWindow"]' "$file"
     plutil -insert EnvironmentVariables -json "{\"MACRDP_LOGS\": \"$LOGS\"}" "$file"
 
-    launchctl bootstrap system "/Library/LaunchDaemons/$MANAGER.plist"
-    launchctl bootstrap system "/Library/LaunchDaemons/$CONNECTION.plist"
-    for person in $(people); do
-        ! launchctl print "gui/$person" > /dev/null 2>&1 || launchctl bootstrap "gui/$person" "$file" || true
-    done
+    start
+    trap - EXIT
     echo "The main service is on, on port $port. Logs: $LOGS"
+    [ ! -d "$BEFORE" ] || echo "Connect within 10 minutes, or what was there before comes back."
 }
 
 # A Mac account of a person, and not one of the system.
@@ -292,13 +386,13 @@ check() {
     "$D/manager" check "$RUN" "$@"
 }
 
-usage() { sed -n '2,15s/^# //p' "$0" >&2; exit 2; }
+usage() { sed -n '2,16s/^# //p' "$0" >&2; exit 2; }
 
 main() {
     local command="${1:-}"
     [ $# -eq 0 ] || shift
     case "$command" in
-        on | off | join | add | pair | awake | check) "$command" "$@" ;;
+        on | off | join | add | pair | back | watch | awake | check) "$command" "$@" ;;
         allow) add "${1:-}" ;;
         *) usage ;;
     esac
