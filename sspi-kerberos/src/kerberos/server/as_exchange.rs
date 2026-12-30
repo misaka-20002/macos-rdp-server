@@ -25,7 +25,7 @@ use secrecy::{ExposeSecret, SecretString};
 
 use crate::{ClientRequestFlags, CredentialsBuffers, Error, ErrorKind, Kerberos, Result};
 
-/// Requests the TGT ticket from KDC.
+/// Requests the TGT ticket for the service that a client named.
 ///
 /// Basically, it performs the AS exchange, saves the session key, and returns the ticket.
 pub(crate) async fn request_tgt(
@@ -55,7 +55,15 @@ pub(crate) async fn request_tgt(
             ),
         ));
     }
+    request_own_tgt(server, credentials, yield_point).await
+}
 
+/// [`request_tgt`] without a client.
+pub(crate) async fn request_own_tgt(
+    server: &mut Kerberos,
+    credentials: &CredentialsBuffers,
+    yield_point: &mut YieldPointLocal,
+) -> Result<Ticket> {
     let (username, password, realm, cname_type) = match credentials {
         CredentialsBuffers::AuthIdentity(auth_identity) => {
             let username = auth_identity.user.to_string();

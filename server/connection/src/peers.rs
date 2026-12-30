@@ -53,6 +53,18 @@ pub async fn manager(path: PathBuf, uid: u32, events: UnboundedSender<Event>) {
     }
 }
 
+/// Tells the manager why this service ends, so that the settings window can say it.
+pub async fn cant_start(path: &Path, uid: u32, reason: &str) {
+    let tell = async {
+        let mut manager = UnixStream::connect(path).await?;
+        ensure!(manager.peer_cred()?.uid() == uid, "it isn't the manager");
+        link::write(&mut manager, &FromService::Hello { version: control::VERSION }, &[]).await?;
+        link::write(&mut manager, &FromService::CantStart { reason: reason.to_owned() }, &[]).await?;
+        anyhow::Ok(())
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(2), tell).await;
+}
+
 pub fn listen(path: &Path) -> Result<UnixListener> {
     use std::os::unix::fs::PermissionsExt as _;
     let _ = std::fs::remove_file(path);

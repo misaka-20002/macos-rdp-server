@@ -14,6 +14,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tracing::{info, warn};
 
 use crate::devices::{self, Agent, Devices};
+use crate::domain::Checker;
 use crate::graphics::Graphics;
 use crate::stage::{Shows, Stage};
 
@@ -58,8 +59,8 @@ struct Client {
     stage: Option<Stage<Graphics>>,
 }
 
-#[derive(Default)]
 pub struct Hub {
+    checker: Checker,
     clients: HashMap<u32, Client>,
     agents: HashMap<u32, Agent>,
     manager: Option<UnboundedSender<(FromService, Vec<u8>)>>,
@@ -76,6 +77,10 @@ fn code(reason: Reason) -> ErrorInfo {
 }
 
 impl Hub {
+    pub fn new(checker: Checker) -> Self {
+        Self { checker, clients: HashMap::new(), agents: HashMap::new(), manager: None, shows: Shows::default() }
+    }
+
     pub async fn run(mut self, mut events: UnboundedReceiver<Event>) {
         let mut ticks = tokio::time::interval(Duration::from_millis(100));
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -182,6 +187,13 @@ impl Hub {
                     }
                     let _ = ended.end.disconnect(code(reason));
                 }
+            }
+            ToService::Check { ask } => {
+                let (checker, manager) = (self.checker.clone(), self.manager.clone());
+                tokio::task::spawn_local(async move {
+                    let domain = checker.check().await;
+                    let _ = manager.map(|manager| manager.send((FromService::Checked { ask, domain }, Vec::new())));
+                });
             }
         }
     }

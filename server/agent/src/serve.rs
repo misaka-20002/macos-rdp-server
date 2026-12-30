@@ -40,6 +40,8 @@ pub trait Desktop {
     /// Whether it is locked, and whether it is on the Mac's screen.
     fn state(&self) -> (bool, bool);
     fn show_login_window(&mut self);
+    /// Whether macOS lets it record the screen, and use the keyboard and the mouse.
+    fn allowed(&self) -> (bool, bool);
     /// Asks the person at the desktop whether `name` may have the Mac.
     fn ask(&self, name: &str, withdrawn: Arc<AtomicBool>, answer: Box<dyn FnOnce(bool) + Send>);
     fn type_pin(&self, pin: Pin);
@@ -163,6 +165,10 @@ impl<D: Desktop> Agent<D> {
             }
             control::ToAgent::StopAsking => self.stop_asking(),
             control::ToAgent::TypePin { pin } => self.desktop.type_pin(pin),
+            control::ToAgent::Check { ask } => {
+                let (screen, input) = self.desktop.allowed();
+                self.report(control::FromAgent::Checked { ask, screen, input });
+            }
         }
     }
 
@@ -363,6 +369,9 @@ mod tests {
         }
         fn show_login_window(&mut self) {
             self.note("login window");
+        }
+        fn allowed(&self) -> (bool, bool) {
+            (true, true)
         }
         fn ask(&self, _: &str, _: Arc<AtomicBool>, answer: Box<dyn FnOnce(bool) + Send>) {
             answer(true);

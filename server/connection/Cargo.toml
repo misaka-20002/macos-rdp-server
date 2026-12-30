@@ -22,6 +22,7 @@ ironrdp-rdpdr = "0.9"
 ironrdp-rdpsnd = "0.11"
 ironrdp-server = { version = "0.14", features = ["egfx"] }
 ironrdp-svc = "0.10"
+ironrdp-tokio = { version = "0.12", features = ["reqwest"] }
 libc = "0.2"
 link = { path = "../link" }
 picky-krb = "0.13"
@@ -49,5 +50,4 @@ agent = { path = "../agent" }
 manager = { path = "../manager" }
 ironrdp = { version = "0.17", features = ["session", "graphics"] }
 ironrdp-connector = "0.12"
-ironrdp-tokio = { version = "0.12", features = ["reqwest"] }
 tokio = { version = "1", features = ["test-util"] }

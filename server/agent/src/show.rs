@@ -318,6 +318,15 @@ impl Desktop for ThisDesktop {
         (crate::virtual_display::screen_is_locked() == Some(true), crate::console::on_console())
     }
 
+    fn allowed(&self) -> (bool, bool) {
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGPreflightScreenCaptureAccess() -> bool;
+        }
+        // SAFETY: it has no arguments or preconditions, and doesn't ask the person.
+        (unsafe { CGPreflightScreenCaptureAccess() }, crate::input::accessibility_access(false))
+    }
+
     fn show_login_window(&mut self) {
         self.client.left();
         let (screen, asked) = (self.screen.clone(), self.screen.ask());

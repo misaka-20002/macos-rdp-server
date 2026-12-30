@@ -775,7 +775,7 @@ mod tests {
     use crate::kerberos::messages::{decode_krb_message, generate_krb_message};
     use crate::kerberos::test_data::{TGT_REQ_TOKEN_WITH_REALM, fake_server};
     use crate::{
-        AuthIdentity, Credentials, DataRepresentation, KdcResolution, KeytabIdentity, Sspi, SspiImpl, Username,
+        AuthIdentity, Credentials, DataRepresentation, KdcResolution, KerberosConfig, KeytabIdentity, Sspi, SspiImpl, Username,
     };
 
     fn password_user() -> CredentialsBuffers {
@@ -938,6 +938,30 @@ mod tests {
         let cname = as_req.0.req_body.0.cname.0.unwrap().0;
         assert_eq!(cname.name_type.0.0, vec![NT_PRINCIPAL]);
         assert_eq!(cname.name_string.0.0.len(), 2);
+    }
+
+    #[test]
+    fn the_server_can_ask_for_its_own_ticket_without_a_client() {
+        let keytab = CredentialsBuffers::Keytab(KeytabIdentity {
+            principal: Username::new_down_level_logon_name("TERMSRV/host.example.com", "EXAMPLE.COM").unwrap(),
+            key: SecretSlice::from(vec![0; 32]),
+            key_enctype: CipherSuite::Aes256CtsHmacSha196,
+        });
+        let kdc = "tcp://kdc.example.com:88".parse().unwrap();
+        let config = KerberosConfig::new(KdcResolution::KdcUrl(Some(kdc)), "host".to_owned());
+        let properties =
+            ServerProperties::new(&["TERMSRV", "host.example.com"], Some(keytab), Duration::ZERO, None, Arc::default())
+                .unwrap();
+        let mut server = Kerberos::new_server_from_config(config, properties).unwrap();
+        let mut asks = server.request_own_ticket();
+        let GeneratorState::Suspended(request) = asks.start() else { panic!("it asks nobody") };
+        let as_req: AsReq = picky_asn1_der::from_bytes(&request.data[4..]).unwrap();
+        assert_eq!(as_req.0.req_body.0.cname.0.unwrap().0.name_string.0.0.len(), 2);
+        let silent = Err(Error::new(ErrorKind::NoAuthenticatingAuthority, "no answer"));
+        let GeneratorState::Completed(Err(error)) = asks.resume(silent) else { panic!("it goes on") };
+        assert_eq!(error.error_type, ErrorKind::NoAuthenticatingAuthority);
+        drop(asks);
+        assert_eq!(server.realm(), Some("EXAMPLE.COM"));
     }
 
     #[test]

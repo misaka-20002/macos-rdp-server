@@ -24,11 +24,16 @@ An agent sends pictures only while the manager's permit and the connection servi
 its desktop by itself if the manager goes away. The manager and the service take only programs of the same developer
 team, each in the account that it belongs to.
 
+The manager also checks the whole setup (`manager/src/check.rs`): the connection service gets a ticket from the domain
+with the keytab, as a logon does, the agents say what macOS allows them, and the manager looks at the accounts and the
+Mac itself. `trial.sh check` shows it, and the settings window is to show the same.
+
 `cargo test` runs on Linux too; `connection/src/tests.rs` lets two real clients take a pretended Mac from each other 10
 times. On a Mac with the front door set up:
 
 ```
 ./trial.sh build
 sudo ./trial.sh on --names mac.example.com     # port 3393, beside the installed server
+./trial.sh check         # for administrators: says what works, and what to do about the rest
 sudo ./trial.sh off
 ```

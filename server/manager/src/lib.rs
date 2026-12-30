@@ -1,20 +1,27 @@
 //! The manager: it knows who uses the Mac ([`turns`]), and has desktops opened, shown and locked. It runs as root, has
 //! nothing to do with the network, and never sees a picture or a key.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{ensure, Context as _, Result};
-use link::control::{self, FromAgent, FromService, Pin, Places, ToAgent, ToService};
+use link::control::{self, FromAgent, FromService, FromSettings, Pin, Places, ToAgent, ToService, ToSettings};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::time::Instant;
 use tracing::{info, warn};
 
+pub mod check;
 pub mod turns;
 
+use check::{Account, Known, Permissions, Service, System};
 use turns::{Event, Facts, Order, Person, Screen, Turns};
+
+/// The Mac's group for people who may log on remotely, as in macrdp's `rights.rs`.
+pub const GROUP: &str = "macrdp_remote_users";
+/// How long the parts may take to answer a check.
+pub const CHECK_TIME: Duration = Duration::from_secs(20);
 
 /// The login card in its reader. Dropping it takes it out.
 pub trait Card {
@@ -40,6 +47,10 @@ pub trait Mac: Facts + Send + Sync + 'static {
     fn agent(&self, peer: &UnixStream) -> Option<u32>;
     /// Puts the person's card into the reader.
     async fn insert_card(&self, person: &Person) -> Result<Box<dyn Card + Send>>;
+    /// Whether the user at the other end may see what a check finds.
+    fn may_check(&self, peer: &UnixStream) -> bool;
+    /// For a check. May take a moment.
+    fn look(&self) -> (Result<Vec<Account>>, System);
     fn start_agent(&self, uid: u32);
     fn end_session(&self, uid: u32);
 }
@@ -64,6 +75,28 @@ enum Heard {
     Gone(u64),
     Turns(Event),
     Card(Result<Box<dyn Card + Send>>, u64),
+    /// Someone wants a check.
+    Check(UnboundedSender<ToSettings>),
+    Looked(u32, Result<Vec<Account>>, System),
+}
+
+/// A check that waits for the parts.
+struct Check {
+    ask: u32,
+    to: UnboundedSender<ToSettings>,
+    end: Instant,
+    looked: Option<(Result<Vec<Account>, String>, System)>,
+    /// None if there was no connection service.
+    service: Option<Service>,
+    agents: BTreeMap<u32, Option<Permissions>>,
+}
+
+impl Check {
+    fn is_complete(&self) -> bool {
+        self.looked.is_some()
+            && !matches!(self.service, Some(Service::Silent))
+            && self.agents.values().all(Option::is_some)
+    }
 }
 
 const TICK: Duration = Duration::from_millis(100);
@@ -82,6 +115,11 @@ struct Manager<M> {
     was_read: bool,
     was_opened: bool,
     refusals: u8,
+    checks: Vec<Check>,
+    /// Counts them.
+    asked: u32,
+    /// Why the connection service ended at its last start.
+    cant_start: Option<String>,
 }
 
 impl<M: Mac> Manager<M> {
@@ -91,6 +129,7 @@ impl<M: Mac> Manager<M> {
                 if self.service.replace((link, to)).is_some() {
                     self.happens(Event::ServiceGone);
                 }
+                self.cant_start = None;
                 info!("the connection service is there");
             }
             Heard::Agent(link, uid, to) => {
@@ -111,6 +150,12 @@ impl<M: Mac> Manager<M> {
             Heard::AgentSays(link, message) => {
                 if let Some((uid, _)) = self.agents.get(&link) {
                     let uid = *uid;
+                    if let FromAgent::Checked { ask, screen, input } = message {
+                        if let Some(check) = self.checks.iter_mut().find(|check| check.ask == ask) {
+                            check.agents.insert(uid, Some(Permissions { screen, input }));
+                        }
+                        return;
+                    }
                     self.happens(Event::Agent { uid, message });
                 }
             }
@@ -123,6 +168,12 @@ impl<M: Mac> Manager<M> {
                 }
             }
             Heard::Turns(event) => self.happens(event),
+            Heard::Check(to) => self.check(to),
+            Heard::Looked(ask, accounts, system) => {
+                if let Some(check) = self.checks.iter_mut().find(|check| check.ask == ask) {
+                    check.looked = Some((accounts.map_err(|error| format!("{error:#}")), system));
+                }
+            }
             Heard::Card(_, number) if number != self.cards => {}
             Heard::Card(Ok(card), _) => {
                 (self.was_read, self.was_opened, self.refusals) = (false, false, 0);
@@ -135,7 +186,63 @@ impl<M: Mac> Manager<M> {
         }
     }
 
+    fn check(&mut self, to: UnboundedSender<ToSettings>) {
+        self.asked += 1;
+        let ask = self.asked;
+        if let Some((_, service)) = &self.service {
+            let _ = service.send(ToService::Check { ask });
+        }
+        for (_, agent) in self.agents.values() {
+            let _ = agent.send(ToAgent::Check { ask });
+        }
+        self.checks.push(Check {
+            ask,
+            to,
+            end: Instant::now() + CHECK_TIME,
+            looked: None,
+            service: self.service.as_ref().map(|_| Service::Silent),
+            agents: self.agents.values().map(|(uid, _)| (*uid, None)).collect(),
+        });
+        let (mac, heard) = (Arc::clone(&self.mac), self.heard.clone());
+        tokio::task::spawn_blocking(move || {
+            let (accounts, system) = mac.look();
+            let _ = heard.send(Heard::Looked(ask, accounts, system));
+        });
+    }
+
+    /// Answers the checks that have everything, or have waited long enough.
+    fn end_checks(&mut self) {
+        let now = Instant::now();
+        let done = |check: &mut Check| check.is_complete() || now > check.end;
+        for check in self.checks.extract_if(.., done) {
+            let (accounts, system) =
+                check.looked.unwrap_or_else(|| (Err("macOS doesn't answer".to_owned()), System::default()));
+            let known = Known {
+                service: check.service,
+                cant_start: self.cant_start.clone(),
+                accounts,
+                system,
+                agents: check.agents,
+            };
+            let _ = check.to.send(ToSettings::Checked(check::findings(&known)));
+        }
+    }
+
     fn service_says(&mut self, message: FromService) {
+        match message {
+            FromService::CantStart { reason } => {
+                warn!(reason, "the connection service can't start");
+                self.cant_start = Some(reason);
+                return;
+            }
+            FromService::Checked { ask, domain } => {
+                if let Some(check) = self.checks.iter_mut().find(|check| check.ask == ask) {
+                    check.service = Some(Service::Says(domain));
+                }
+                return;
+            }
+            _ => {}
+        }
         if let FromService::Came { client, ref name, ref realm } = message {
             let (mac, heard, name, realm) = (Arc::clone(&self.mac), self.heard.clone(), name.clone(), realm.clone());
             tokio::task::spawn_blocking(move || {
@@ -257,7 +364,8 @@ fn listen(path: &std::path::Path) -> Result<UnixListener> {
 /// Runs the manager. Its sockets are at `places`, in a folder that only root may change.
 pub async fn run(mac: impl Mac, places: &Places) -> Result<()> {
     let mac = Arc::new(mac);
-    let (services, agents) = (listen(&places.service())?, listen(&places.agents())?);
+    let (services, agents, settings) =
+        (listen(&places.service())?, listen(&places.agents())?, listen(&places.settings())?);
     let (heard, mut hears) = unbounded_channel();
     let mut manager = Manager {
         turns: Turns::new(Shared(Arc::clone(&mac))),
@@ -270,6 +378,9 @@ pub async fn run(mac: impl Mac, places: &Places) -> Result<()> {
         was_read: false,
         was_opened: false,
         refusals: 0,
+        checks: Vec::new(),
+        asked: 0,
+        cant_start: None,
     };
     let mut ticks = tokio::time::interval(TICK);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -287,6 +398,26 @@ pub async fn run(mac: impl Mac, places: &Places) -> Result<()> {
                 ticked = ticked.wrapping_add(1);
                 manager.look_at_card();
                 manager.happens(Event::Tick);
+                manager.end_checks();
+            }
+            Ok((peer, _)) = settings.accept() => {
+                if !mac.may_check(&peer) {
+                    warn!(uid = ?peer.peer_cred().map(|peer| peer.uid()).ok(), "refused a check: not an administrator");
+                    continue;
+                }
+                let (heard, (to, out)) = (heard.clone(), unbounded_channel());
+                tokio::task::spawn_local(async move {
+                    let version = |hello: &FromSettings| match hello {
+                        FromSettings::Hello { version } => Some(*version),
+                        FromSettings::Check => None,
+                    };
+                    let hears = |message| {
+                        if message == FromSettings::Check {
+                            let _ = heard.send(Heard::Check(to.clone()));
+                        }
+                    };
+                    let _ = carry(peer, out, version, hears).await;
+                });
             }
             Ok((peer, _)) = services.accept() => {
                 if !mac.is_service(&peer) {

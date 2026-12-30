@@ -5,8 +5,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::check::{Domain, Finding};
+
 /// All sides have to have the same.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// Where the parts meet: sockets in a folder that only root can write to.
 #[derive(Clone, Debug)]
@@ -25,6 +27,11 @@ impl Places {
     /// The manager's, for the agents.
     pub fn agents(&self) -> PathBuf {
         self.0.join("agents.sock")
+    }
+
+    /// The manager's, for the settings window and `manager check`.
+    pub fn settings(&self) -> PathBuf {
+        self.0.join("settings.sock")
     }
 
     /// Belongs to the connection service's account.
@@ -97,6 +104,10 @@ pub enum Reason {
 pub enum FromService {
     /// The first message.
     Hello { version: u32 },
+    /// It ends right after this.
+    CantStart { reason: String },
+    /// The answer to a [`ToService::Check`].
+    Checked { ask: u32, domain: Domain },
     /// Somebody logged on with a Kerberos ticket. `client` is a new number each time.
     Came { client: u32, name: Vec<String>, realm: String },
     Chose { client: u32, choice: Choice },
@@ -111,6 +122,8 @@ pub enum ToService {
     /// Show the desktop of the agent that runs as `uid`. Its agent sends it only for this `permit`.
     Desktop { client: u32, uid: u32, permit: u32 },
     End { client: u32, reason: Reason },
+    /// Try what a logon needs of the domain. `ask` is new each time.
+    Check { ask: u32 },
 }
 
 /// From an agent to the manager.
@@ -122,6 +135,8 @@ pub enum FromAgent {
     State { locked: bool, on_screen: bool },
     /// No answer in time is a yes.
     Answer { ask: u32, yes: bool },
+    /// The answer to a [`ToAgent::Check`]: whether macOS lets it record the screen, and use the keyboard and the mouse.
+    Checked { ask: u32, screen: bool, input: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -137,6 +152,22 @@ pub enum ToAgent {
     StopAsking,
     /// Type the PIN of the card in the reader.
     TypePin { pin: Pin },
+    /// Say what macOS allows. `ask` is new each time.
+    Check { ask: u32 },
+}
+
+/// From the settings window to the manager.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum FromSettings {
+    /// The first message.
+    Hello { version: u32 },
+    /// Check the whole setup. It takes a moment.
+    Check,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ToSettings {
+    Checked(Vec<Finding>),
 }
 
 /// The PIN of a login card. It isn't in the log.

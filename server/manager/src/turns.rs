@@ -277,6 +277,8 @@ impl<F: Facts> Turns<F> {
         match message {
             // `Knows` follows on `Came`.
             FromService::Hello { .. } | FromService::Came { .. } => {}
+            // Not about who uses the Mac.
+            FromService::CantStart { .. } | FromService::Checked { .. } => {}
             FromService::Chose { client, choice } => self.chose(client, choice),
             FromService::NoPicture { client, permit } => {
                 if matches!(self.state, State::InUse { client: now, permit: of, .. } if (now, of) == (client, permit)) {
@@ -364,7 +366,7 @@ impl<F: Facts> Turns<F> {
 
     fn agent_says(&mut self, uid: u32, message: FromAgent) {
         match message {
-            FromAgent::Hello { .. } => {}
+            FromAgent::Hello { .. } | FromAgent::Checked { .. } => {}
             FromAgent::State { locked, on_screen } => {
                 info!(uid, locked, on_screen, "the state of a desktop");
                 self.agents.insert(uid, Agent { locked, on_screen });

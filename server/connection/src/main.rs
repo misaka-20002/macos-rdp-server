@@ -37,6 +37,7 @@ mod authenticator;
 mod camera;
 mod clipboard;
 mod devices;
+mod domain;
 mod drives;
 mod microphone;
 mod printers;
@@ -281,14 +282,20 @@ fn chain(error: &dyn std::error::Error) -> String {
 }
 
 /// Runs the service. Doesn't end.
-async fn run(clients: TcpListener, security: Security, places: Places, manager: u32, check: peers::Check) -> Result<()> {
+async fn run(clients: TcpListener, names: Vec<String>, security: Security, places: Places, manager: u32, check: peers::Check) -> Result<()> {
     let (events, received) = unbounded_channel();
     // The manager makes the folder.
     while !places.service_folder().is_dir() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     let agents = peers::listen(&places.desktops())?;
-    tokio::task::spawn_local(Hub::default().run(received));
+    let config = match &security {
+        Security::Kerberos(_, _, config) => Some(config.clone()),
+        #[cfg(test)]
+        Security::None(_) => None,
+    };
+    let checker = domain::Checker { port: clients.local_addr()?.port(), names, config };
+    tokio::task::spawn_local(Hub::new(checker).run(received));
     tokio::task::spawn_local(peers::agents(agents, check, events.clone()));
     tokio::task::spawn_local(peers::manager(places.service(), manager, events.clone()));
     let places = Arc::new(Semaphore::new(MOST_CLIENTS));
@@ -338,14 +345,25 @@ async fn main() -> Result<()> {
         .with_ansi(false)
         .with_writer(std::io::stderr)
         .init();
-    const ROOT: u32 = 0;
     let args = Args::parse();
+    let places = Places::new(&args.run);
+    let end = start(args).await;
+    if let Err(error) = &end {
+        peers::cant_start(&places.service(), ROOT, &format!("{error:#}")).await;
+    }
+    end
+}
+
+/// The manager's.
+const ROOT: u32 = 0;
+
+async fn start(args: Args) -> Result<()> {
     let config = kerberos::server_config(&args.keytab, &args.names, args.kdc.as_deref())?;
     let name = args.names.first().map_or("macos-rdp-server", String::as_str);
     let (tls, public_key) = tls::acceptor(&args.cert_dir, name)?;
     let check = check_agents(&args.agent_identifier)?;
     let clients = TcpListener::bind(args.listen).await.with_context(|| args.listen.to_string())?;
     info!(listen = %args.listen, "ready");
-    let service = run(clients, Security::Kerberos(tls, public_key, config), Places::new(&args.run), ROOT, check);
+    let service = run(clients, args.names, Security::Kerberos(tls, public_key, config), Places::new(&args.run), ROOT, check);
     tokio::task::LocalSet::new().run_until(service).await
 }

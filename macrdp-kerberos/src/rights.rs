@@ -113,8 +113,15 @@ impl Accounts for ThisMac {
     }
 }
 
+/// Whether the user looks after this Mac.
 #[cfg(target_os = "macos")]
-fn dscl(arguments: &[&str]) -> Result<String> {
+#[allow(dead_code)]
+pub fn is_administrator(uid: u32) -> bool {
+    uid == 0 || macos::is_member(uid, "admin").unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+pub fn dscl(arguments: &[&str]) -> Result<String> {
     let output = std::process::Command::new("/usr/bin/dscl").arg(".").args(arguments).output().context("running dscl")?;
     if !output.status.success() {
         bail!("dscl {}: {}", arguments[0], output.status);

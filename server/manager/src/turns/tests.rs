@@ -164,6 +164,7 @@ impl Mac {
     fn does(&mut self, order: Order) {
         self.log.push(order.clone());
         match order {
+            Order::Service(ToService::Check { .. }) => {}
             Order::Service(ToService::Page { client, page }) => self.shows(client, Shows::Page(page)),
             Order::Service(ToService::Desktop { client, uid, permit }) => {
                 self.shows(client, Shows::Desktop { uid, permit });
@@ -202,6 +203,7 @@ impl Mac {
     fn agent_does(&mut self, uid: u32, order: ToAgent) {
         let Some(permit) = self.agents.get_mut(&uid) else { return };
         match order {
+            ToAgent::Check { .. } => {}
             ToAgent::Permit { permit: new } => {
                 assert_eq!(self.screen.unwrap_or(LOGIN_WINDOW), uid, "a permit for a desktop that isn't on the screen");
                 *permit = Some(new);

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context as _, Result};
 use link::control::Places;
+use manager::check::{is_active, sleeps_after, Account, System};
 use manager::turns::{Facts, Person, Screen, LOGIN_WINDOW};
 use manager::{Card, Mac};
 use tokio::net::UnixStream;
@@ -14,7 +15,7 @@ use tracing::{info, warn};
 
 use crate::login_sessions::{has_desktop, is_left_over, Session};
 use crate::peer_signature::Provider;
-use crate::rights::{self, Users};
+use crate::rights::{self, Accounts as _, Users};
 use crate::{console, local_socket, login_card, Args};
 
 /// macOS keeps the user IDs below this for itself.
@@ -26,6 +27,8 @@ struct ThisMac {
     service_uid: u32,
     service: Provider,
     agent: Provider,
+    /// The installed app has the same identifier, and its drivers have it at the beginning of theirs.
+    app: String,
     agent_job: String,
     users: Option<PathBuf>,
 }
@@ -50,6 +53,7 @@ pub async fn run(args: Args) -> Result<()> {
         service_uid: args.service_uid,
         service: signed(&args.service_identifier)?,
         agent: signed(&args.agent_identifier)?,
+        app: args.agent_identifier,
         agent_job: args.agent_job,
         users: args.users,
     };
@@ -64,6 +68,12 @@ fn launchctl(arguments: &[&str]) -> bool {
             false
         }
     }
+}
+
+/// What a command prints, if it works.
+fn printed(program: &str, arguments: &[&str]) -> Option<String> {
+    let done = Command::new(program).args(arguments).output().ok()?;
+    done.status.success().then(|| String::from_utf8_lossy(&done.stdout).into_owned())
 }
 
 fn users(path: &Path) -> Result<Users> {
@@ -86,6 +96,32 @@ fn end_left_over(uid: u32) -> Result<()> {
         std::thread::sleep(Duration::from_millis(250));
     }
     Ok(())
+}
+
+impl ThisMac {
+    /// The accounts of people, with the domain accounts that open them.
+    fn accounts(&self) -> Result<Vec<Account>> {
+        let named = self.users.as_deref().map(users).transpose()?.unwrap_or_default();
+        let linked = rights::ThisMac.linked()?;
+        let mut accounts = Vec::new();
+        for line in rights::dscl(&["-list", "/Users", "UniqueID"])?.lines() {
+            let Some((account, uid)) = line.split_once(char::is_whitespace) else { continue };
+            let Ok(uid) = uid.trim().parse::<i64>() else { continue };
+            let Some(uid) = u32::try_from(uid).ok().filter(|uid| *uid >= FIRST_PERSON) else { continue };
+            // A name in the list counts more than the link of Platform SSO.
+            let links = linked.0.iter().filter(|(user, _)| !named.0.iter().any(|(other, _)| other.is(user)));
+            let users = named.0.iter().chain(links).filter(|(_, whose)| whose == account);
+            accounts.push(Account {
+                uid,
+                account: account.to_owned(),
+                users: users.map(|(user, _)| user.to_string()).collect(),
+                may_log_on: rights::ThisMac.may_log_on(account).unwrap_or(false),
+                has_card: login_card::exists(uid),
+                logged_in: has_desktop(uid),
+            });
+        }
+        Ok(accounts)
+    }
 }
 
 impl Facts for ThisMac {
@@ -129,6 +165,23 @@ impl Mac for ThisMac {
 
     async fn insert_card(&self, person: &Person) -> Result<Box<dyn Card + Send>> {
         Ok(Box::new(login_card::insert(&person.account, person.uid).await?))
+    }
+
+    fn may_check(&self, peer: &UnixStream) -> bool {
+        peer.peer_cred().is_ok_and(|peer| rights::is_administrator(peer.uid()))
+    }
+
+    fn look(&self) -> (Result<Vec<Account>>, System) {
+        let drivers = printed("/usr/bin/systemextensionsctl", &["list"]);
+        let driver = |name: &str| drivers.as_deref().map(|list| is_active(list, &format!("{}.{name}", self.app)));
+        let system = System {
+            file_vault: printed("/usr/bin/fdesetup", &["status"]).map(|text| text.contains("FileVault is On")),
+            sleeps_after: printed("/usr/bin/pmset", &["-g", "custom"]).and_then(|text| sleeps_after(&text)),
+            card_reader: Path::new("/usr/local/libexec/SmartCardServices/drivers/ifd-macrdp.bundle").exists(),
+            microphone: driver("microphone"),
+            camera: driver("camera"),
+        };
+        (self.accounts(), system)
     }
 
     fn start_agent(&self, uid: u32) {

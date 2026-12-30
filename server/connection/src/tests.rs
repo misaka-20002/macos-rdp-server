@@ -31,6 +31,7 @@ use link::control::Pin;
 use link::drive::{Drive, Work};
 use link::printer::Printer;
 use link::{FromAgent, ToAgent};
+use manager::check::{Account, System};
 use manager::turns::{Facts, Person, Screen, LOGIN_WINDOW};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -546,6 +547,20 @@ impl manager::Mac for FakeMac {
         self.0.lock().unwrap().card = Some((person.uid, false));
         Ok(Box::new(FakeCard(Arc::clone(&self.0))))
     }
+    fn may_check(&self, _: &UnixStream) -> bool {
+        true
+    }
+    fn look(&self) -> (Result<Vec<Account>>, System) {
+        let account = |uid| Account {
+            uid,
+            account: person(uid).account,
+            users: vec![person(uid).name],
+            may_log_on: true,
+            has_card: true,
+            logged_in: true,
+        };
+        (Ok(vec![account(ANN), account(BOB)]), System { card_reader: true, ..System::default() })
+    }
     fn start_agent(&self, _: u32) {}
     fn end_session(&self, _: u32) {}
 }
@@ -597,6 +612,9 @@ impl Desktop for FakeDesktop {
             mac.locked.insert(uid, true);
             mac.screen = LOGIN_WINDOW;
         });
+    }
+    fn allowed(&self) -> (bool, bool) {
+        (true, true)
     }
     fn ask(&self, _: &str, _: Arc<AtomicBool>, answer: Box<dyn FnOnce(bool) + Send>) {
         later(&self.mac, |_| answer(true));
@@ -772,7 +790,7 @@ async fn two_people_change_ten_times() -> Result<()> {
         tokio::task::spawn_local(manager_runs(FakeMac(Arc::clone(&mac)), folder.clone()));
         let agents = Arc::clone(&mac);
         let check: peers::Check = Box::new(move |_| agents.lock().unwrap().next[1].pop_front());
-        tokio::task::spawn_local(run(listener, Security::None(tls), Places::new(&folder), me, check));
+        tokio::task::spawn_local(run(listener, vec![], Security::None(tls), Places::new(&folder), me, check));
         while !places.agents().exists() || !places.desktops().exists() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -788,6 +806,10 @@ async fn two_people_change_ten_times() -> Result<()> {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }
+        // The service is there, and so are the agents.
+        let found = manager::check::ask(&places, me).await.unwrap();
+        assert_eq!(found.len(), 5, "{found:?}");
+        assert!(found.iter().all(|found| found.level == link::check::Level::Good), "{found:?}");
         let mut before = Someone::comes("ann", address);
         before.gets_to(ANN, &mac).await;
         for change in 1..=10 {

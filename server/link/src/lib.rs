@@ -4,6 +4,7 @@
 //!
 //! A message is two lengths, a JSON value, and bytes that belong to it, such as an encoded picture.
 
+pub mod check;
 pub mod clipboard;
 pub mod control;
 pub mod drive;

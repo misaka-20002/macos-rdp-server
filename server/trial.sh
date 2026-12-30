@@ -2,6 +2,7 @@
 # The main service on this Mac, beside the installed server and without changing it:
 #   trial.sh build                 builds and signs target/main-service
 #   sudo trial.sh on [--names a,b] [--kdc host] [--port 3393]
+#   trial.sh check                 says whether everything is in place, for administrators
 #   sudo trial.sh off              removes all of it but the logs
 # "on" installs what "build" made, for everyone on this Mac:
 #   - the hidden account _macrdp, which runs the connection service and can do nothing else;
@@ -202,11 +203,16 @@ on() {
     echo "The main service is on, on port $port. Logs: $LOGS"
 }
 
-usage() { sed -n '2,10s/^# //p' "$0" >&2; exit 2; }
+usage() { sed -n '2,11s/^# //p' "$0" >&2; exit 2; }
+
+check() {
+    [ -x "$D/manager" ] || { echo "The main service isn't installed." >&2; exit 1; }
+    "$D/manager" check "$RUN" "$@"
+}
 
 command="${1:-}"
 [ $# -eq 0 ] || shift
 case "$command" in
-    build | on | off) "$command" "$@" ;;
+    build | on | off | check) "$command" "$@" ;;
     *) usage ;;
 esac

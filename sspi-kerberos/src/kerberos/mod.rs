@@ -35,7 +35,7 @@ pub use self::server::{AuthenticatorsCache, ClientPrincipal, ServerProperties, a
 use super::channel_bindings::ChannelBindings;
 use crate::builders::ChangePassword;
 use crate::generator::{
-    GeneratorAcceptSecurityContext, GeneratorChangePassword, GeneratorInitSecurityContext, NetworkRequest,
+    Generator, GeneratorAcceptSecurityContext, GeneratorChangePassword, GeneratorInitSecurityContext, NetworkRequest,
     YieldPointLocal,
 };
 use crate::kerberos::client::KerberosClientState;
@@ -200,6 +200,25 @@ impl Kerberos {
             kdc_cache: HashMap::new(),
             discovered_kdcs: None,
         })
+    }
+
+    /// Requests a ticket for the server's own account from the KDC, as a user-to-user logon does, without a client. It
+    /// tells whether the KDC can be reached and takes the key.
+    ///
+    /// Returns how far the KDC's clock is ahead, or zero if the KDC took this one's time.
+    pub fn request_own_ticket(&mut self) -> Generator<'_, NetworkRequest, Result<Vec<u8>>, Result<Duration>> {
+        Generator::new(move |mut yield_point| async move {
+            let credentials = self.server.as_ref().and_then(|server| server.user.clone()).ok_or_else(|| {
+                Error::new(ErrorKind::NoCredentials, "the Kerberos server has no credentials of its own")
+            })?;
+            server::as_exchange::request_own_tgt(self, &credentials, &mut yield_point).await?;
+            Ok(self.clock_offset)
+        })
+    }
+
+    /// The realm of the server or client, once it is known.
+    pub fn realm(&self) -> Option<&str> {
+        self.realm.as_deref()
     }
 
     pub(crate) fn with_discovered_kdcs(mut self, realm: String, urls: Vec<Url>) -> Self {
