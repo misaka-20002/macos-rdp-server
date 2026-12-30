@@ -106,10 +106,7 @@ final class OneWindow: NSObject, NSApplicationDelegate {
     }
 
     private func make(_ kind: NSWindow.Type = NSWindow.self) -> NSWindow {
-        let controller = NSHostingController(rootView: view)
-        // A view inside can say the title.
-        controller.sceneBridgingOptions = [.title, .toolbars]
-        let window = kind.init(contentViewController: controller)
+        let window = kind.init(contentViewController: NSHostingController(rootView: view))
         window.title = title
         window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         window.setContentSize(size)

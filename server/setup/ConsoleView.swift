@@ -50,7 +50,6 @@ struct ConsoleView: View {
             Form { content }
                 .formStyle(.grouped)
                 .disabled(service.busy != nil)
-                .navigationTitle((page ?? .status).name)
                 .safeAreaInset(edge: .bottom) { progress }
                 .toolbar {
                     Button { Task { await service.check() } } label: { Label(L("重新检查", "Check Again"), systemImage: "arrow.clockwise") }
