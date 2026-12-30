@@ -17,7 +17,7 @@ use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
 use ironrdp_server::{
     ConnectionHandler, ConnectionInfo, DesktopSize, DisplayContext, KeyboardEvent, MouseEvent, RdpServer,
-    RdpServerDisplay, RdpServerDisplayUpdates, RdpServerInputHandler, ServerError, ServerErrorExt as _, ServerEvent, ServerResult,
+    RdpServerDisplay, RdpServerDisplayUpdates, RdpServerInputHandler, ServerAutoReconnect, ServerError, ServerErrorExt as _, ServerEvent, ServerResult,
 };
 use link::control::Places;
 use sspi::credssp::KerberosAuthorizer;
@@ -230,6 +230,15 @@ fn auth(config: KerberosServerConfig, who: &Who) -> KerberosAuth {
     KerberosAuth { config, authorizer }
 }
 
+/// With this, a client comes back by itself when its connection breaks. It stays away when it was told why it has to leave.
+/// It logs on again like any other: each client has a server of its own, which knows no cookie of another one, so this
+/// opens nothing to whoever has it.
+fn cookie(client: u32) -> Option<ServerAutoReconnect> {
+    let mut random_bits = [0; 16];
+    getrandom::getrandom(&mut random_bits).inspect_err(|error| warn!(%error, "no random numbers")).ok()?;
+    Some(ServerAutoReconnect { logon_id: client, random_bits })
+}
+
 /// The RDP server of one client.
 fn server(address: SocketAddr, security: Security, who: &Who, ready: Arc<Notify>, way: &Arc<udp::Way>, events: &ToHub) -> RdpServer {
     let window = Arc::new(Mutex::new(monitors::one((1024, 768))));
@@ -265,6 +274,7 @@ fn server(address: SocketAddr, security: Security, who: &Who, ready: Arc<Notify>
         .with_connection_handler(Some(Box::new(watch)))
         .with_honor_client_desktop_size(Some(LARGEST))
         .with_honor_client_monitor_layout(true)
+        .with_auto_reconnect_cookie(cookie(events.client))
         .build();
     server.enable_autodetect();
     match passwords {

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use ironrdp_dvc::{encode_dvc_messages, DvcEncode, DvcMessage};
 use ironrdp_egfx::pdu::{Avc420Region, CapabilitiesAdvertisePdu, CapabilitySet};
-use ironrdp_egfx::server::{GraphicsPipelineHandler, GraphicsPipelineServer, MixedTilePayload};
+use ironrdp_egfx::server::{GraphicsPipelineHandler, GraphicsPipelineServer, MixedTilePayload, QoeMetrics};
 use ironrdp_graphics::zgfx::{compress_and_wrap_egfx, CompressionMode, Compressor, Decompressor};
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 use ironrdp_pdu::{Encode, EncodeResult, WriteCursor};
@@ -30,6 +30,8 @@ use crate::ToHub;
 
 /// What a client says as its queue depth if it won't confirm more pictures.
 const NO_MORE_CONFIRMATIONS: u32 = 0xFFFF_FFFF;
+/// After so many pictures that took it no time at all, it may be showing nothing.
+const NOT_SHOWN: u32 = 24;
 
 /// Makes the graphics channel of each connection.
 pub struct Factory {
@@ -49,12 +51,12 @@ impl ServerEventSender for Factory {
 
 impl GfxServerFactory for Factory {
     fn build_gfx_handler(&self, _ctx: GfxContext) -> Box<dyn GraphicsPipelineHandler> {
-        Box::new(Handler { events: self.events.clone(), way: Arc::clone(&self.way), graphics: None })
+        Box::new(Handler { events: self.events.clone(), way: Arc::clone(&self.way), graphics: None, not_shown: Some(0) })
     }
 
     fn build_server_with_handle(&self, _ctx: GfxContext) -> Option<(GfxDvcBridge, GfxServerHandle)> {
         let graphics = Arc::new(Mutex::new(None));
-        let handler = Handler { events: self.events.clone(), way: Arc::clone(&self.way), graphics: Some(Arc::clone(&graphics)) };
+        let handler = Handler { events: self.events.clone(), way: Arc::clone(&self.way), graphics: Some(Arc::clone(&graphics)), not_shown: Some(0) };
         let server = Arc::new(Mutex::new(GraphicsPipelineServer::new(Box::new(handler))));
         *graphics.lock().unwrap_or_else(PoisonError::into_inner) = Some(Graphics {
             // Weak, because the handler is a part of the server.
@@ -78,6 +80,8 @@ struct Handler {
     way: Arc<Way>,
     /// Until the client is ready.
     graphics: Option<Arc<Mutex<Option<Graphics>>>>,
+    /// How many pictures took the client no time, until one does.
+    not_shown: Option<u32>,
 }
 
 impl GraphicsPipelineHandler for Handler {
@@ -96,6 +100,20 @@ impl GraphicsPipelineHandler for Handler {
         let silent = queue_depth == NO_MORE_CONFIRMATIONS;
         self.way.seen(frame_id, silent);
         self.events.send(FromClient::Seen { number: frame_id, silent });
+    }
+
+    /// Only for the log: an mstsc that connects again from the same window can take all pictures and stay black.
+    fn on_qoe_metrics(&mut self, metrics: QoeMetrics) {
+        let Some(not_shown) = &mut self.not_shown else { return };
+        if metrics.time_diff_dr > 0 {
+            info!(pictures_before = *not_shown, "the client shows the pictures");
+            self.not_shown = None;
+            return;
+        }
+        *not_shown += 1;
+        if *not_shown == NOT_SHOWN {
+            warn!("the client may show nothing: no picture took it any time");
+        }
     }
 
     /// An H.264 picture that is left out breaks all that follow; [`link::IN_FLIGHT`] limits them before they are made.

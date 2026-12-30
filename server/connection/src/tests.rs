@@ -52,13 +52,15 @@ fn width(uid: u32) -> u16 {
     1600 + if uid == LOGIN_WINDOW { 0 } else { (uid - 500) as u16 * 16 }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 enum How {
     Plain,
     /// Also one on the left of the main one.
     TwoMonitors,
     /// It takes pictures over UDP, until nothing gets through any more.
     Udp,
+    /// Its last connection broke.
+    ComesBack(ServerAutoReconnect),
 }
 
 /// How many messages get through.
@@ -72,6 +74,8 @@ enum Shown {
     Picture,
     /// Whose desktop this part without loss came from.
     Sharp(u8),
+    /// It can come back with this when its connection breaks.
+    MayComeBack(ServerAutoReconnect),
     OverUdp,
     /// Whose desktop it was pasted or came from.
     Pasted(u8),
@@ -243,7 +247,7 @@ impl rustls::client::danger::ServerCertVerifier for AnyCertificate {
     }
 }
 
-fn config(name: &str, how: How) -> Config {
+fn config(name: &str, how: &How) -> Config {
     use ironrdp_pdu::gcc::{ClientMonitorData, ConnectionType, KeyboardType, Monitor, MonitorFlags, MultiTransportFlags, RdpVersion};
     use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
     use ironrdp_pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
@@ -274,7 +278,7 @@ fn config(name: &str, how: How) -> Config {
         audio_playback_mode: Some(ironrdp_connector::AudioPlaybackMode::Client),
         compression_type: None,
         pointer_software_rendering: false,
-        multitransport_flags: (how == How::Udp)
+        multitransport_flags: (*how == How::Udp)
             .then_some(MultiTransportFlags::TRANSPORT_TYPE_UDP_FECR | MultiTransportFlags::SOFT_SYNC_TCP_TO_UDP),
         performance_flags: PerformanceFlags::default(),
         desktop_scale_factor: 0,
@@ -283,7 +287,7 @@ fn config(name: &str, how: How) -> Config {
         timezone_info: TimezoneInfo::default(),
         alternate_shell: String::new(),
         work_dir: String::new(),
-        monitor_layout: (how == How::TwoMonitors).then(|| {
+        monitor_layout: (*how == How::TwoMonitors).then(|| {
             let (width, height) = (i32::from(PAGE.0), i32::from(PAGE.1));
             let left = Monitor { left: -640, top: 0, right: -1, bottom: 479, flags: MonitorFlags::empty() };
             let main = Monitor { left: 0, top: 0, right: width - 1, bottom: height - 1, flags: MonitorFlags::PRIMARY };
@@ -403,18 +407,21 @@ async fn client(
     let channel = CliprdrClient::new(Box::new(clip::Forward(move |message, bytes| {
         let _ = to.send((message, bytes));
     })));
-    let (pasted, over_udp) = (shown.clone(), shown.clone());
+    let (pasted, over_udp, cookies) = (shown.clone(), shown.clone(), shown.clone());
     let drive = Rdpdr::new(Box::new(Holds(shown.clone(), name.into(), Vec::new())), name.into())
         .with_drives(Some(vec![(7, name.into())]))
         .with_redirected_printer(RdpdrPrinter::new(8, name.into(), "Microsoft Print to PDF".into()));
     let gfx = GraphicsPipelineClient::new(Box::new(Watches(shown)), Some(Box::new(Gray)));
     let channels = DrdynvcClient::new();
     let channels = if name == BLIND { channels } else { channels.with_dynamic_channel(gfx) };
-    let mut connector = ClientConnector::new(config(name, how), (Ipv4Addr::LOCALHOST, 0).into())
+    let mut connector = ClientConnector::new(config(name, &how), (Ipv4Addr::LOCALHOST, 0).into())
         .with_static_channel(channels.with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new()))).with_dynamic_channel(Microphone(false)).with_dynamic_channel(Key(name.into())))
         .with_static_channel(channel)
         .with_static_channel(sound)
         .with_static_channel(drive);
+    if let How::ComesBack(cookie) = how {
+        connector = connector.with_auto_reconnect_cookie(cookie);
+    }
     let stream = TcpStream::connect(address).await?;
     NAMES.lock().unwrap().push((stream.local_addr()?, name.to_owned()));
     let mut framed = TokioFramed::new(stream);
@@ -516,6 +523,7 @@ async fn client(
             match output {
                 ActiveStageOutput::ResponseFrame(frame) => framed.write_all(&frame).await?,
                 ActiveStageOutput::DeactivateAll => anyhow::bail!("the server deactivated the client"),
+                ActiveStageOutput::AutoReconnectCookie(cookie) => drop(cookies.send(Shown::MayComeBack(cookie))),
                 ActiveStageOutput::Terminate(reason) => anyhow::bail!("the session ended: {reason:?}"),
                 _ => {}
             }
@@ -778,6 +786,7 @@ impl Desktop for FakeDesktop {
 /// Someone who connects.
 struct Someone {
     pages: u32,
+    cookie: Option<ServerAutoReconnect>,
     shown: UnboundedReceiver<Shown>,
     keys: UnboundedSender<FastPathInputEvent>,
     client: tokio::task::JoinHandle<Result<()>>,
@@ -790,7 +799,7 @@ impl Someone {
 
     fn comes_with(name: &'static str, how: How, address: SocketAddr) -> Self {
         let ((to, shown), (keys, pressed)) = (unbounded_channel(), unbounded_channel());
-        Self { pages: 0, shown, keys, client: tokio::task::spawn_local(client(name, how, address, to, pressed)) }
+        Self { pages: 0, cookie: None, shown, keys, client: tokio::task::spawn_local(client(name, how, address, to, pressed)) }
     }
 
     /// Presses Return on every page until the desktop is there, with its clipboard, sound, drive, printer, microphone and authenticator. Nobody else's may show
@@ -807,6 +816,7 @@ impl Someone {
                         assert_eq!(mac.lock().unwrap().open(), HashSet::from([uid]));
                         there = true;
                     }
+                    Some(Shown::MayComeBack(cookie)) => self.cookie = Some(cookie),
                     Some(Shown::Pasted(from)) => {
                         assert_eq!(u32::from(from) + 500, uid);
                         pasted = true;
@@ -848,7 +858,7 @@ impl Someone {
                 Shown::Pasted(from) | Shown::Heard(from) | Shown::Sharp(from) => assert_eq!(u32::from(from) + 500, uid),
                 Shown::Folder(from) => assert_eq!(from, format!("\\{uid}")),
                 Shown::Printed(job) => assert_eq!(job, uid.to_le_bytes().repeat(50_000)),
-                Shown::Surface(..) | Shown::Picture | Shown::OverUdp => {}
+                Shown::Surface(..) | Shown::Picture | Shown::MayComeBack(_) | Shown::OverUdp => {}
             }
         }
         let end = self.client.await.unwrap().unwrap_err().to_string();
@@ -931,6 +941,29 @@ async fn two_people_change_ten_times() -> Result<()> {
         }
         // The last one closes the window.
         before.client.abort();
+        all_leave(mac).await;
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_client_comes_back_when_its_connection_breaks() -> Result<()> {
+    with_the_service("back", async |mac, address| {
+        let mut before = Someone::comes("ann", address);
+        before.gets_to(ANN, mac).await;
+        let cookie = before.cookie.take().expect("it doesn't know how to come back");
+        // The service finds out later.
+        let mut now = Someone::comes_with("ann", How::ComesBack(cookie.clone()), address);
+        now.gets_to(ANN, mac).await;
+        assert_eq!(now.pages, 0);
+        assert!(now.cookie.take().is_some_and(|next| next != cookie));
+        now.client.abort();
+        before.client.abort();
+        all_leave(mac).await;
+        // It says nothing about who comes with it.
+        let mut other = Someone::comes_with("bob", How::ComesBack(cookie), address);
+        other.gets_to(BOB, mac).await;
+        other.client.abort();
         all_leave(mac).await;
     })
     .await

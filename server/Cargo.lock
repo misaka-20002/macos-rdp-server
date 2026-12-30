@@ -535,6 +535,7 @@ dependencies = [
  "core-foundation 0.10.1",
  "core-graphics",
  "foreign-types",
+ "getrandom 0.2.17",
  "ironrdp",
  "ironrdp-acceptor",
  "ironrdp-cliprdr",
