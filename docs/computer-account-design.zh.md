@@ -1,6 +1,6 @@
 # 计算机账户方案
 
-状态：方案。第 0 步的试验程序（`server/connection/examples/computer_account.rs`）写好了，在 Samba 的测试域里全部通过；在真实的 Windows 域里通过后才继续。确定后再译成英文。
+状态：方案。第 0 步的试验程序（`server/connection/examples/computer_account.rs`）在 Samba 的测试域和真实的 Windows 域里都全部通过：登录、马上换两次密码、“用户对用户”登录。其余还没有写。确定后再译成英文。
 
 目标：不再需要在 AD 里手工建服务账户、运行 `ktpass`、传 keytab。Mac 在 AD 里是一台普通的计算机，和 Windows 主机一样；密钥只在 Mac 上，自己定期更换。
 
@@ -116,7 +116,6 @@ Linux 上的 Samba（`net ads join`）、[adcli](https://gitlab.freedesktop.org/
 
 | 问题 | 不行的话 |
 |---|---|
-| 前两步和“用户对用户”登录在 Windows 的域控制器上是不是一样（Samba 上可以） | 按它的回答修 |
 | 真的 mstsc 能不能连（试验里是账户自己登录自己的服务） | 这是 Windows 主机的做法，应该可以；不行就停在这里 |
 | 名字相同但 SPN 从旧服务账户移过来时，客户端缓存的旧票据怎么办 | 说明里写上重新登录 Windows，或运行 `klist purge` |
 
