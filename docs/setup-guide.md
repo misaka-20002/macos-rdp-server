@@ -97,7 +97,8 @@ First the part "Service":
 | Names for clients | `mac.example.com`. Separate several names with commas |
 | Port | `3389` |
 | Domain controller | Usually nothing: DNS finds it. Otherwise the name of one |
-| Keyboard | Turn these on to have Ctrl+C and Ctrl+V act as ⌘C and ⌘V, and for shortcuts such as Win+E. They count for everyone |
+| Keyboard | Turn these on to have Ctrl+C and Ctrl+V act as ⌘C and ⌘V, and for shortcuts such as Win+E. "More keys and the wheel" also has Alt+Tab and a reversed wheel. They count for everyone |
+| Disconnect when idle for, Longest connection | No limit at first. There is a warning a minute before, and programs keep running afterwards |
 
 Then the part "Computer account":
 
@@ -148,13 +149,7 @@ Under "Let someone connect" in the setup window, choose the Mac account `ann`, e
 
 macOS wants the Mac's password to unlock a desktop: a domain account isn't enough. A login card is a smart card in software that does this step for its person.
 
-First install the reader, once for each Mac:
-
-```bash
-macrdp-kerberos/packaging/install-ifd-handler.sh --no-usb
-```
-
-Then click "Make Card…" next to the account under "Check" in the setup window. A PIN shows at the bottom of the window. Type it when macOS asks for a PIN, which it only does on the desktop that is on the Mac's screen.
+Click "Make Card…" next to the account under "Check" in the setup window. A PIN shows at the bottom of the window. Type it when macOS asks for a PIN, which it only does on the desktop that is on the Mac's screen. The first time, this also installs the reader.
 
 The keys of the cards are in a folder that only root can read. Whoever can read them can log in to these Mac accounts.
 
@@ -214,19 +209,9 @@ sudo openssl x509 -noout -fingerprint -sha256 -in "/Library/Application Support/
 - **If another person uses the Mac**, a page says so, and you can ask them for it. They have 30 seconds, and no answer is a yes. Their programs go on running.
 - **To update**, quit the setup window, run `git pull`, build again as in 3.2, open the setup window from the build folder as in step 4 and click "Update…". Everyone is disconnected. The port, names, computer account, certificate and list of people stay. Somebody has to get to a desktop within 10 minutes of the update, or the version and settings from before come back by themselves; see `/Library/Logs/macrdp-main-service/update.log`.
 - **Restarting the Mac:** with FileVault on, someone has to type a password at the Mac itself before anyone can connect again. Don't restart it when nobody is there, and mind automatic updates.
-- **To stop someone from connecting**, take a standard account out of the group for remote users:
+- **To stop someone from connecting**, click "Remove…" next to the account under "Check" in the setup window. Its login card goes too; the Mac account and its files stay. It counts from the next connection. To disconnect someone who is connected right now, also click "Apply…". There is no such button while only one person can connect.
 
-  ```bash
-  sudo dseditgroup -o edit -d ann -t user macrdp_remote_users
-  ```
-
-  Administrators have the right without the group. Delete their line in the list, or with Platform SSO turn off the account or make it a standard one.
-
-  ```bash
-  sudo nano "/Library/Application Support/macrdp-main-service/users"
-  ```
-
-  Both count from the next connection. To disconnect someone who is connected right now, click "Apply…" in the setup window.
+  An administrator whom Platform SSO links to a domain account can connect without the list: turn the account off, or make it a standard one.
 
 ## 9. When something doesn't work
 

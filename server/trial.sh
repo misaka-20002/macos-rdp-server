@@ -15,6 +15,17 @@ ID=io.github.misaka-20002.macos-rdp-server
 PARTS=../macrdp-kerberos/packaging-kerberos
 MANAGER=$ID.manager CONNECTION=$ID.connection
 
+# Builds the reader of the login cards as the bundle $1, signed as $2.
+reader() {
+    local version
+    version="$(sed -n 's/^version = "\(.*\)"/\1/p' ../macrdp-kerberos/Cargo.toml | head -n 1)"
+    cargo build --release --locked --manifest-path ../macrdp-kerberos/ifd-handler/Cargo.toml
+    mkdir -p "$1/Contents/MacOS"
+    cp ../macrdp-kerberos/ifd-handler/target/release/libifd_macrdp.dylib "$1/Contents/MacOS/"
+    sed -e "s/__VERSION__/$version/g" -e "s/__BUNDLE_ID__/$ID.reader/g" ../macrdp-kerberos/packaging/ifd-Info.plist > "$1/Contents/Info.plist"
+    codesign --force --options runtime -s "$2" "$1"
+}
+
 build() {
     local identity team app="$OUT/Session Agent.app" app_id
     # macOS gives it the permissions for Screen Recording and Accessibility.
@@ -65,6 +76,7 @@ PLIST
     cp service.sh "$OUT/"
     ditto "$app" "$setup/Contents/Resources/service/Session Agent.app"
     cp "$OUT/manager" "$OUT/connection" service.sh domain.sh "$setup/Contents/Resources/service/"
+    reader "$setup/Contents/Resources/service/ifd-macrdp.bundle" "$identity"
     entitled=()
     if [ -n "$stub" ]; then
         mkdir -p "$setup/Contents/PlugIns" "$setup/Contents/Library/SystemExtensions"

@@ -57,6 +57,7 @@ mod peers;
 mod pointer;
 mod sound;
 mod speed;
+mod limits;
 mod stage;
 #[cfg(test)]
 mod tests;
@@ -88,6 +89,12 @@ struct Args {
     /// Also offers UDP, on the same port, for the pictures.
     #[arg(long)]
     udp: bool,
+    /// Disconnects a client that does nothing for so many minutes. 0 is never.
+    #[arg(long, default_value_t = 0)]
+    idle_minutes: u32,
+    /// Disconnects every client after so many minutes. 0 is never.
+    #[arg(long, default_value_t = 0)]
+    session_minutes: u32,
     /// Where the certificate is kept.
     #[arg(long)]
     cert_dir: PathBuf,
@@ -317,6 +324,7 @@ fn chain(error: &dyn std::error::Error) -> String {
 async fn run(
     clients: TcpListener,
     udp: Option<Udp>,
+    limits: limits::Limits,
     names: Vec<String>,
     security: Security,
     places: Places,
@@ -336,7 +344,7 @@ async fn run(
         Security::None(_) => None,
     };
     let checker = domain::Checker { port: clients.local_addr()?.port(), names, domain };
-    tokio::task::spawn_local(Hub::new(checker).run(received));
+    tokio::task::spawn_local(Hub::new(checker, limits).run(received));
     tokio::task::spawn_local(peers::agents(agents, check, events.clone()));
     tokio::task::spawn_local(peers::manager(places.service(), manager, events.clone()));
     let places = Arc::new(Semaphore::new(MOST_CLIENTS));
@@ -452,6 +460,8 @@ async fn start(args: Args) -> Result<()> {
     let local = tokio::task::LocalSet::new();
     local.spawn_local(computer.run(to_clients, to_check));
     let security = Security::Kerberos(tls, public_key, Domain { config, computer: state });
-    let service = run(clients, udp, names, security, Places::new(&args.run), ROOT, check);
+    let minutes = |minutes: u32| (minutes > 0).then(|| Duration::from_secs(u64::from(minutes) * 60));
+    let limits = limits::Limits { idle: minutes(args.idle_minutes), session: minutes(args.session_minutes) };
+    let service = run(clients, udp, limits, names, security, Places::new(&args.run), ROOT, check);
     local.run_until(service).await
 }

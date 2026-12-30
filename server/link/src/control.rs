@@ -70,12 +70,15 @@ pub enum Page {
     Confirm { prompt: u32, what: String },
     /// The login card answers it. The desktop stays behind this page too.
     Confirming { prompt: u32 },
+    /// The connection ends in a minute, because nobody does anything or because its time is up. The connection service
+    /// shows it by itself.
+    Ends { idle: bool },
 }
 
 impl Page {
     /// Whether the desktop goes on behind it.
     pub fn is_over_desktop(&self) -> bool {
-        matches!(self, Self::Confirm { .. } | Self::Confirming { .. })
+        matches!(self, Self::Confirm { .. } | Self::Confirming { .. } | Self::Ends { .. })
     }
 }
 

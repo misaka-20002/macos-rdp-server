@@ -135,6 +135,22 @@ pub fn words(page: Option<&Page>) -> Words {
             l("请稍候，桌面马上回来。", "Please wait, the desktop comes back in a moment."),
             vec![(l("显示桌面", "Show Desktop"), Choice::Myself(*prompt))],
         ),
+        Page::Ends { idle: true } => words(
+            l("您还在吗？", "Are you still there?"),
+            l(
+                "很久没有操作了，1 分钟后会断开连接。按任意键或动一下鼠标就继续。断开后，您的程序会继续运行。",
+                "Nothing has happened for a while, so you are disconnected in a minute. Press a key or move the mouse to go on. Your programs keep running after that.",
+            ),
+            vec![(l("继续", "Go On"), Choice::Cancel)],
+        ),
+        Page::Ends { idle: false } => words(
+            l("连接时间快到了", "Your time is almost up"),
+            l(
+                "1 分钟后会断开连接。断开后，您的程序会继续运行，也可以马上再连接。",
+                "You are disconnected in a minute. Your programs keep running after that, and you can connect again at once.",
+            ),
+            vec![(l("知道了", "OK"), Choice::Cancel)],
+        ),
         Page::Failed(trouble) => {
             let message = match trouble {
                 Trouble::CantAsk { name } => l(
@@ -293,6 +309,8 @@ mod tests {
             Page::NoRight { user: name() },
             Page::Confirm { prompt: 1, what: "“Installer” is trying to install new software. Enter your password to allow this.".into() },
             Page::Confirming { prompt: 1 },
+            Page::Ends { idle: true },
+            Page::Ends { idle: false },
         ];
         pages.extend(trouble.map(Page::Failed));
         pages.into_iter().map(Some).chain([None]).collect()

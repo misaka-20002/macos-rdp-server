@@ -1,10 +1,13 @@
 #!/bin/bash
 # Installs the main service on this Mac, and changes who may use it. For the setup window, and for the Terminal:
-#   sudo service.sh on --from <folder> [--computer file] [--names a,b] [--kdc host] [--port 3389] [--udp on|off] [--confirm on|off] [--keys a,b]
+#   sudo service.sh on --from <folder> [--computer file] [--names a,b] [--kdc host] [--port 3389]
+#                   [--udp on|off] [--confirm on|off] [--idle 0] [--longest 0] [--keys a,b]
 #                                      installs or updates; what isn't given stays as it was. "keys" are options of the
 #                                      agent for the keyboard and the mouse, without their "--". With "udp", which
 #                                      is off at first, pictures can go over UDP, on the same port. With "confirm", off
-#                                      at first too, an administrator answers macOS with a yes instead of a password
+#                                      at first too, an administrator answers macOS with a yes instead of a password.
+#                                      "idle" and "longest" are minutes after which a client is disconnected that does
+#                                      nothing, or at all; 0 is never
 #   sudo service.sh join <file>        makes a computer account of the domain this Mac's, and disconnects nobody. The
 #                                      file, which "--computer" takes too, has what domain.sh or the administrator
 #                                      chose, as JSON: name (mac.example.com), realm, account (without the $) and
@@ -12,10 +15,13 @@
 #   sudo service.sh add <Mac account> [user@REALM]    may log on from now on, as that domain user
 #   sudo service.sh allow <Mac account>               the same without naming the domain user
 #   sudo service.sh pair <Mac account>                makes its login card, so that nobody types the Mac's password
+#   sudo service.sh reader                            installs the reader of the login cards, as "pair" does if need be
+#   sudo service.sh forget <Mac account>              takes all of that back. Administrators whom Platform SSO links to
+#                                                     a domain user can still log on
 #   sudo service.sh back                              what was there before the last update, while that isn't proven
 #   sudo service.sh awake                             keeps the Mac from going to sleep
 #   service.sh check [--json]                         says what works, for administrators
-#   sudo service.sh off                               removes all of it but the logs
+#   sudo service.sh off                               removes all of it but the logs, and login cards with their reader
 # "on" installs, for everyone on this Mac:
 #   - the hidden account _macrdp, which runs the connection service and can do nothing else;
 #   - the password of the Mac's computer account, which only that account (and root) can read;
@@ -35,6 +41,12 @@ BEFORE="$D/before"
 ACCOUNT=_macrdp
 # As in macrdp-kerberos/src/rights.rs.
 GROUP=macrdp_remote_users
+# As in macrdp-kerberos/src/login_card/mod.rs. Nothing here reads what is in it.
+CARDS='/Library/Application Support/macOS RDP Server/login-cards'
+# macOS takes readers only from there. It keeps its reader service running while the second file exists. The first line of
+# that is the one of macrdp-kerberos/packaging/install-ifd-handler.sh.
+READER=/usr/local/libexec/SmartCardServices/drivers/ifd-macrdp.bundle READERS=/etc/reader.conf
+READER_MARK='# Written by install-ifd-handler.sh of macrdp'
 
 root() { [ "$(id -u)" = 0 ] || { echo "run this with sudo" >&2; exit 1; }; }
 
@@ -249,10 +261,11 @@ join() {
 
 on() {
     root
-    local port=3389 udp=off confirm=off names='' kdc='' keys='' computer='' from='' setup options=() uid file name value app_id
+    local port=3389 udp=off confirm=off idle=0 longest=0 names='' kdc='' keys='' computer='' from='' setup options=() uid file name value app_id
     # What was chosen before. Only root can write there.
     while IFS='=' read -r name value; do
-        case "$name" in port) port="$value" ;; names) names="$value" ;; kdc) kdc="$value" ;; udp) udp="$value" ;; confirm) confirm="$value" ;; esac
+        case "$name" in port) port="$value" ;; names) names="$value" ;; kdc) kdc="$value" ;; udp) udp="$value" ;; confirm) confirm="$value" ;;
+            idle) idle="$value" ;; longest) longest="$value" ;; esac
     done < <(cat "$D/settings" 2> /dev/null || true)
     keys="$({ plutil -extract ProgramArguments json -o - "/Library/LaunchAgents/$AGENT.plist" 2> /dev/null || true; } |
         tr ',' '\n' | sed -n 's/^"--\([a-z-]*\)".*/\1/p' | paste -sd, -)"
@@ -265,13 +278,15 @@ on() {
             --port) port="$2" ;;
             --udp) udp="$2" ;;
             --confirm) confirm="$2" ;;
+            --idle) idle="$2" ;;
+            --longest) longest="$2" ;;
             --keys) keys="$2" ;;
             *) usage ;;
         esac
         shift 2
     done
     [ $# -eq 0 ] && [ -n "$from" ] || usage
-    [[ "$port" =~ ^[0-9]{1,5}$ && "$names$kdc" =~ ^[A-Za-z0-9.,:_/-]*$ && "$keys" =~ ^[a-z,-]*$ && "$udp,$confirm" =~ ^(on|off),(on|off)$ ]] || { echo "not a port, a name or a switch" >&2; exit 1; }
+    [[ "$port" =~ ^[0-9]{1,5}$ && "$names$kdc" =~ ^[A-Za-z0-9.,:_/-]*$ && "$keys" =~ ^[a-z,-]*$ && "$udp,$confirm" =~ ^(on|off),(on|off)$ && "$idle,$longest" =~ ^[0-9]{1,5},[0-9]{1,5}$ ]] || { echo "not a port, a name or a switch" >&2; exit 1; }
     [ -n "$computer" ] || [ -f "$D/private/computer" ] || { echo "this Mac has no computer account" >&2; exit 1; }
 
     # Everyone may read the programs, and only root may change them. They are checked where nobody else can.
@@ -295,6 +310,10 @@ on() {
     ours "$D/new" "$app_id"
     # Before anything stops.
     [ -z "$computer" ] || join_with "$D/new/connection" "$computer" "$kdc"
+
+    # From the window, whose signature covers it.
+    rm -rf "$D/ifd-macrdp.bundle"
+    ditto "$D/new/macOS RDP Setup.app/Contents/Resources/service/ifd-macrdp.bundle" "$D/ifd-macrdp.bundle"
 
     # Not when it installs itself.
     if [ "$setup" -ef "$SETUP" ]; then rm -rf "$D/new/macOS RDP Setup.app"; else
@@ -320,11 +339,12 @@ on() {
     [ -d "$D/private" ] || mkdir -m 700 "$D/private"
     chown "$uid:$uid" "$D/private"
     [ -f "$D/users" ] || (umask 077; : > "$D/users")
-    printf 'port=%s\nnames=%s\nkdc=%s\nudp=%s\nconfirm=%s\n' "$port" "$names" "$kdc" "$udp" "$confirm" > "$D/settings"
+    printf 'port=%s\nnames=%s\nkdc=%s\nudp=%s\nconfirm=%s\nidle=%s\nlongest=%s\n' "$port" "$names" "$kdc" "$udp" "$confirm" "$idle" "$longest" > "$D/settings"
     chmod 644 "$D/settings" "$D/team"
     [ -z "$names" ] || options+=(--names "$names")
     [ -z "$kdc" ] || options+=(--kdc "$kdc")
     [ "$udp" = off ] || options+=(--udp)
+    options+=(--idle-minutes "$idle" --session-minutes "$longest")
 
     for person in 0 $(people); do agent_log "$person"; done
     # launchd opens it as the job's account, which can't make files there.
@@ -379,7 +399,37 @@ add() {
 pair() {
     root
     person "${1:-}"
+    [ -d "$READER" ] && [ -f "$READERS" ] || reader
     "$D/manager" card pair "$1"
+}
+
+reader() {
+    root
+    [ -d "$D/ifd-macrdp.bundle" ] || { echo "install the main service again: it has no reader" >&2; exit 1; }
+    [ ! -e "$READERS" ] || [ "$(head -n 1 "$READERS")" = "$READER_MARK" ] ||
+        { echo "$READERS is there already and isn't ours; add the reader to it by hand" >&2; exit 1; }
+    mkdir -p "${READER%/*}"
+    rm -rf "$READER"
+    ditto "$D/ifd-macrdp.bundle" "$READER"
+    chown -R root:wheel "$READER"
+    printf '%s\n' "$READER_MARK" 'FRIENDLYNAME "macrdp"' 'DEVICENAME /dev/null' "LIBPATH $READER" 'CHANNELID 1' > "$READERS.new"
+    chown root:wheel "$READERS.new"
+    chmod 644 "$READERS.new"
+    mv -f "$READERS.new" "$READERS"
+    # It keeps a reader that it has loaded, and ends in no other way. launchd starts it again.
+    launchctl kill SIGKILL system/com.apple.ifdreader 2> /dev/null || true
+}
+
+forget() {
+    root
+    local account="${1:-}" uid list
+    person "$account"
+    uid="$(id -u "$account")"
+    list="$(awk -F= -v account="$account" '{ whose = $2; gsub(/[ \t]/, "", whose) } /^[ \t]*#/ || tolower(whose) != tolower(account)' "$D/users")"
+    (umask 077; printf '%s\n' "$list" > "$D/users.new")
+    mv -f "$D/users.new" "$D/users"
+    ! dseditgroup -o checkmember -m "$account" "$GROUP" > /dev/null 2>&1 || dseditgroup -o edit -d "$account" -t user "$GROUP"
+    [ ! -e "$CARDS/$uid" ] || "$D/manager" card unpair "$account"
 }
 
 awake() {
@@ -392,13 +442,13 @@ check() {
     "$D/manager" check "$RUN" "$@"
 }
 
-usage() { sed -n '2,16s/^# //p' "$0" >&2; exit 2; }
+usage() { sed -n '2,24s/^# //p' "$0" >&2; exit 2; }
 
 main() {
     local command="${1:-}"
     [ $# -eq 0 ] || shift
     case "$command" in
-        on | off | join | add | pair | back | watch | awake | check) "$command" "$@" ;;
+        on | off | join | add | pair | reader | forget | back | watch | awake | check) "$command" "$@" ;;
         allow) add "${1:-}" ;;
         *) usage ;;
     esac

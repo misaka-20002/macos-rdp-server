@@ -5,6 +5,8 @@ struct SetupView: View {
     @State private var account = ""
     @State private var user = ""
     @State private var asksToRemove = false
+    /// The account that is to be forgotten.
+    @State private var forgets: String?
 
     var body: some View {
         Form {
@@ -27,7 +29,16 @@ struct SetupView: View {
             Text(L("所有人都会断开。用户名单、证书和计算机账户的密码也会删除，日志会留下。",
                    "Everyone is disconnected. The list of users, the certificate and the password of the computer account go too; the logs stay."))
         }
+        .confirmationDialog(L("不再允许 \(forgets ?? "") 连接？", "Stop \(forgets ?? "") from connecting?"), isPresented: asksToForget,
+                            presenting: forgets) { person in
+            Button(L("不再允许", "Remove"), role: .destructive) { Task { await service.forget(person) } }
+        } message: { _ in
+            Text(L("它的登录卡也会删除。Mac 账户和文件都不动。现在已经连着的不会断开。",
+                   "Its login card goes too. The Mac account and its files stay. If it is connected right now, it stays so until it leaves."))
+        }
     }
+
+    private var asksToForget: Binding<Bool> { Binding(get: { forgets != nil }, set: { if !$0 { forgets = nil } }) }
 
     private var checks: some View {
         Section {
@@ -41,6 +52,9 @@ struct SetupView: View {
                         }
                     }
                     Spacer()
+                    if let person = finding.person, service.others(than: person) {
+                        Button(L("不再允许…", "Remove…")) { forgets = person }
+                    }
                     if !finding.fix.isEmpty {
                         Button(finding.fix.first == "pair" ? L("制作登录卡…", "Make Card…") : L("修复…", "Fix…")) {
                             Task { await service.fix(finding) }
@@ -80,11 +94,8 @@ struct SetupView: View {
                 Text(L("macOS 要管理员密码时，远程的人看到“允许 / 不允许”，由登录卡代替密码。只对有登录卡的管理员有效。",
                        "When macOS wants an administrator's password, the person who is connected sees Allow and Don't Allow, and the login card stands in for the password. Only for administrators with a login card."))
             }
-            key("map-ctrl-to-cmd", L("Ctrl 组合键当作 ⌘ 用", "Ctrl shortcuts act as ⌘"),
-                L("例如 Ctrl+C、Ctrl+V。终端里除外。", "Such as Ctrl+C and Ctrl+V, except in terminals."))
-            key("windows-shortcuts", L("Windows 快捷键", "Windows shortcuts"),
-                L("Win 聚焦搜索，Win+E 访达，Win+Shift+S 截图，Win+空格 换输入法，Ctrl+Alt+L 锁屏。",
-                  "Win: Spotlight. Win+E: Finder. Win+Shift+S: screenshot. Win+Space: input source. Ctrl+Alt+L: lock."))
+            keys
+            limits
             HStack {
                 if service.state != .missing {
                     Button(L("移除…", "Remove…"), role: .destructive) { asksToRemove = true }
@@ -100,11 +111,42 @@ struct SetupView: View {
         }
     }
 
+    @ViewBuilder private var keys: some View {
+        key("map-ctrl-to-cmd", L("Ctrl 组合键当作 ⌘ 用", "Ctrl shortcuts act as ⌘"),
+            L("例如 Ctrl+C、Ctrl+V。终端里除外。", "Such as Ctrl+C and Ctrl+V, except in terminals."))
+        key("windows-shortcuts", L("Windows 快捷键", "Windows shortcuts"),
+            L("Win 聚焦搜索，Win+E 访达，Win+Shift+S 截图，Win+空格 换输入法，Ctrl+Alt+L 锁屏。",
+              "Win: Spotlight. Win+E: Finder. Win+Shift+S: screenshot. Win+Space: input source. Ctrl+Alt+L: lock."))
+        DisclosureGroup(L("更多按键和滚轮", "More keys and the wheel")) {
+            key("alt-tab-switch", L("Alt+Tab 切换应用", "Alt+Tab switches apps"), L("和 ⌘Tab 一样。", "Like ⌘Tab."))
+            key("alt-backtick-switch", L("Alt+` 切换窗口", "Alt+` switches windows"), L("和 ⌘` 一样。", "Like ⌘`."))
+            key("unminimize-on-switch", L("切换时还原最小化的窗口", "Switching restores minimized windows"), L("和 Windows 一样。", "As on Windows."))
+            key("alt-space-spotlight", L("Alt+空格 打开聚焦搜索", "Alt+Space opens Spotlight"), L("和 ⌘空格 一样。", "Like ⌘Space."))
+            key("alt-q-quit", L("Alt+Q 退出应用", "Alt+Q quits the app"), L("和 ⌘Q 一样。", "Like ⌘Q."))
+            key("reverse-scroll", L("反转滚轮方向", "Reverse the wheel"), L("滚轮的方向和 Windows 相反时打开。", "If the wheel turns the wrong way for you."))
+        }
+    }
+
+    @ViewBuilder private var limits: some View {
+        minutes($service.idle, L("空闲多久后断开", "Disconnect when idle for"))
+        minutes($service.longest, L("每次最多连接", "Longest connection"))
+    }
+
     private func key(_ option: String, _ what: String, _ more: String) -> some View {
         Toggle(isOn: Binding(get: { service.keys.contains(option) },
                              set: { if $0 { service.keys.insert(option) } else { service.keys.remove(option) } })) {
             Text(what)
             Text(more)
+        }
+    }
+
+    /// Also what service.sh was told in the Terminal.
+    private func minutes(_ value: Binding<Int>, _ what: String) -> some View {
+        Picker(what, selection: value) {
+            Text(L("不限", "No limit")).tag(0)
+            ForEach(Set([15, 30, 60, 120, 240, 480, value.wrappedValue]).subtracting([0]).sorted(), id: \.self) { minutes in
+                Text(minutes % 60 == 0 ? L("\(minutes / 60) 小时", "\(minutes / 60) h") : L("\(minutes) 分钟", "\(minutes) min")).tag(minutes)
+            }
         }
     }
 

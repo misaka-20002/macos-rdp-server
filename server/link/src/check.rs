@@ -31,6 +31,9 @@ pub struct Finding {
     pub more: Option<Text>,
     /// What `service.sh` puts it right with, or nothing.
     pub fix: Vec<String>,
+    /// The Mac account that this says can connect, if it is one.
+    #[serde(default)]
+    pub person: Option<String>,
 }
 
 /// What the connection service knows about itself and its domain.

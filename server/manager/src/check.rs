@@ -63,17 +63,22 @@ pub enum Service {
 }
 
 fn finding(level: Level, what: Text) -> Finding {
-    Finding { level, what, more: None, fix: Vec::new() }
+    Finding { level, what, more: None, fix: Vec::new(), person: None }
 }
 
 fn more(level: Level, what: Text, more: Text) -> Finding {
     Finding { more: Some(more), ..finding(level, what) }
 }
 
-/// The arguments for service.sh. An account whose name could mean something else in a shell gets none.
-fn fix(what: &str, account: &str) -> Vec<String> {
+/// None for an account whose name could mean something else in a shell.
+fn safe(account: &str) -> Option<String> {
     let plain = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
-    if account.chars().all(plain) { vec![what.to_owned(), account.to_owned()] } else { Vec::new() }
+    account.chars().all(plain).then(|| account.to_owned())
+}
+
+/// The arguments for service.sh, if there can be any.
+fn fix(what: &str, account: &str) -> Vec<String> {
+    safe(account).map_or_else(Vec::new, |account| vec![what.to_owned(), account])
 }
 
 /// What to show if the manager itself can't be asked.
@@ -227,11 +232,12 @@ fn people(known: &Known, found: &mut Vec<Finding>) {
                     ),
                 )
             },
-            (false, true, true) => finding(
-                Level::Good,
-                l(format!("{account}（{users}）可以连接"), format!("{account} ({users}) can connect")),
-            ),
+            (false, true, true) => Finding {
+                person: safe(account),
+                ..finding(Level::Good, l(format!("{account}（{users}）可以连接"), format!("{account} ({users}) can connect")))
+            },
             (false, true, false) => Finding {
+                person: safe(account),
                 fix: fix("pair", account),
                 ..more(
                     Level::Note,
@@ -248,11 +254,14 @@ fn people(known: &Known, found: &mut Vec<Finding>) {
         found.push(finding(Level::Bad, l("现在没有人可以连接", "Nobody can connect")));
     }
     if accounts.iter().any(|person| person.has_card) && !known.system.card_reader {
-        found.push(more(
-            Level::Bad,
-            l("登录卡的读卡器没有安装", "The reader of the login cards isn't installed"),
-            l("没有它，每个人都要输入 Mac 密码。", "Without it, everyone has to type the Mac's password."),
-        ));
+        found.push(Finding {
+            fix: vec!["reader".to_owned()],
+            ..more(
+                Level::Bad,
+                l("登录卡的读卡器没有安装", "The reader of the login cards isn't installed"),
+                l("没有它，每个人都要输入 Mac 密码。", "Without it, everyone has to type the Mac's password."),
+            )
+        });
     }
 }
 

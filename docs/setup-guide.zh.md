@@ -97,7 +97,8 @@ open "server/target/main-service/macOS RDP Setup.app"
 | 客户端用的名字 | `mac.example.com`。几个名字用逗号隔开 |
 | 端口 | `3389` |
 | 域控制器 | 平时留空，会通过 DNS 自动查找。找不到时填一台域控制器的名字 |
-| 键盘 | 想让 Ctrl+C、Ctrl+V 当作 ⌘C、⌘V 用，或使用 Win+E 等快捷键，就打开。对所有人生效 |
+| 键盘 | 想让 Ctrl+C、Ctrl+V 当作 ⌘C、⌘V 用，或使用 Win+E 等快捷键，就打开。“更多按键和滚轮”里还有 Alt+Tab 和反转滚轮。对所有人生效 |
+| 空闲多久后断开、每次最多连接 | 默认不限。到时间前 1 分钟会提醒；断开后程序继续运行 |
 
 再填“计算机账户”一栏：
 
@@ -148,13 +149,7 @@ sudo sysadminctl -addUser ann -fullName "Ann" -UID 510 -password -
 
 macOS 解锁桌面时要 Mac 密码，光有域账户不够。登录卡是一张软件做的智能卡，替每个人完成这一步。
 
-先装读卡器，每台 Mac 一次：
-
-```bash
-macrdp-kerberos/packaging/install-ifd-handler.sh --no-usb
-```
-
-再在设置窗口的“检查”里，点那个账户旁边的“制作登录卡…”。窗口下方会显示一个 PIN，macOS 弹出窗口要 PIN 时输入它。这个窗口只出现在 Mac 屏幕正在显示的桌面上。
+在设置窗口的“检查”里，点那个账户旁边的“制作登录卡…”。窗口下方会显示一个 PIN，macOS 弹出窗口要 PIN 时输入它。第一次还会装上读卡器。这个窗口只出现在 Mac 屏幕正在显示的桌面上。
 
 登录卡的密钥存在只有 root 能读的文件夹里。能读到它的人就能登录这些 Mac 账户。
 
@@ -214,19 +209,9 @@ sudo openssl x509 -noout -fingerprint -sha256 -in "/Library/Application Support/
 - **别人在用**：会看到一页说明，可以请对方让出。对方有 30 秒，不回答就算同意。对方的程序继续运行。
 - **更新**：先退出设置窗口，运行 `git pull`，按 3.2 重新编译，再像第 4 步那样打开编译出来的设置窗口，点“更新…”。所有人会断开；端口、名字、计算机账户、证书和名单都会保留。更新后要在 10 分钟内有人连进桌面，不然会自动换回原来的版本和设置；记录在 `/Library/Logs/macrdp-main-service/update.log`。
 - **重启 Mac**：文件保险箱打开时，重启后要有人在 Mac 跟前输入一次密码，之后才能远程连接。人不在时不要重启，也留意自动更新。
-- **不再让某人连接**：普通账户移出远程用户组：
+- **不再让某人连接**：在设置窗口的“检查”里，点那个账户旁边的“不再允许…”。它的登录卡也会删除，Mac 账户和文件都不动。从下一次连接起生效；要让正在连接的人立刻断开，再点一次“应用设置…”。只剩一个人能连接时没有这个按钮。
 
-  ```bash
-  sudo dseditgroup -o edit -d ann -t user macrdp_remote_users
-  ```
-
-  管理员不靠这个组就有权限。要从名单里删掉那一行；用 Platform SSO 对应的，要停用账户或取消它的管理员身份。
-
-  ```bash
-  sudo nano "/Library/Application Support/macrdp-main-service/users"
-  ```
-
-  两种做法都从下一次连接起生效。要让正在连接的人立刻断开，在设置窗口点一次“应用设置…”。
+  用 Platform SSO 对应的管理员不靠名单也能连接：要停用账户，或取消它的管理员身份。
 
 ## 9. 出问题时
 

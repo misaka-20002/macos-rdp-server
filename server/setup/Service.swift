@@ -18,6 +18,8 @@ struct Finding: Decodable, Identifiable {
     let more: Text?
     /// The arguments of service.sh that put it right.
     let fix: [String]
+    /// The Mac account that this says can connect, if it is one. Older services don't say it.
+    var person: String?
     var id: String { what.en }
 }
 
@@ -88,6 +90,9 @@ final class Service: ObservableObject {
     @Published var port = "3389"
     @Published var udp = false
     @Published var confirm = false
+    /// Minutes, or 0 for never.
+    @Published var idle = 0
+    @Published var longest = 0
     /// Options of the agent for the keyboard, without their "--".
     @Published var keys: Set<String> = []
     @Published private(set) var accounts: [String] = []
@@ -121,6 +126,8 @@ final class Service: ObservableObject {
         port = settings["port"] ?? port
         udp = settings["udp"] == "on"
         confirm = settings["confirm"] == "on"
+        idle = settings["idle"].flatMap(Int.init) ?? 0
+        longest = settings["longest"].flatMap(Int.init) ?? 0
         let job = NSDictionary(contentsOfFile: "/Library/LaunchAgents/io.github.misaka-20002.macos-rdp-server.agent.plist")
         let options = job?["ProgramArguments"] as? [String] ?? []
         keys = Set(options.filter { $0.hasPrefix("--") }.map { String($0.dropFirst(2)) })
@@ -219,6 +226,7 @@ final class Service: ObservableObject {
     func install() async {
         var arguments = ["on", "--from", programs, "--port", port.trimmed, "--names", names.trimmed, "--kdc", kdc.trimmed,
                          "--udp", udp ? "on" : "off", "--confirm", confirm ? "on" : "off",
+                         "--idle", String(idle), "--longest", String(longest),
                          "--keys", keys.sorted().joined(separator: ",")]
         // One that is installed joins without it, and nobody is disconnected.
         let account = state == .missing ? accountFile() : nil
@@ -331,6 +339,18 @@ final class Service: ObservableObject {
     func add(_ account: String, _ user: String) async {
         _ = await does(L("正在添加…", "Adding…"), Self.folder, ["add", account, user.trimmed])
         await check()
+    }
+
+    /// The others who can connect. Without any, nobody could set this right from afar.
+    func others(than account: String) -> Bool { findings.contains { $0.person != nil && $0.person != account } }
+
+    func forget(_ account: String) async {
+        let done = await does(L("正在移除…", "Removing…"), Self.folder, ["forget", account])
+        await check()
+        if done, findings.contains(where: { $0.person == account }) {
+            trouble = L("\(account) 是管理员，而且 Platform SSO 把它连到了域账户，所以还能连接。要阻止，就停用这个账户，或取消它的管理员身份。",
+                        "\(account) is an administrator whom Platform SSO links to a domain account, and can still connect. To prevent that, turn the account off, or make it a standard one.")
+        }
     }
 
     func fix(_ finding: Finding) async {

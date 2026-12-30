@@ -18,6 +18,7 @@ use tracing::{info, warn};
 use crate::devices::{self, Agent, Devices};
 use crate::domain::Checker;
 use crate::graphics::Graphics;
+use crate::limits::{Limit, Limits, Step, Time};
 use crate::monitor_layout::Layout;
 use crate::stage::{Shows, Stage};
 
@@ -77,6 +78,7 @@ struct Client {
     view: Option<View>,
     /// Since when it can be told to leave. Before that, the server would forget it.
     in_session: Option<Instant>,
+    time: Time,
     /// It was told.
     ended: bool,
     end: ErrorInfoDisconnectHandle,
@@ -99,6 +101,7 @@ impl Client {
 
 pub struct Hub {
     checker: Checker,
+    limits: Limits,
     clients: HashMap<u32, Client>,
     agents: HashMap<u32, Agent>,
     manager: Option<UnboundedSender<(FromService, Vec<u8>)>>,
@@ -115,8 +118,8 @@ fn code(reason: Reason) -> ErrorInfo {
 }
 
 impl Hub {
-    pub fn new(checker: Checker) -> Self {
-        Self { checker, clients: HashMap::new(), agents: HashMap::new(), manager: None, shows: Shows::default() }
+    pub fn new(checker: Checker, limits: Limits) -> Self {
+        Self { checker, limits, clients: HashMap::new(), agents: HashMap::new(), manager: None, shows: Shows::default() }
     }
 
     pub async fn run(mut self, mut events: UnboundedReceiver<Event>) {
@@ -148,6 +151,18 @@ impl Hub {
             if blind && client.in_session.is_some_and(|since| since.elapsed() > GRAPHICS_TIME) {
                 warn!(client = *id, "the client can't show pictures, and has to leave");
                 client.leave(ErrorInfo::RdpSpecificCode(RdpSpecificCode::GraphicsSubsystemFailed));
+            }
+            let step = client.in_session.filter(|_| !client.ended).and_then(|_| client.time.look(&self.limits));
+            match (step, &client.view, &mut client.stage) {
+                (Some(Step::End(limit)), ..) => {
+                    info!(client = *id, ?limit, "the client's time is up");
+                    client.leave(ErrorInfo::ProtocolIndependentCode(match limit {
+                        Limit::Idle => ProtocolIndependentCode::IdleTimeout,
+                        Limit::Session => ProtocolIndependentCode::LogonTimeout,
+                    }));
+                }
+                (Some(Step::Warn(page)), Some(View::Desktop { .. }), Some(stage)) => stage.show_page(Some(page)),
+                _ => {}
             }
             let late = client.stage.as_mut().and_then(Stage::tick);
             if let (Some(permit), Some(manager)) = (late, &self.manager) {
@@ -281,6 +296,7 @@ impl Hub {
                 waits: None,
                 view: None,
                 in_session: None,
+                time: Time::new(),
                 ended: false,
                 end,
                 keyboard: Keyboard::default(),
@@ -291,6 +307,10 @@ impl Hub {
             return;
         }
         let Some(client) = self.clients.get_mut(&id) else { return };
+        if matches!(event, FromClient::Key(_) | FromClient::Mouse(_) | FromClient::Touch(_)) && client.time.input() {
+            // What was pressed was for the warning.
+            return self.shows(id);
+        }
         let chosen: Option<Choice> = match event {
             FromClient::LoggedOn(go_on) => {
                 // Without the manager it sees at once that something is wrong.
