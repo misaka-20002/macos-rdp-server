@@ -7,7 +7,7 @@
 #                                      is off at first, pictures can go over UDP, on the same port. With "confirm", off
 #                                      at first too, an administrator answers macOS with a yes instead of a password.
 #                                      "idle" and "longest" are minutes after which a client is disconnected that does
-#                                      nothing, or at all; 0 is never
+#                                      nothing, or at all: 5 or more, or 0 for never
 #   sudo service.sh join <file>        makes a computer account of the domain this Mac's, and disconnects nobody. The
 #                                      file, which "--computer" takes too, has what domain.sh or the administrator
 #                                      chose, as JSON: name (mac.example.com), realm, account (without the $) and
@@ -262,6 +262,8 @@ join() {
 on() {
     root
     local port=3389 udp=off confirm=off idle=0 longest=0 names='' kdc='' keys='' computer='' from='' setup options=() uid file name value app_id
+    # The client is warned 2 minutes before.
+    local minutes='^(0|[5-9]|[1-9][0-9]{1,4})$'
     # What was chosen before. Only root can write there.
     while IFS='=' read -r name value; do
         case "$name" in port) port="$value" ;; names) names="$value" ;; kdc) kdc="$value" ;; udp) udp="$value" ;; confirm) confirm="$value" ;;
@@ -286,7 +288,7 @@ on() {
         shift 2
     done
     [ $# -eq 0 ] && [ -n "$from" ] || usage
-    [[ "$port" =~ ^[0-9]{1,5}$ && "$names$kdc" =~ ^[A-Za-z0-9.,:_/-]*$ && "$keys" =~ ^[a-z,-]*$ && "$udp,$confirm" =~ ^(on|off),(on|off)$ && "$idle,$longest" =~ ^[0-9]{1,5},[0-9]{1,5}$ ]] || { echo "not a port, a name or a switch" >&2; exit 1; }
+    [[ "$port" =~ ^[0-9]{1,5}$ && "$names$kdc" =~ ^[A-Za-z0-9.,:_/-]*$ && "$keys" =~ ^[a-z,-]*$ && "$udp,$confirm" =~ ^(on|off),(on|off)$ && "$idle" =~ $minutes && "$longest" =~ $minutes ]] || { echo "not a port, a name or a switch" >&2; exit 1; }
     [ -n "$computer" ] || [ -f "$D/private/computer" ] || { echo "this Mac has no computer account" >&2; exit 1; }
 
     # Everyone may read the programs, and only root may change them. They are checked where nobody else can.

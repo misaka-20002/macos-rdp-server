@@ -6,7 +6,8 @@ use std::time::Duration;
 use link::control::Page;
 use tokio::time::Instant;
 
-const WARNS: Duration = Duration::from_secs(60);
+/// As a Windows host does.
+const WARNS: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Limit {
@@ -81,9 +82,9 @@ mod tests {
     async fn who_does_nothing_is_warned_and_then_leaves() {
         let limits = Limits { idle: Some(MINUTE * 10), session: None };
         let mut time = Time::new();
-        advance(MINUTE * 8).await;
+        advance(MINUTE * 7).await;
         assert_eq!((time.look(&limits), time.input()), (None, false));
-        advance(MINUTE * 9).await;
+        advance(MINUTE * 8).await;
         assert_eq!(time.look(&limits), Some(Step::Warn(Page::Ends { idle: true })));
         assert_eq!(time.look(&limits), None);
         assert!(time.input());
@@ -98,11 +99,11 @@ mod tests {
     async fn the_session_ends_whatever_the_person_does() {
         let limits = Limits { idle: None, session: Some(MINUTE * 60) };
         let mut time = Time::new();
-        advance(MINUTE * 59).await;
+        advance(MINUTE * 58).await;
         assert_eq!(time.look(&limits), Some(Step::Warn(Page::Ends { idle: false })));
         assert!(time.input());
         assert_eq!(time.look(&limits), None);
-        advance(MINUTE).await;
+        advance(MINUTE * 2).await;
         assert_eq!(time.look(&limits), Some(Step::End(Limit::Session)));
         assert_eq!(Time::new().look(&Limits::default()), None);
     }

@@ -70,7 +70,7 @@ pub enum Page {
     Confirm { prompt: u32, what: String },
     /// The login card answers it. The desktop stays behind this page too.
     Confirming { prompt: u32 },
-    /// The connection ends in a minute, because nobody does anything or because its time is up. The connection service
+    /// The connection ends in 2 minutes, because nobody does anything or because its time is up. The connection service
     /// shows it by itself.
     Ends { idle: bool },
 }

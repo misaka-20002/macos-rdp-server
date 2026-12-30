@@ -98,7 +98,7 @@ First the part "Service":
 | Port | `3389` |
 | Domain controller | Usually nothing: DNS finds it. Otherwise the name of one |
 | Keyboard | Turn these on to have Ctrl+C and Ctrl+V act as ⌘C and ⌘V, and for shortcuts such as Win+E. "More keys and the wheel" also has Alt+Tab and a reversed wheel. They count for everyone |
-| Disconnect when idle for, Longest connection | No limit at first. There is a warning a minute before, and programs keep running afterwards |
+| Disconnect when idle for, Longest connection | No limit at first. There is a warning 2 minutes before, and programs keep running afterwards |
 
 Then the part "Computer account":
 
