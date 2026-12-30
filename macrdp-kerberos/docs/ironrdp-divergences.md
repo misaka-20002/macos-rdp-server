@@ -214,7 +214,8 @@ says otherwise.
 - **(19)** Upstream's new camera server (`ironrdp-rdpecam`, #2445) is not used: it keeps one
   SampleRequest in flight (ours keeps 4, or the stream stalls) and does not prefer H.264. Each device's
   sample sink is built when its channel is created, as before. `CameraServerMessage` and
-  `ServerEvent::Camera` are gone. Samples are logged once a minute (clintcan/IronRDP#14).
+  `ServerEvent::Camera` are gone. With `RdCameraDevices` the embedder opens a device's channel itself, so
+  that the camera is on only while its pictures are wanted. Samples are logged once a minute (clintcan/IronRDP#14).
 - **(20)** Retired at fc998f1c: see "Retired at fc998f1c" below.
 - **(25)** Protocol version 1, and it opens the mic by itself from `process()`. Upstream's
   `RdpeaiServer` (version 2, opened by an event from the embedder) is not used. Stereo is offered

@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 /// Both sides have to have the same.
-pub const VERSION: u32 = 13;
+pub const VERSION: u32 = 14;
 
 /// A check of a Mac with many accounts has a long answer.
 const MAX_VALUE: usize = 1024 * 1024;
@@ -74,6 +74,13 @@ pub struct Monitor {
     pub height: u16,
 }
 
+/// What of the client's can see or hear the person there. It is on only while an app on the Mac uses it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Recorder {
+    Camera,
+    Microphone,
+}
+
 /// From the connection service to an agent.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ToAgent {
@@ -105,6 +112,9 @@ pub enum ToAgent {
     Sound,
     /// For as long as the desktop is shown.
     Clipboard(clipboard::Message),
+    /// The client may have one of these. Say with [`FromAgent::InUse`] when an app starts or stops using the Mac's, for as
+    /// long as the desktop is shown.
+    Watch(Recorder),
     /// From the client's microphone: 16 bits at 44.1 kHz.
     Microphone { stereo: bool },
     /// A picture of the client's camera, in H.264 (Annex B).
@@ -146,6 +156,8 @@ pub enum FromAgent {
     UseXps { permit: u32, printer: u32 },
     /// The job comes with this. `ask` is as for a [`FromAgent::Work`].
     Print { permit: u32, ask: u32, printer: u32 },
+    /// The answer to a [`ToAgent::Watch`], each time that it changes. At first it isn't used.
+    InUse { permit: u32, recorder: Recorder, used: bool },
     /// The request comes with this, as MS-RDPEWA has it. `ask` is new each time.
     Authenticate { permit: u32, ask: u32 },
     /// Nothing more is wanted of that request.

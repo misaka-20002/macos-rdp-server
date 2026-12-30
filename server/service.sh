@@ -200,7 +200,7 @@ account() {
     echo "$uid"
 }
 
-# job <file> <label> <program> [argument ...]
+# job <file> <label> <program> [argument ...], with $app_id
 job() {
     local file="$1" label="$2"
     shift 2
@@ -212,6 +212,9 @@ job() {
     plutil -insert KeepAlive -bool true "$file"
     # Otherwise macOS takes it for a background job, whose timers run late (docs/macos-gotchas.md).
     plutil -insert ProcessType -string Interactive "$file"
+    # In System Settings it goes by the name of "macOS RDP". Without this, macOS shows the name on the signing certificate,
+    # which can be that of a person.
+    plutil -insert AssociatedBundleIdentifiers -json "[\"$app_id\"]" "$file"
     chown root:wheel "$file"
     chmod 644 "$file"
 }

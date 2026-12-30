@@ -15,7 +15,8 @@ clipboard (with files), sound, the client's drives, printers, microphone, camera
 | `setup` | The two apps. **macOS RDP Admin Console** is for all of the Mac: installs and updates, shows the check with a button for what it can put right, joins the domain (`domain.sh`), lets people in. `service.sh` does the work. **macOS RDP** is for each person: their shortcuts and wheel, and what macOS allows. It has the App ID of the agent, so macOS shows the capture and the permissions under its name, and both have the same preferences (`agent/src/choices.rs`). The drivers are in it |
 | `clip` | Between the clipboard messages of `link` and IronRDP's clipboard channel, for the service and the agent |
 
-Clipboard, sound, drives, printers, microphone, camera and authenticator belong to the desktop that the client sees (`connection/src/devices.rs`). While it sees a page, the
+Clipboard, sound, drives, printers, microphone, camera and authenticator belong to the desktop that the client sees (`connection/src/devices.rs`). The client's
+microphone and camera are on only while an app on the Mac uses the Mac's (`agent/src/recorders.rs`). While it sees a page, the
 client's clipboard holds nothing of the Mac. The login window has none of them. The sound comes from the
 "Remote Audio" speaker, or else is captured from macOS. One of them failing leaves the rest as it was.
 

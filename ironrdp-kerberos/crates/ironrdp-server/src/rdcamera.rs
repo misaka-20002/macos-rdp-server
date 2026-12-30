@@ -154,6 +154,15 @@ pub struct RdCameraServer {
     negotiated_version: u8,
     /// (macrdp 19) The factory's `build_sample_sink`, set by [`RdCameraChannelFactory`].
     sink_source: Option<SampleSinkSource>,
+    /// Opens the device channels in place of this processor.
+    devices: Option<Box<dyn RdCameraDevices>>,
+}
+
+/// Is told about the client's cameras, and opens the channel of one with an [`RdCameraDeviceProcessor`] while it wants
+/// pictures. A camera is on for as long as its channel is open.
+pub trait RdCameraDevices: Send {
+    fn added(&mut self, channel_name: String, version: u8);
+    fn removed(&mut self, channel_name: String);
 }
 
 impl RdCameraServer {
@@ -168,6 +177,15 @@ impl RdCameraServer {
             sender,
             negotiated_version: 1,
             sink_source: None,
+            devices: None,
+        }
+    }
+
+    /// Build a processor that leaves the device channels to `devices`.
+    pub fn with_devices(devices: Box<dyn RdCameraDevices>) -> Self {
+        Self {
+            devices: Some(devices),
+            ..Self::new()
         }
     }
 
@@ -232,7 +250,7 @@ impl DvcProcessor for RdCameraServer {
                     version,
                     device_name = %device_name,
                     virtual_channel = %channel_name,
-                    "MS-RDPECAM DEVICE_ADDED \u{2014} opening the per-device channel"
+                    "MS-RDPECAM DEVICE_ADDED"
                 );
                 if channel_name.is_empty() {
                     warn!(
@@ -240,7 +258,9 @@ impl DvcProcessor for RdCameraServer {
                     );
                     return Ok(Vec::new());
                 }
-                if let Some(sender) = self.sender.as_ref() {
+                if let Some(devices) = self.devices.as_mut() {
+                    devices.added(channel_name, self.negotiated_version);
+                } else if let Some(sender) = self.sender.as_ref() {
                     // The event loop calls `build` when it opens the channel, so the
                     // sink is built then, once per device.
                     let version = self.negotiated_version;
@@ -261,6 +281,9 @@ impl DvcProcessor for RdCameraServer {
             msg_id::DEVICE_REMOVED_NOTIFICATION => {
                 let channel_name = read_ascii_z(body);
                 info!(version, virtual_channel = %channel_name, "MS-RDPECAM DEVICE_REMOVED");
+                if let Some(devices) = self.devices.as_mut() {
+                    devices.removed(channel_name);
+                }
                 Ok(Vec::new())
             }
             other => {
@@ -821,6 +844,32 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn cameras_can_be_left_to_the_embedder() {
+        struct Cameras(Arc<Mutex<Vec<String>>>);
+
+        impl RdCameraDevices for Cameras {
+            fn added(&mut self, channel_name: String, version: u8) {
+                self.0.lock().unwrap().push(format!("+{channel_name} {version}"));
+            }
+
+            fn removed(&mut self, channel_name: String) {
+                self.0.lock().unwrap().push(format!("-{channel_name}"));
+            }
+        }
+
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let mut server = RdCameraServer::with_devices(Box::new(Cameras(Arc::clone(&told))));
+        server.set_sender(sender);
+        server.process(1, &[2, msg_id::SELECT_VERSION_REQUEST]).unwrap();
+        server.process(1, &device_added(2, "Cam", "RDCamera_Device_0")).unwrap();
+        let removed = [&[2, msg_id::DEVICE_REMOVED_NOTIFICATION][..], b"RDCamera_Device_0\0"].concat();
+        server.process(1, &removed).unwrap();
+        assert_eq!(*told.lock().unwrap(), ["+RDCamera_Device_0 2", "-RDCamera_Device_0"]);
+        assert!(receiver.try_recv().is_err());
     }
 
     #[test]

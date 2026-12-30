@@ -388,6 +388,7 @@ impl Desktop for ThisDesktop {
     }
 
     fn check(&mut self) -> Result<()> {
+        self.devices.check();
         if let Some((wanted, started)) = &self.starting {
             match started.try_recv() {
                 Ok(shown) => {
@@ -499,6 +500,7 @@ impl Desktop for ThisDesktop {
         match message {
             ToAgent::Clipboard(message) => self.devices.clipboard(message, bytes, permit, to),
             ToAgent::Sound if !at_login_window() => self.devices.sound(CGDisplay::main().id, permit, to),
+            ToAgent::Watch(recorder) if !at_login_window() => self.devices.watch(recorder, permit, to),
             ToAgent::Microphone { stereo } => self.devices.microphone(stereo, &bytes),
             ToAgent::Camera { width, height } => self.devices.camera((width, height), &bytes),
             ToAgent::Drives => self.devices.drives(&bytes, permit, to),

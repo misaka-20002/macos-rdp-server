@@ -71,6 +71,11 @@ fn get_u32(object: u32, selector: u32, qualifier: &[u8]) -> Option<u32> {
 /// `None` when CoreAudio can't say.
 pub fn output_playing() -> Option<bool> {
     let device = get_u32(SYSTEM_OBJECT, DEFAULT_OUTPUT, &[]).filter(|&device| device != 0)?;
+    is_running(device)
+}
+
+/// Whether some process is using the device right now.
+pub fn is_running(device: u32) -> Option<bool> {
     // kAudioDevicePropertyDeviceIsRunningSomewhere
     get_u32(device, fourcc(b"gone"), &[]).map(|running| running != 0)
 }

@@ -7,11 +7,10 @@
 // The device exposes a **source** stream (apps consume) and a **sink** stream (a
 // producer feeds). macrdp's Rust process is the CMIO client: it enqueues the decoded
 // webcam frames onto the sink (CMIOStreamCopyBufferQueue + CMSimpleQueueEnqueue), and
-// the device's consume loop forwards each sink buffer onto the source. A static test
-// pattern (a white stripe sweeping down a gray field) plays until a producer feeds
-// real frames, then stands down. See ~/.claude/plans/camera-redirection-phase3.md.
+// the device's consume loop forwards each sink buffer onto the source. Apps see black
+// until a producer feeds real frames. See ~/.claude/plans/camera-redirection-phase3.md.
 //
-// - 3a: device bring-up (source + test pattern) — the signing/activation spike.
+// - 3a: device bring-up (source + black pictures) — the signing/activation spike.
 // - 3b: the sink stream + consume loop + macrdp's Rust CMIO producer.
 // - 3c: the frames are NV12 `420v` (matching VideoToolbox decode output — advertised
 //   on both streams so CMIO passes them through with no transcode). Producer
@@ -40,6 +39,8 @@ private let kHeight: Int32 = 720
 // the extension forwards to the source with NO conversion. CMIO does not transcode,
 // so the advertised stream format MUST equal the format of the buffers sent.
 private let kPixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+/// How many apps take pictures, as a string. With it, the client's camera is on only that long.
+private let kApps = CMIOExtensionProperty(rawValue: "4cc_apps_glob_0000")
 private let logger = OSLog(subsystem: "com.clintcan.macrdp.camera", category: "extension")
 
 
@@ -97,9 +98,9 @@ final class MacrdpCameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
     private var _streamingCounter: UInt32 = 0
     private var _sinkCounter: UInt32 = 0
     // True once a producer (macrdp.app) is feeding real webcam frames into the
-    // sink — the test-pattern timer stands down so the live picture shows through.
+    // sink — the timer for black pictures stands down so the live picture shows through.
     // Read on the timer queue, written on the CMIO client queue; a benign race just
-    // costs one extra test frame.
+    // costs one extra black picture.
     private var _sinkActive = false
     private var _timer: DispatchSourceTimer?
     private let _timerQueue = DispatchQueue(
@@ -107,7 +108,7 @@ final class MacrdpCameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
     private var _videoDescription: CMFormatDescription!
     private var _bufferPool: CVPixelBufferPool!
     private var _bufferAuxAttributes: NSDictionary!
-    private var _stripeRow: UInt32 = 0
+    private var _appsChange: NSKeyValueObservation?
 
     init(localizedName: String) {
         super.init()
@@ -157,10 +158,18 @@ final class MacrdpCameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
         } catch {
             fatalError("failed to add stream: \(error.localizedDescription)")
         }
+        _appsChange = _streamSource.stream.observe(\.streamingClients) { [weak self] _, _ in
+            guard let self = self else { return }
+            self.device.notifyPropertiesChanged([kApps: self.apps])
+        }
+    }
+
+    private var apps: CMIOExtensionPropertyState<AnyObject> {
+        CMIOExtensionPropertyState(value: "\(_streamSource.stream.streamingClients.count)" as NSString)
     }
 
     var availableProperties: Set<CMIOExtensionProperty> {
-        [.deviceTransportType, .deviceModel]
+        [.deviceTransportType, .deviceModel, kApps]
     }
 
     func deviceProperties(forProperties properties: Set<CMIOExtensionProperty>) throws
@@ -173,13 +182,16 @@ final class MacrdpCameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
         if properties.contains(.deviceModel) {
             props.model = "macrdp Camera"
         }
+        if properties.contains(kApps) {
+            props.setPropertyState(apps, forProperty: kApps)
+        }
         return props
     }
 
     func setDeviceProperties(_ deviceProperties: CMIOExtensionDeviceProperties) throws {}
 
     // A source-stream consumer started. Ref-count so overlapping consumers share
-    // one timer; start the test-pattern generator on the first.
+    // one timer; it starts with the first.
     func startStreaming() {
         guard _bufferPool != nil else { return }
         _streamingCounter += 1
@@ -187,10 +199,10 @@ final class MacrdpCameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
         let timer = DispatchSource.makeTimerSource(flags: .strict, queue: _timerQueue)
         timer.schedule(
             deadline: .now(), repeating: 1.0 / Double(kFrameRate), leeway: .seconds(0))
-        timer.setEventHandler { [weak self] in self?.emitTestFrame() }
+        timer.setEventHandler { [weak self] in self?.emitBlack() }
         _timer = timer
         timer.resume()
-        os_log(.info, log: logger, "streaming started (test pattern)")
+        os_log(.info, log: logger, "streaming started")
     }
 
     func stopStreaming() {
@@ -222,7 +234,7 @@ final class MacrdpCameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
         } else {
             _sinkCounter = 0
             _sinkActive = false
-            os_log(.info, log: logger, "sink producer disconnected — back to test pattern")
+            os_log(.info, log: logger, "sink producer disconnected — back to black")
         }
     }
 
@@ -253,10 +265,9 @@ final class MacrdpCameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
         }
     }
 
-    // Draw one test-pattern frame (gray field, a white stripe sweeping down) and
-    // send it on the source stream — only while NO producer is feeding the sink
+    // Send a black picture on the source stream — only while NO producer is feeding the sink
     // (once macrdp pushes real webcam frames, `_sinkActive` stands this down).
-    private func emitTestFrame() {
+    private func emitBlack() {
         if _sinkActive { return }
         var pixelBuffer: CVPixelBuffer?
         let err = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
@@ -264,27 +275,20 @@ final class MacrdpCameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
             _bufferAuxAttributes as CFDictionary?, &pixelBuffer)
         guard err == kCVReturnSuccess, let pb = pixelBuffer else { return }
 
-        // NV12 (`420v`): plane 0 = luma (Y), plane 1 = interleaved CbCr. Gray field
-        // + a white stripe sweeping down; neutral chroma (0x80) → grayscale.
+        // NV12 (`420v`): plane 0 = luma (Y), plane 1 = interleaved CbCr. The darkest
+        // luma of the video range, and neutral chroma.
         CVPixelBufferLockBaseAddress(pb, [])
         if let yBase = CVPixelBufferGetBaseAddressOfPlane(pb, 0) {
             let yStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
-            let yW = CVPixelBufferGetWidthOfPlane(pb, 0)
             let yH = CVPixelBufferGetHeightOfPlane(pb, 0)
-            memset(yBase, 0x7D, yStride * yH)  // mid gray (video-range luma)
-            let stripe = Int(_stripeRow) % yH
-            for r in 0..<min(24, yH - stripe) {
-                // Only yW bytes wide — the stride may be padded past the visible width.
-                memset(yBase.advanced(by: (stripe + r) * yStride), 0xEB, yW)  // ~white
-            }
+            memset(yBase, 0x10, yStride * yH)
         }
         if let cBase = CVPixelBufferGetBaseAddressOfPlane(pb, 1) {
             let cStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1)
             let cH = CVPixelBufferGetHeightOfPlane(pb, 1)
-            memset(cBase, 0x80, cStride * cH)  // neutral chroma → grayscale
+            memset(cBase, 0x80, cStride * cH)
         }
         CVPixelBufferUnlockBaseAddress(pb, [])
-        _stripeRow = (_stripeRow + 4) % UInt32(kHeight)
 
         var sbuf: CMSampleBuffer?
         var timing = CMSampleTimingInfo(

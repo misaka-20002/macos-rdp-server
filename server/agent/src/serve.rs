@@ -133,7 +133,7 @@ impl<D: Desktop> Agent<D> {
                     }
                 }
                 _ if !self.shown => {}
-                ToAgent::Sound | ToAgent::Clipboard(_) | ToAgent::Microphone { .. } | ToAgent::Camera { .. } | ToAgent::Drives | ToAgent::Printers | ToAgent::Worked { .. } | ToAgent::Authenticator | ToAgent::Authenticated { .. } => {
+                ToAgent::Sound | ToAgent::Clipboard(_) | ToAgent::Watch(_) | ToAgent::Microphone { .. } | ToAgent::Camera { .. } | ToAgent::Drives | ToAgent::Printers | ToAgent::Worked { .. } | ToAgent::Authenticator | ToAgent::Authenticated { .. } => {
                     if let (Some(permit), Some(service)) = (self.permit, &self.service) {
                         self.desktop.device(message, bytes, permit, service);
                     }

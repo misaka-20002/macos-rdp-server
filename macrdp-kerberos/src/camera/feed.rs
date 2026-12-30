@@ -32,6 +32,7 @@
 use std::ffi::c_void;
 use std::os::raw::c_char;
 use std::ptr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{anyhow, Result};
 
@@ -99,6 +100,10 @@ const K_CMIO_DEVICE_PROPERTY_STREAMS: u32 = u32::from_be_bytes(*b"stm#");
 const K_CMIO_STREAM_PROPERTY_DIRECTION: u32 = u32::from_be_bytes(*b"sdir");
 /// `kCMIOObjectPropertyName` ('lnam') — the stream's localized name.
 const K_CMIO_OBJECT_PROPERTY_NAME: u32 = u32::from_be_bytes(*b"lnam");
+/// `kCMIODevicePropertyDeviceIsRunningSomewhere`. A feed counts too.
+const K_CMIO_DEVICE_PROPERTY_IS_RUNNING_SOMEWHERE: u32 = u32::from_be_bytes(*b"gone");
+/// The extension's own property: how many apps take pictures, as a string.
+const APPS: u32 = u32::from_be_bytes(*b"apps");
 /// Substring identifying the extension's sink stream ("macrdp Camera.Video.Sink").
 const SINK_STREAM_NAME_MARKER: &str = "sink";
 
@@ -172,6 +177,44 @@ extern "C" {
     ) -> OsStatus;
 }
 
+/// How many feeds this process has.
+static FEEDS: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether an app takes pictures from the macrdp Camera. `None` when nobody can say, as with an extension from before
+/// it counted the apps, while it is fed.
+pub fn in_use() -> Option<bool> {
+    // SAFETY: as in `CameraFeed::new`.
+    unsafe {
+        let device = find_device().ok()?;
+        if let Some(apps) = cf_string_property(device, APPS) {
+            return apps.parse::<u32>().ok().map(|apps| apps > 0);
+        }
+        let fed = || FEEDS.load(Ordering::SeqCst) > 0;
+        if fed() {
+            return None;
+        }
+        let running = u32_property(device, K_CMIO_DEVICE_PROPERTY_IS_RUNNING_SOMEWHERE)?;
+        // A feed may have started in the meantime.
+        (!fed()).then_some(running != 0)
+    }
+}
+
+/// SAFETY: the properties are of the kinds that the functions want.
+unsafe fn find_device() -> Result<CmioObjectId> {
+    let devices = get_object_array(
+        K_CMIO_OBJECT_SYSTEM_OBJECT,
+        K_CMIO_HARDWARE_PROPERTY_DEVICES,
+    )?;
+    devices
+        .into_iter()
+        .find(|&d| {
+            cf_string_property(d, K_CMIO_DEVICE_PROPERTY_DEVICE_UID)
+                .map(|u| u.eq_ignore_ascii_case(MACRDP_CAMERA_DEVICE_UID))
+                .unwrap_or(false)
+        })
+        .ok_or_else(|| anyhow!("macrdp Camera device not found (extension not active?)"))
+}
+
 /// An open feed to the macrdp Camera extension's sink stream.
 pub struct CameraFeed {
     device_id: CmioObjectId,
@@ -194,18 +237,7 @@ impl CameraFeed {
         // SAFETY: standard CMIO property-query FFI; all buffers sized from the
         // size-query call before the data call.
         unsafe {
-            let devices = get_object_array(
-                K_CMIO_OBJECT_SYSTEM_OBJECT,
-                K_CMIO_HARDWARE_PROPERTY_DEVICES,
-            )?;
-            let device_id = devices
-                .into_iter()
-                .find(|&d| {
-                    cf_string_property(d, K_CMIO_DEVICE_PROPERTY_DEVICE_UID)
-                        .map(|u| u.eq_ignore_ascii_case(MACRDP_CAMERA_DEVICE_UID))
-                        .unwrap_or(false)
-                })
-                .ok_or_else(|| anyhow!("macrdp Camera device not found (extension not active?)"))?;
+            let device_id = find_device()?;
 
             let streams = get_object_array(device_id, K_CMIO_DEVICE_PROPERTY_STREAMS)?;
             if streams.len() < 2 {
@@ -222,7 +254,7 @@ impl CameraFeed {
                     index = i,
                     stream_id = s,
                     name = ?cf_string_property(s, K_CMIO_OBJECT_PROPERTY_NAME),
-                    direction = ?stream_direction(s),
+                    direction = ?u32_property(s, K_CMIO_STREAM_PROPERTY_DIRECTION),
                     "camera Phase-3b: enumerated stream"
                 );
             }
@@ -252,8 +284,10 @@ impl CameraFeed {
             if st != 0 || queue.is_null() {
                 return Err(anyhow!("CMIOStreamCopyBufferQueue OSStatus {st}"));
             }
+            FEEDS.fetch_add(1, Ordering::SeqCst);
             let st = CMIODeviceStartStream(device_id, sink_stream_id);
             if st != 0 {
+                FEEDS.fetch_sub(1, Ordering::SeqCst);
                 CFRelease(queue);
                 return Err(anyhow!("CMIODeviceStartStream OSStatus {st}"));
             }
@@ -358,6 +392,7 @@ impl Drop for CameraFeed {
         // SAFETY: ids/queue are valid for the feed's lifetime.
         unsafe {
             CMIODeviceStopStream(self.device_id, self.sink_stream_id);
+            FEEDS.fetch_sub(1, Ordering::SeqCst);
             if !self.queue.is_null() {
                 CFRelease(self.queue);
             }
@@ -406,34 +441,36 @@ unsafe fn get_object_array(object_id: CmioObjectId, selector: u32) -> Result<Vec
     Ok(ids)
 }
 
-/// Read a stream's `kCMIOStreamPropertyDirection` (0 = output/source, 1 = input/sink).
+/// Read a CMIO property that is a number.
 ///
-/// SAFETY: `stream_id` must be a live CMIO stream object.
-unsafe fn stream_direction(stream_id: CmioObjectId) -> Option<u32> {
+/// SAFETY: `object_id` must be a live CMIO object and `selector` a `UInt32` property.
+unsafe fn u32_property(object_id: CmioObjectId, selector: u32) -> Option<u32> {
     let address = CmioObjectPropertyAddress {
-        selector: K_CMIO_STREAM_PROPERTY_DIRECTION,
+        selector,
         scope: K_CMIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
         element: K_CMIO_OBJECT_PROPERTY_ELEMENT_MAIN,
     };
     let mut size: u32 = 0;
-    if CMIOObjectGetPropertyDataSize(stream_id, &address, 0, ptr::null(), &mut size) != 0 {
+    if CMIOObjectGetPropertyDataSize(object_id, &address, 0, ptr::null(), &mut size) != 0
+        || size as usize != std::mem::size_of::<u32>()
+    {
         return None;
     }
-    let mut dir: u32 = 0;
+    let mut value: u32 = 0;
     let mut used: u32 = 0;
     if CMIOObjectGetPropertyData(
-        stream_id,
+        object_id,
         &address,
         0,
         ptr::null(),
         size,
         &mut used,
-        &mut dir as *mut u32 as *mut c_void,
+        &mut value as *mut u32 as *mut c_void,
     ) != 0
     {
         return None;
     }
-    Some(dir)
+    Some(value)
 }
 
 /// Read a CFString-valued CMIO property (device UID, stream name, …) as a `String`.

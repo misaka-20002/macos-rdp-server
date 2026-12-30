@@ -9,7 +9,7 @@ use ironrdp_rdpsnd::pdu::{AudioFormat, WaveFormat};
 use ironrdp_server::{AudinSampleSink, CameraSampleSink, ServerEvent, ServerEventSender as _};
 use link::clipboard::Message;
 use link::drive::Refusal;
-use link::FromAgent;
+use link::{FromAgent, Recorder};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::{channel, unbounded_channel};
 use tracing::{error, info, warn};
@@ -22,6 +22,7 @@ use crate::authenticator::Authenticator;
 use crate::clipboard::MacCliprdr;
 use crate::drives::Drives;
 use crate::printers::Printers;
+use crate::recorders::Watched;
 
 /// Something that goes wrong in one device must not end the others.
 fn alone<T>(what: &str, work: impl FnOnce() -> T) -> Option<T> {
@@ -105,7 +106,9 @@ pub struct Devices {
     asks: Asks,
     drives: Option<Drives>,
     printers: Option<Printers>,
-    /// With the number of channels.
+    camera_watch: Option<Watched>,
+    microphone_watch: Option<Watched>,
+    /// Only while an app uses it, as the camera. With the number of channels.
     microphone: Option<(Box<dyn AudinSampleSink>, u16)>,
     /// With the size of its pictures.
     camera: Option<(Box<dyn CameraSampleSink>, (u32, u32))>,
@@ -121,7 +124,18 @@ impl Devices {
         let drives = drives.and_then(|made| made.inspect_err(|error| warn!(%error, "no drives")).ok());
         let printers = if login_window { None } else { alone("printers", Printers::new) };
         let printers = printers.and_then(|made| made.inspect_err(|error| warn!(%error, "no printers")).ok());
-        Self { clipboard, sound: None, asks: Asks::new(), drives, printers, microphone: None, camera: None, authenticator: None }
+        Self {
+            clipboard,
+            sound: None,
+            asks: Asks::new(),
+            drives,
+            printers,
+            camera_watch: None,
+            microphone_watch: None,
+            microphone: None,
+            camera: None,
+            authenticator: None,
+        }
     }
 
     pub fn clipboard(&mut self, message: Message, bytes: Vec<u8>, permit: u32, to: &Outgoing) {
@@ -184,8 +198,32 @@ impl Devices {
         });
     }
 
+    /// The client may have it, and wants to know when it is used.
+    pub fn watch(&mut self, recorder: Recorder, permit: u32, to: &Outgoing) {
+        let watched = Some(Watched::new(recorder, permit, to));
+        match recorder {
+            Recorder::Camera => self.camera_watch = watched,
+            Recorder::Microphone => self.microphone_watch = watched,
+        }
+    }
+
+    /// What no app uses any more ends here.
+    pub fn check(&mut self) {
+        let used = |watched: &Option<Watched>| watched.as_ref().is_some_and(Watched::is_used);
+        if !used(&self.camera_watch) {
+            self.camera = None;
+        }
+        if !used(&self.microphone_watch) {
+            self.microphone = None;
+        }
+    }
+
     /// The work is done on a thread of its own, as for the camera.
     pub fn microphone(&mut self, stereo: bool, sound: &[u8]) {
+        // The last of it may come late.
+        if !self.microphone_watch.as_ref().is_some_and(Watched::is_used) {
+            return;
+        }
         let channels = if stereo { 2 } else { 1 };
         if self.microphone.as_ref().is_none_or(|(_, now)| *now != channels) {
             // The installed app brings the driver.
@@ -209,6 +247,9 @@ impl Devices {
     }
 
     pub fn camera(&mut self, size: (u32, u32), picture: &[u8]) {
+        if !self.camera_watch.as_ref().is_some_and(Watched::is_used) {
+            return;
+        }
         if self.camera.as_ref().is_none_or(|(_, now)| *now != size) {
             let mut camera = self.camera.take().map_or_else(crate::camera::sink, |(camera, _)| camera);
             camera.on_media_type(crate::camera::FORMAT_H264, size.0, size.1);
@@ -233,6 +274,8 @@ impl Devices {
     /// The desktop isn't shown any more.
     pub fn client_goes(&mut self) {
         self.sound = None;
+        self.camera_watch = None;
+        self.microphone_watch = None;
         self.microphone = None;
         self.camera = None;
         self.authenticator = None;

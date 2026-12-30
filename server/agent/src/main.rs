@@ -134,6 +134,9 @@ mod peer_signature;
 mod pointer;
 #[cfg(target_os = "macos")]
 mod printers;
+
+#[cfg(target_os = "macos")]
+mod recorders;
 #[cfg(target_os = "macos")]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/reaper.rs"]

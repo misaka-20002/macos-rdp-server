@@ -324,6 +324,9 @@ impl DvcProcessor for Microphone {
     fn start(&mut self, _: u32) -> PduResult<Vec<DvcMessage>> {
         Ok(vec![])
     }
+    fn close(&mut self, _: u32) {
+        self.0 = false;
+    }
     fn process(&mut self, _: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
         let answer = match payload[0] {
             // It has the version and the formats of the server.
@@ -722,6 +725,7 @@ impl Desktop for FakeDesktop {
                 self.read = true;
                 return;
             }
+            ToAgent::Watch(recorder) => (FromAgent::InUse { permit, recorder, used: true }, vec![]),
             ToAgent::Microphone { .. } => {
                 assert_eq!(bytes, person(self.uid).name.as_bytes());
                 if !(self.signed && std::mem::take(&mut self.read)) {

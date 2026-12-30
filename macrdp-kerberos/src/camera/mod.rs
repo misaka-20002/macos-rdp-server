@@ -44,6 +44,8 @@ use ironrdp_server::{
 mod decode;
 #[cfg(target_os = "macos")]
 mod feed;
+#[cfg(target_os = "macos")]
+pub use feed::in_use;
 
 /// How often a camera stream's progress lines are logged: the first at info (the
 /// stream works), then an info summary once a minute; in between, a debug line at

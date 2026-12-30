@@ -34,6 +34,7 @@ compile_error!("\"verify\" leaves out a check of logons, so nobody may use such 
 
 mod authenticator;
 mod camera;
+mod channel;
 mod clipboard;
 mod computer;
 mod devices;
@@ -248,8 +249,7 @@ fn server(address: SocketAddr, security: Security, who: &Who, ready: Arc<Notify>
         .with_cliprdr_factory(Some(Box::new(clipboard::Factory { events: events.clone(), to_client: None })))
         .with_sound_factory(Some(Box::new(sound::Factory { events: events.clone(), to_client: None })))
         .with_rdpdr_drive_factory(Some(Box::new(rdpdr::Factory(events.clone()))))
-        .with_audin_factory(Some(Box::new(microphone::Factory(events.clone()))))
-        .with_camera_factory(Some(Box::new(camera::Factory { events: events.clone(), to_client: None })))
+        .with_camera_factory(Some(Box::new(camera::Factory(events.clone()))))
         .with_rdpei_factory(Some(Box::new(touch::Factory(events.clone()))))
         .with_connection_handler(Some(Box::new(watch)))
         .with_honor_client_desktop_size(Some(LARGEST))
@@ -287,7 +287,7 @@ async fn serve(stream: TcpStream, security: Security, udp: Option<Arc<Udp>>, eve
         udp.offer(&mut server, &way);
     }
     events.send(FromClient::Connects { who: Arc::clone(&who), end: server.error_info_disconnect_handle() });
-    events.send(FromClient::Device(devices::Event::HasChannels(server.event_sender().clone())));
+    events.send(FromClient::Device(devices::Event::HasChannels(server.event_sender().clone(), events.clone())));
     // Its desktop is unlocked before its window opens, as on Windows.
     let session = async {
         let pending = server.run_connection_handshake(stream).await?;
