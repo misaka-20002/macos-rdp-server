@@ -44,8 +44,10 @@ pub struct Domain {
     pub names: Vec<String>,
     pub realm: Option<String>,
     pub answer: Answer,
-    /// None only in tests, which have no domain.
+    /// None without a domain.
     pub computer: Option<Computer>,
+    /// The Mac accounts that have a password for remote logons, if people log on with that and not with a domain.
+    pub local: Option<Vec<String>>,
 }
 
 /// The Mac's computer account in the domain.

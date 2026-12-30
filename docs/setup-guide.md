@@ -2,7 +2,18 @@
 
 [中文](setup-guide.zh.md)
 
-This guide starts from nothing. At the end several people share one Mac with their own Active Directory (AD) accounts and Windows' Remote Desktop Connection (mstsc). Each sees their own Mac desktop, one person at a time.
+This guide starts from nothing. At the end several people share one Mac with Windows' Remote Desktop Connection (mstsc). Each sees their own Mac desktop, one person at a time.
+
+There are two ways to log on, and only one of them works at a time:
+
+| | Domain accounts (at first) | Local logon |
+|---|---|---|
+| Needs | An on-premises Active Directory (AD) | No domain |
+| People log on with | Their domain accounts, by Kerberos | The name of their Mac account and a remote password of their own, by NTLM |
+| `mstsc /remoteGuard`, Windows Hello for Business | Yes | No |
+| Security | Better | Weaker, see below |
+
+If you have a domain, use its accounts. NTLM is an old protocol: whoever gets at the hashes of the passwords that the Mac keeps can log on with them, and weak passwords can be guessed. Microsoft also plans to [turn NTLM off by default in the next major version of Windows](https://techcommunity.microsoft.com/blog/windows-itpro-blog/retiring-ntlm-frequently-asked-questions/4550522). So with local logon, don't open port 3389 to the internet: use it in your own network or over a VPN. Nobody has tried local logon with the real mstsc yet.
 
 Replace the names in the examples with your own:
 
@@ -25,7 +36,7 @@ Replace the names in the examples with your own:
 - An administrator account, and a Mac account of their own for everyone who shares the Mac.
 - Mains power, and a network cable if possible.
 
-**The domain**
+**The domain** (skip this and section 2 for local logon)
 
 - An on-premises AD domain, and an account that may add computers to it. Entra ID without AD isn't enough.
 - The Mac reaches ports 88, 389 and 464 of a domain controller, and uses the DNS server of the domain. macOS itself doesn't have to join.
@@ -33,16 +44,16 @@ Replace the names in the examples with your own:
 
 **The clients**
 
-- Windows PCs that reach a domain controller, and people who log on with domain accounts.
+- Windows PCs. For domain accounts they also reach a domain controller.
 - They reach TCP port 3389 of the Mac. UDP port 3389 is only for "Pictures over UDP", which is a trial and off at first.
-
-Without AD this service can't be used.
 
 ## 2. DNS
 
 In the DNS of the domain, add an A record for `mac.example.com` with the address of the Mac, which should be a fixed one. Add one for each other name that clients use, too.
 
 The domain needs nothing else: the installation makes the Mac's computer account.
+
+Local logon needs no DNS: people can also connect to the Mac's IP address.
 
 ## 3. Build on the Mac
 
@@ -152,7 +163,7 @@ Open the Admin Console:
 open "server/target/main-service/macOS RDP Admin Console.app"
 ```
 
-**4.1 Fill it in, join the domain and install**
+**4.1 Fill it in, choose the logon and install**
 
 First "Service" on the left:
 
@@ -163,7 +174,11 @@ First "Service" on the left:
 | Domain controller | Usually nothing: DNS finds it. Otherwise the name of one |
 | Disconnect when idle for, Longest connection | No limit at first. There is a warning 2 minutes before, and programs keep running afterwards |
 
-Then "Domain":
+Then choose how people log on, under "Logon".
+
+**Local logon:** turn on the switch "Local logon", click "Install…", enter the password of an administrator of the Mac, and go on with 4.2.
+
+**Domain accounts:** leave the switch off, and fill these in:
 
 | Field | What to put there |
 |---|---|
@@ -176,6 +191,8 @@ Click "Join and Install…" and enter the password of an administrator of the Ma
 > To keep the domain administrator's password off the Mac, open the line below and click "Make the Command". Run the command in PowerShell as an administrator on a domain controller, and click "Install…" right after that.
 
 The Mac looks after the password of this account and changes it every 30 days. After you add more names for clients, click "Apply…" and then "Join Again…".
+
+**To change to the other logon later**, use the same switch. Join the domain, or give yourself a remote password first, as it says there, and click "Change to This Logon…". Everyone is disconnected, and the logon from before stops working. If nobody gets to a desktop with the new one within 10 minutes, the old one comes back by itself.
 
 **4.2 Permissions**
 
@@ -202,9 +219,15 @@ Don't use the user ID of a deleted account again: we saw the first login to such
 sudo sysadminctl -addUser ann -fullName "Ann" -UID 510 -password -
 ```
 
-**5.2 Their domain accounts**
+**5.2 Their domain accounts, or remote passwords**
 
 Under "Users" in the Admin Console, choose the Mac account `ann`, enter the domain account `ann@EXAMPLE.COM` and click "Add…".
+
+With local logon, give `ann` a **remote password** there instead, and click "Set Password…". It is only for remote logons, has 12 characters or more, can't be the Mac's password, and works at once. Or in the Terminal:
+
+```bash
+sudo "/Library/Application Support/macrdp-main-service/service.sh" password ann
+```
 
 > A Mac account with Platform SSO belongs to its domain account by itself. **Administrators among them can connect without being added.**
 
@@ -238,7 +261,7 @@ A yellow sign doesn't keep anyone from connecting. It says, for example, that Fi
 
 ## 7. Connect from Windows
 
-1. Open Remote Desktop Connection (`mstsc`) and enter `mac.example.com`. **Use the name, not the IP address**: Kerberos goes by names.
+1. Open Remote Desktop Connection (`mstsc`) and enter `mac.example.com`. With domain accounts, **use the name, not the IP address**: Kerberos goes by names.
 2. Tick the devices to use under Show Options → Local Resources:
 
 | To use | Where | In an `.rdp` file |
@@ -254,9 +277,11 @@ For USB sticks that are plugged in later, also tick "Drives that I plug in later
 
 With several monitors, tick "Use all my monitors for the remote session" under Display (`use multimon:i:1`): the Mac then has a display for each of them.
 
-3. Click "Connect" and log on with the domain account. Some Windows PCs don't use Kerberos this way, and the logon is refused. Use the command below then.
+3. Click "Connect". With local logon, enter the name of the Mac account and the remote password. If Windows says that it can't use saved credentials, type them each time.
 
-To use the domain account that is logged on to Windows, also with Windows Hello for Business, and type no password. This always uses Kerberos:
+   With domain accounts, log on with the domain account. Some Windows PCs don't use Kerberos this way, and the logon is refused. Use the command below then.
+
+Only with domain accounts: to use the account that is logged on to Windows, also with Windows Hello for Business, and type no password. This always uses Kerberos:
 
 ```bat
 mstsc /remoteGuard /v:mac.example.com
@@ -285,12 +310,13 @@ Look at "Status" and "Users" in the Admin Console first. They say what is wrong 
 | What you see | What it may be |
 |---|---|
 | The client doesn't find the Mac | The DNS record; the Mac sleeps; it was restarted and nobody typed the FileVault password; a firewall blocks port 3389 |
-| The logon is refused, or asks for the password again and again | The client doesn't use Kerberos: use `mstsc /remoteGuard`, see step 7; you used the IP address; the name isn't in "Names for clients", or the Mac didn't join again after it was added; the client doesn't reach a domain controller; the client still has an old ticket (run `klist purge` on Windows) |
+| With local logon, the logon is refused | The name is that of the Mac account, and the password is the remote one, not the Mac's. After 5 wrong ones an address waits 30 seconds, and longer after each more, up to 15 minutes. Until then its connections end at once |
+| With domain accounts, the logon is refused, or asks for the password again and again | The client doesn't use Kerberos: use `mstsc /remoteGuard`, see step 7; you used the IP address; the name isn't in "Names for clients", or the Mac didn't join again after it was added; the client doesn't reach a domain controller; the client still has an old ticket (run `klist purge` on Windows) |
 | "No domain controller … answers" in the check | The Mac doesn't use the DNS server of the domain, or doesn't reach port 88. You can also name one under "Domain controller" |
 | "The domain … refuses this Mac's computer account" | The account was deleted, turned off or given another password, or the Mac was restored from a backup. Click "Join Again…" |
 | The name "doesn't belong to" the computer account | Another account of the domain has the name. If it isn't used any more, click "Join Again…" and choose to take the names |
 | The clock is off by more than 5 minutes | Have it set automatically in System Settings → General → Date & Time |
-| "You can't use this Mac" | The domain account has no Mac account, or that one may not log on remotely: see 5.2 |
+| "You can't use this Mac" | There is no Mac account for this person, or it may not log on remotely: see 5.2 |
 | The Mac's password is needed each time | There is no login card or no reader: see 5.4 |
 | No picture, or no input | A permission is missing: see 4.2. A big update of macOS may want them again |
 

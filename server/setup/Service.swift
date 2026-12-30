@@ -16,7 +16,7 @@ struct Finding: Decodable, Identifiable {
     /// The Mac account that this says can connect, if it is one. Older services don't say it.
     var person: String?
     var id: String { what.en }
-    var isAboutPerson: Bool { person != nil || ["pair", "allow", "add"].contains(fix.first) }
+    var isAboutPerson: Bool { person != nil || ["pair", "allow", "add", "password"].contains(fix.first) }
 }
 
 extension Finding {
@@ -42,6 +42,12 @@ final class Service: ObservableObject {
     @Published var names = ""
     @Published var kdc = ""
     @Published var port = "3389"
+    /// People log on with remote passwords, and not with a domain.
+    @Published var local = false
+    /// What is installed.
+    @Published private(set) var usesLocal = false
+    /// The accounts that have a remote password.
+    @Published private(set) var withPassword: [String] = []
     @Published var udp = false
     /// Minutes, or 0 for never.
     @Published var idle = 0
@@ -75,6 +81,7 @@ final class Service: ObservableObject {
         names = settings["names"] ?? names
         kdc = settings["kdc"] ?? kdc
         port = settings["port"] ?? port
+        local = settings["logon"] == "local"
         udp = settings["udp"] == "on"
         idle = settings["idle"].flatMap(Int.init) ?? 0
         longest = settings["longest"].flatMap(Int.init) ?? 0
@@ -89,9 +96,10 @@ final class Service: ObservableObject {
         }
     }
 
-    init(sample: [Finding], state sampleState: State) {
+    init(sample: [Finding], state sampleState: State, local: Bool = false) {
         findings = sample
         state = sampleState
+        (self.local, usesLocal, withPassword) = (local, local && state != .missing, local ? ["ann"] : [])
         guard state != .missing else { return }
         (names, port, accounts) = ("mac.example.com", "3389", ["ann", "bob"])
         choice = Computer(name: "mac.example.com", realm: "EXAMPLE.COM", account: "MAC-RDP")
@@ -103,6 +111,8 @@ final class Service: ObservableObject {
         let files = FileManager.default
         let computer = Self.lines(of: "computer")
         joined = computer["account"].map { Computer(name: computer["name"] ?? "", realm: computer["realm"] ?? "", account: $0) }
+        usesLocal = Self.lines(of: "settings")["logon"] == "local"
+        withPassword = ((try? String(contentsOfFile: Self.folder + "/passwords", encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
         guard files.fileExists(atPath: Self.folder + "/manager") else { return state = .missing }
         let same = ["manager", "connection", "service.sh", "Session Agent.app/Contents/MacOS/agent"].allSatisfy {
             files.contentsEqual(atPath: "\(Self.folder)/\($0)", andPath: "\(programs)/\($0)")
@@ -174,10 +184,11 @@ final class Service: ObservableObject {
 
     func install() async {
         var arguments = ["on", "--from", programs, "--port", port.trimmed, "--names", names.trimmed, "--kdc", kdc.trimmed,
+                         "--logon", local ? "local" : "domain",
                          "--udp", udp ? "on" : "off",
                          "--idle", String(idle), "--longest", String(longest)]
         // One that is installed joins without it, and nobody is disconnected.
-        let account = state == .missing ? accountFile() : nil
+        let account = state == .missing && !local ? accountFile() : nil
         defer { if let account { try? FileManager.default.removeItem(at: account) } }
         if let account { arguments += ["--computer", account.path] }
         if await does(L("正在安装…", "Installing…"), programs, arguments) {
@@ -287,6 +298,17 @@ final class Service: ObservableObject {
     func add(_ account: String, _ user: String) async {
         _ = await does(L("正在添加…", "Adding…"), Self.folder, ["add", account, user.trimmed])
         await check()
+    }
+
+    /// Gives the account a remote password, and lets it log on.
+    func add(_ account: String, password: String) async -> Bool {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        guard FileManager.default.createFile(atPath: file.path, contents: Data(password.utf8), attributes: [.posixPermissions: 0o600])
+        else { return false }
+        defer { try? FileManager.default.removeItem(at: file) }
+        let done = await does(L("正在设置远程密码…", "Setting the remote password…"), Self.folder, ["password", account, file.path])
+        await check()
+        return done
     }
 
     /// The others who can connect. Without any, nobody could set this right from afar.

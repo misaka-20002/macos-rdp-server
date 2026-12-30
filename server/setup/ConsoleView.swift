@@ -2,7 +2,7 @@ import SwiftUI
 
 struct ConsoleView: View {
     enum Page: String, CaseIterable, Identifiable {
-        case status, people, service, domain, devices
+        case status, people, service, logon, devices
 
         var id: Self { self }
 
@@ -11,7 +11,7 @@ struct ConsoleView: View {
             case .status: L("状态", "Status")
             case .people: L("用户", "Users")
             case .service: L("服务", "Service")
-            case .domain: L("域", "Domain")
+            case .logon: L("登录", "Logon")
             case .devices: L("设备", "Devices")
             }
         }
@@ -21,7 +21,7 @@ struct ConsoleView: View {
             case .status: "checkmark.seal"
             case .people: "person.2"
             case .service: "gearshape"
-            case .domain: "network"
+            case .logon: "key"
             case .devices: "camera"
             }
         }
@@ -84,7 +84,7 @@ struct ConsoleView: View {
         case .status: status
         case .people: people
         case .service: settings
-        case .domain: domain
+        case .logon: logon
         case .devices: devices
         }
     }
@@ -105,7 +105,7 @@ struct ConsoleView: View {
         case .missing:
             Section {
                 step(1, L("在“服务”里填客户端用的名字", "Enter the names for clients under Service"), .service)
-                step(2, L("在“域”里加入域，同时安装服务", "Join the domain under Domain, which installs the service too"), .domain)
+                step(2, L("在“登录”里选登录方式，同时安装服务", "Choose how people log on under Logon, which installs the service too"), .logon)
                 step(3, L("在“用户”里加上可以连接的人", "Add the people who may connect under Users"), .people)
             } header: {
                 Text(L("这台 Mac 还没有安装远程桌面服务", "The remote desktop service isn't installed on this Mac"))
@@ -151,7 +151,9 @@ struct ConsoleView: View {
             if let person = finding.person, service.others(than: person) {
                 Button(L("不再允许…", "Remove…")) { forgets = person }
             }
-            if !finding.fix.isEmpty {
+            if finding.fix.first == "password" {
+                Button(L("设置密码", "Set Password")) { account = finding.fix.last ?? "" }
+            } else if !finding.fix.isEmpty {
                 Button(finding.fix.first == "pair" ? L("制作登录卡…", "Make Card…") : L("修复…", "Fix…")) {
                     Task { await service.fix(finding) }
                 }
@@ -165,17 +167,21 @@ struct ConsoleView: View {
         if service.state == .missing { missing } else {
             let known = service.findings.filter(\.isAboutPerson)
             if !known.isEmpty { Section(L("可以连接的人", "Who can connect")) { ForEach(known) { row($0) } } }
-            Section(L("允许别人连接", "Let someone connect")) {
-                Picker(L("Mac 账户", "Mac account"), selection: $account) {
-                    Text(L("请选择", "Choose")).tag("")
-                    ForEach(service.accounts, id: \.self) { Text($0).tag($0) }
-                }
-                TextField(L("域账户", "Domain account"), text: $user, prompt: Text(verbatim: "someone@EXAMPLE.COM"))
-                HStack {
-                    Spacer()
-                    Button(L("添加…", "Add…")) { Task { await service.add(account, user); (account, user) = ("", "") } }
-                        .disabled(account.isEmpty || user.trimmed.isEmpty)
-                }
+            if service.local { PasswordSection(service: service, account: $account) } else { domainAccount }
+        }
+    }
+
+    private var domainAccount: some View {
+        Section(L("允许别人连接", "Let someone connect")) {
+            Picker(L("Mac 账户", "Mac account"), selection: $account) {
+                Text(L("请选择", "Choose")).tag("")
+                ForEach(service.accounts, id: \.self) { Text($0).tag($0) }
+            }
+            TextField(L("域账户", "Domain account"), text: $user, prompt: Text(verbatim: "someone@EXAMPLE.COM"))
+            HStack {
+                Spacer()
+                Button(L("添加…", "Add…")) { Task { await service.add(account, user); (account, user) = ("", "") } }
+                    .disabled(account.isEmpty || user.trimmed.isEmpty)
             }
         }
     }
@@ -190,7 +196,9 @@ struct ConsoleView: View {
         Section(L("连接", "Connections")) {
             TextField(L("客户端用的名字", "Names for clients"), text: $service.names, prompt: Text(verbatim: "mac.example.com"))
             TextField(L("端口", "Port"), text: $service.port)
-            TextField(L("域控制器", "Domain controller"), text: $service.kdc, prompt: Text(L("自动查找", "Found automatically")))
+            if !service.local {
+                TextField(L("域控制器", "Domain controller"), text: $service.kdc, prompt: Text(L("自动查找", "Found automatically")))
+            }
             Toggle(isOn: $service.udp) {
                 Text(L("画面走 UDP（试验）", "Pictures over UDP (trial)"))
                 Text(L("网络丢包时更流畅，用同一个端口。走不通时自动退回 TCP。",
@@ -204,9 +212,9 @@ struct ConsoleView: View {
         Section {
             if service.state == .missing {
                 HStack {
-                    Text(L("接着在“域”里加入域并安装。", "Then join the domain and install under Domain."))
+                    Text(L("接着在“登录”里选登录方式并安装。", "Then choose how people log on, and install, under Logon."))
                     Spacer()
-                    Button(ConsoleView.Page.domain.name) { page = .domain }
+                    Button(ConsoleView.Page.logon.name) { page = .logon }
                 }
             } else {
                 HStack {
@@ -236,13 +244,54 @@ struct ConsoleView: View {
         }
     }
 
-    // MARK: Domain
+    // MARK: Logon
 
-    @ViewBuilder private var domain: some View {
+    @ViewBuilder private var logon: some View {
         if service.state == .older {
             Section { Text(L("先更新服务。", "Update the service first.")).foregroundStyle(.secondary) }
         } else {
-            ComputerSection(service: service)
+            Section {
+                Toggle(isOn: $service.local) {
+                    Text(L("本地认证", "Local logon"))
+                    Text(L("不用域：每个人用 Mac 账户名和一个单独的远程密码登录（NTLM）。关闭时，用 Active Directory 的域账户登录（Kerberos），更安全。",
+                           "Without a domain: people log on with the name of their Mac account and a remote password of their own (NTLM). When it is off, they use their accounts in Active Directory (Kerberos), which is safer."))
+                }
+            }
+            if !service.local {
+                ComputerSection(service: service)
+            } else if service.state != .missing {
+                PasswordSection(service: service, account: $account)
+            }
+            changeLogon
+        }
+    }
+
+    /// The other way to log on takes effect only here, because it disconnects people.
+    @ViewBuilder private var changeLogon: some View {
+        if service.state == .missing, service.local {
+            Section {
+                HStack {
+                    Text(L("装好后，在“用户”里给每个人设置远程密码。", "Then give everyone a remote password under Users."))
+                    Spacer()
+                    Button(L("安装…", "Install…")) { Task { await service.install() } }.buttonStyle(.borderedProminent)
+                }
+            }
+        } else if service.state != .missing, service.local != service.usesLocal {
+            Section {
+                HStack {
+                    if service.local, service.withPassword.isEmpty {
+                        Text(L("先给自己设置远程密码。", "Give yourself a remote password first."))
+                    } else if !service.local, service.joined == nil {
+                        Text(L("先加入域。", "Join the domain first."))
+                    }
+                    Spacer()
+                    Button(L("换成这种登录方式…", "Change to This Logon…")) { Task { await service.install() } }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(service.local ? service.withPassword.isEmpty : service.joined == nil)
+                }
+            } footer: {
+                Text(L("换了以后，原来的登录方式就不能用了。", "The other way to log on stops working then.") + ConsoleView.disconnects)
+            }
         }
     }
 

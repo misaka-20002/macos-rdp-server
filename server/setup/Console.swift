@@ -31,8 +31,11 @@ enum Main {
                     more: L("给账户做一张登录卡，就不用输了。", "A login card for the account does it for them."), fix: ["pair", "bob"], person: "bob"),
         ]
         let new = Service(sample: [], state: .missing)
+        let newLocal = Service(sample: [], state: .missing, local: true)
+        let local = Service(sample: findings, state: .current, local: true)
         let works = Service(sample: findings, state: .current)
-        for (page, service, file) in ConsoleView.Page.allCases.map({ ($0, works, $0.rawValue) }) + [(.status, new, "new-status"), (.domain, new, "new-domain")] {
+        for (page, service, file) in ConsoleView.Page.allCases.map({ ($0, works, $0.rawValue) }) + [(.status, new, "new-status"), (.logon, new, "new-logon"),
+                                                                                                              (.logon, newLocal, "new-local"), (.logon, local, "local"), (.people, local, "local-people")] {
             guard OneWindow(name, size, ConsoleView(service: service, page: page)).render(to: "\(folder)/\(file).png") else { return 1 }
         }
         return 0

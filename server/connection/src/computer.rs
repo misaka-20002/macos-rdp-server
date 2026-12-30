@@ -87,17 +87,8 @@ impl Account {
         Ok(account)
     }
 
-    /// After this returns, the file is there even if the power goes.
     fn save(&self, path: &Path) -> Result<()> {
-        let new = path.with_extension("new");
-        // An interrupted save may have left one.
-        let _ = fs::remove_file(&new);
-        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new)?;
-        file.write_all(&Zeroizing::new(serde_json::to_vec(self)?))?;
-        file.sync_all()?;
-        fs::rename(&new, path)?;
-        File::open(path.parent().context("no folder")?)?.sync_all()?;
-        Ok(())
+        write_private(path, &Zeroizing::new(serde_json::to_vec(self)?))
     }
 
     /// `next` works.
@@ -116,6 +107,19 @@ impl Account {
     fn user(&self) -> String {
         format!("{}$", self.account)
     }
+}
+
+/// After this returns, the file is there even if the power goes.
+pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    let new = path.with_extension("new");
+    // An interrupted save may have left one.
+    let _ = fs::remove_file(&new);
+    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(&new, path)?;
+    File::open(path.parent().context("no folder")?)?.sync_all()?;
+    Ok(())
 }
 
 fn is_host(name: &str) -> bool {

@@ -31,6 +31,8 @@ struct ThisMac {
     app: String,
     agent_job: String,
     users: Option<PathBuf>,
+    /// Without a domain.
+    local: bool,
 }
 
 pub async fn run(args: Args) -> Result<()> {
@@ -56,6 +58,7 @@ pub async fn run(args: Args) -> Result<()> {
         app: args.agent_identifier,
         agent_job: args.agent_job,
         users: args.users,
+        local: args.local,
     };
     manager::run(mac, &places).await
 }
@@ -145,13 +148,22 @@ impl Mac for ThisMac {
 
     fn person(&self, name: &[String], realm: &str) -> Result<Person> {
         let named = self.users.as_deref().map(users).transpose()?.unwrap_or_default();
-        let account = rights::account_of(name, realm, &named, &rights::ThisMac)?;
+        let account = match name {
+            // The connection service has checked the password of this account.
+            [account] if self.local => {
+                ensure!(realm.is_empty(), "there is no domain");
+                ensure!(rights::ThisMac.may_log_on(account)?, "{account} may not log on remotely");
+                account.clone()
+            }
+            _ => rights::account_of(name, realm, &named, &rights::ThisMac)?,
+        };
         let (uid, _) = local_socket::account(&account)?.with_context(|| format!("there is no account {account}"))?;
         if uid < FIRST_PERSON {
             bail!("{account} is an account of the system");
         }
         end_left_over(uid)?;
-        Ok(Person { uid, account, name: format!("{}@{realm}", name.join("/")) })
+        let name = if self.local { account.clone() } else { format!("{}@{realm}", name.join("/")) };
+        Ok(Person { uid, account, name })
     }
 
     fn is_service(&self, peer: &UnixStream) -> bool {
@@ -175,6 +187,7 @@ impl Mac for ThisMac {
         let drivers = printed("/usr/bin/systemextensionsctl", &["list"]);
         let driver = |name: &str| drivers.as_deref().map(|list| is_active(list, &format!("{}.{name}", self.app)));
         let system = System {
+            local: self.local,
             file_vault: printed("/usr/bin/fdesetup", &["status"]).map(|text| text.contains("FileVault is On")),
             sleeps_after: printed("/usr/bin/pmset", &["-g", "custom"]).and_then(|text| sleeps_after(&text)),
             card_reader: Path::new("/usr/local/libexec/SmartCardServices/drivers/ifd-macrdp.bundle").exists(),

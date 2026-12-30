@@ -12,7 +12,7 @@ clipboard (with files), sound, the client's drives, printers, microphone, camera
 | `manager` | Knows who uses the Mac and decides who is next: `turns.rs`, which does nothing by itself and is tested on a simulated Mac. Runs as root, without network |
 | `agent` | One in each login session and one at the login window: the desktop as H.264, keyboard, mouse, clipboard, sound, the client's drives as volumes and its printers as print queues, its microphone, camera and authenticator, the question to the person there, locking. Doesn't speak RDP. Shares macrdp's code by path and by two links in `agent/src` |
 | `link` | What they say to each other |
-| `setup` | The two apps. **macOS RDP Admin Console** is for all of the Mac: installs and updates, shows the check with a button for what it can put right, joins the domain (`domain.sh`), lets people in. `service.sh` does the work. **macOS RDP** is for each person: their shortcuts and wheel, and what macOS allows. It has the App ID of the agent, so macOS shows the capture and the permissions under its name, and both have the same preferences (`agent/src/choices.rs`). The drivers are in it |
+| `setup` | The two apps. **macOS RDP Admin Console** is for all of the Mac: installs and updates, shows the check with a button for what it can put right, joins the domain (`domain.sh`) or changes to remote passwords, lets people in. `service.sh` does the work. **macOS RDP** is for each person: their shortcuts and wheel, and what macOS allows. It has the App ID of the agent, so macOS shows the capture and the permissions under its name, and both have the same preferences (`agent/src/choices.rs`). The drivers are in it |
 | `clip` | Between the clipboard messages of `link` and IronRDP's clipboard channel, for the service and the agent |
 
 Clipboard, sound, drives, printers, microphone, camera and authenticator belong to the desktop that the client sees (`connection/src/devices.rs`). The client's
@@ -23,6 +23,10 @@ client's clipboard holds nothing of the Mac. The login window has none of them. 
 An agent sends pictures only while the manager's permit and the connection service's wish have the same number. It locks
 its desktop by itself if the manager goes away. The manager and the service take only programs signed by the same
 developer team, or with the same certificate if people made it on their own, each in the account that it belongs to.
+
+People log on with Kerberos (`connection/src/domain.rs`), or without a domain with a remote password and NTLM
+(`connection/src/local.rs`): `service.sh on --logon local` and `service.sh password <Mac account>`, or the switch in the Admin
+Console. The service never takes both.
 
 The manager also checks the whole setup (`manager/src/check.rs`): the connection service gets a ticket from the domain
 with the Mac's computer account, as a logon does, the agents say what macOS allows them, and the manager looks at the accounts and the

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::check::{Domain, Finding};
 
 /// All sides have to have the same.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 
 /// Where the parts meet: sockets in a folder that only root can write to.
 #[derive(Clone, Debug)]

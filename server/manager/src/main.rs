@@ -70,6 +70,9 @@ struct Args {
     /// The Mac accounts of people that Platform SSO didn't link to one, one `user@REALM = mac-account` per line.
     #[arg(long)]
     users: Option<PathBuf>,
+    /// People log on as their Mac accounts, and not with a domain.
+    #[arg(long, conflicts_with = "users")]
+    local: bool,
 }
 
 /// `manager check <folder> [--json]`: has the running manager check the whole setup. For administrators.

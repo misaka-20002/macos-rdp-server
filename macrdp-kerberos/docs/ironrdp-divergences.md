@@ -114,6 +114,7 @@ renamed for this (11): `RdpdrDriveServerFactory`, `RdpdrDriveMessage`, `RdpdrDri
 | (40) | A clipboard, sound, touch, drive, camera, microphone or USB factory that panics is left out instead of ending the server | `optional.rs`; its calls in `server.rs` `RdpServer::new` and `attach_channels`, `macrdp.rs`, and the channel factories |
 | (41) | A KDC that can't be reached no longer ends the logon: the error goes to sspi, which asks the next KDC. A KDC gets 5 seconds, 2 of them to connect (half a second if it was silent in the last 10 minutes), and one that fails at once is asked again | `resolve_generator` in `ironrdp-acceptor` `credssp.rs`; `send_tcp` and `connect` in `ironrdp-tokio` `reqwest.rs` |
 | (42) | `ConnectionInfo::supports_redirection`: whether the client follows a Server Redirection PDU | `ConnectionInfo` in `ironrdp-server` `server.rs` |
+| (43) | A listed credential without a domain is for that account however the client qualifies the name: mstsc sends none, the server's name, its own computer's or a domain. Used by the logons without a domain in `server/` | `is_unqualified_match` in `sspi-kerberos` `src/negotiate/mod.rs` |
 | (38) | Report the client's address with the CredSSP outcome | `server.rs` `ConnectionHandler::on_authenticated_from` (default calls `on_authenticated`), `ServerCredentialsHandler::peer`, set in `negotiate_candidate` and `prepare_pending_connection` | `on_authenticated_from` |
 
 Notes on the port to 79e763a0. Upstream replaced the per-connection `Rc<Mutex<Self>>` and the

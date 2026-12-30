@@ -17,7 +17,7 @@ use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
 use ironrdp_server::{
     ConnectionHandler, ConnectionInfo, DesktopSize, DisplayContext, KeyboardEvent, MouseEvent, RdpServer,
-    RdpServerDisplay, RdpServerDisplayUpdates, RdpServerInputHandler, ServerEvent, ServerResult,
+    RdpServerDisplay, RdpServerDisplayUpdates, RdpServerInputHandler, ServerError, ServerErrorExt as _, ServerEvent, ServerResult,
 };
 use link::control::Places;
 use sspi::credssp::KerberosAuthorizer;
@@ -59,6 +59,7 @@ mod pointer;
 mod sound;
 mod speed;
 mod limits;
+mod local;
 mod stage;
 #[cfg(test)]
 mod tests;
@@ -66,6 +67,7 @@ mod tls;
 mod touch;
 mod udp;
 
+use local::Local;
 use hub::{Event, FromClient, Hub, Who};
 use monitor_layout::Layout;
 use udp::Udp;
@@ -80,8 +82,12 @@ struct Args {
     #[arg(long)]
     listen: SocketAddr,
     /// The Mac's computer account, in a folder that only this account can use. Its password is changed regularly.
-    #[arg(long)]
-    computer: PathBuf,
+    #[arg(long, required_unless_present = "passwords")]
+    computer: Option<PathBuf>,
+    /// Instead of a domain, people log on with the name of their Mac account and a password from this file, which
+    /// `connection password` writes.
+    #[arg(long, conflicts_with = "computer")]
+    passwords: Option<PathBuf>,
     /// Other names that clients connect to.
     #[arg(long, value_delimiter = ',')]
     names: Vec<String>,
@@ -206,6 +212,8 @@ struct Domain {
 #[derive(Clone)]
 enum Security {
     Kerberos(TlsAcceptor, Vec<u8>, Domain),
+    /// With NTLM.
+    Local(TlsAcceptor, Vec<u8>, Arc<Local>),
     #[cfg(test)]
     None(TlsAcceptor),
 }
@@ -226,12 +234,15 @@ fn auth(config: KerberosServerConfig, who: &Who) -> KerberosAuth {
 fn server(address: SocketAddr, security: Security, who: &Who, ready: Arc<Notify>, way: &Arc<udp::Way>, events: &ToHub) -> RdpServer {
     let window = Arc::new(Mutex::new(monitors::one((1024, 768))));
     let builder = RdpServer::builder().with_addr(address);
-    let (builder, auth) = match security {
+    let (builder, auth, passwords) = match security {
         Security::Kerberos(tls, public_key, domain) => {
-            (builder.with_hybrid(tls, public_key), Some(auth(domain.config.borrow().clone(), who)))
+            (builder.with_hybrid(tls, public_key), Some(auth(domain.config.borrow().clone(), who)), None)
+        }
+        Security::Local(tls, public_key, local) => {
+            (builder.with_hybrid(tls, public_key), None, Some(local.credentials()))
         }
         #[cfg(test)]
-        Security::None(tls) => (builder.with_tls(tls), None),
+        Security::None(tls) => (builder.with_tls(tls), None, None),
     };
     let (to_pointer, pointer) = watch::channel(pointer::Pointer::default());
     let graphics = graphics::Factory {
@@ -256,7 +267,10 @@ fn server(address: SocketAddr, security: Security, who: &Who, ready: Arc<Notify>
         .with_honor_client_monitor_layout(true)
         .build();
     server.enable_autodetect();
-    server.set_credentials(None);
+    match passwords {
+        Some(passwords) => server.set_credential_list(passwords),
+        None => server.set_credentials(None),
+    }
     server.set_kerberos_auth(auth);
     server
 }
@@ -277,6 +291,14 @@ async fn serve(stream: TcpStream, security: Security, udp: Option<Arc<Udp>>, eve
     let (Ok(peer), Ok(address)) = (stream.peer_addr(), stream.local_addr()) else { return };
     let _ = stream.set_nodelay(true);
     let client = events.client;
+    let local = match &security {
+        Security::Local(_, _, local) => Some(Arc::clone(local)),
+        _ => None,
+    };
+    if local.as_ref().is_some_and(|local| !local.may_try(peer)) {
+        info!(client, %peer, "sent away: too many wrong passwords from there");
+        return;
+    }
     info!(client, %peer, "a client connects");
     let started = tokio::time::Instant::now();
     let (who, ready) = (Who::default(), Arc::new(Notify::new()));
@@ -295,7 +317,15 @@ async fn serve(stream: TcpStream, security: Security, udp: Option<Arc<Udp>>, eve
     events.send(FromClient::Device(devices::Event::HasChannels(server.event_sender().clone(), events.clone())));
     // Its desktop is unlocked before its window opens, as on Windows.
     let session = async {
-        let pending = server.run_connection_handshake(stream).await?;
+        let pending = server.run_connection_handshake(stream).await;
+        if let Some(local) = local {
+            let account = local.logged_on(peer, &pending);
+            if account.is_none() && pending.is_ok() {
+                return Err(ServerError::reason("logon", "the name and the password don't belong together"));
+            }
+            *who.lock().unwrap_or_else(PoisonError::into_inner) = account.map(|account| (vec![account], String::new()));
+        }
+        let pending = pending?;
         // The tests have no Kerberos.
         #[cfg(test)]
         {
@@ -356,12 +386,13 @@ async fn run(
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     let agents = peers::listen(&places.desktops())?;
-    let domain = match &security {
-        Security::Kerberos(_, _, domain) => Some(domain.clone()),
+    let (domain, local) = match &security {
+        Security::Kerberos(_, _, domain) => (Some(domain.clone()), None),
+        Security::Local(_, _, local) => (None, Some(Arc::clone(local))),
         #[cfg(test)]
-        Security::None(_) => None,
+        Security::None(_) => (None, None),
     };
-    let checker = domain::Checker { port: clients.local_addr()?.port(), names, domain };
+    let checker = domain::Checker { port: clients.local_addr()?.port(), names, domain, local };
     tokio::task::spawn_local(Hub::new(checker, limits).run(received));
     tokio::task::spawn_local(peers::agents(agents, check, events.clone()));
     tokio::task::spawn_local(peers::manager(places.service(), manager, events.clone()));
@@ -419,6 +450,19 @@ struct Join {
     kdc: Option<String>,
 }
 
+/// `connection password`: gives a Mac account a password for remote logons, or takes it away.
+#[derive(Parser)]
+#[command(bin_name = "connection password")]
+struct ChangePassword {
+    #[arg(long)]
+    passwords: PathBuf,
+    #[arg(long)]
+    account: String,
+    /// Where the new password is.
+    #[arg(long)]
+    from: Option<PathBuf>,
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -426,6 +470,12 @@ async fn main() -> Result<()> {
         .with_ansi(false)
         .with_writer(std::io::stderr)
         .init();
+    if std::env::args_os().nth(1).is_some_and(|first| first == "password") {
+        let ChangePassword { passwords, account, from } = ChangePassword::parse_from(std::env::args_os().skip(1));
+        // For service.sh.
+        local::change(&passwords, &account, from.as_deref())?.iter().for_each(|account| println!("{account}"));
+        return Ok(());
+    }
     if std::env::args_os().nth(1).is_some_and(|first| first == "join") {
         let Join { from, computer, kdc } = Join::parse_from(std::env::args_os().skip(1));
         let has_name = computer::join(&from, &computer, kdc.as_deref()).await?;
@@ -459,10 +509,8 @@ fn with_short(names: Vec<String>) -> Vec<String> {
 }
 
 async fn start(args: Args) -> Result<()> {
-    let computer = computer::Keeper::open(args.computer, args.names, args.kdc)?;
-    let names = computer.names();
-    let (to_clients, config) = watch::channel(computer.config()?);
-    let (to_check, state) = watch::channel(computer.state());
+    let computer = args.computer.map(|path| computer::Keeper::open(path, args.names.clone(), args.kdc)).transpose()?;
+    let names = computer.as_ref().map_or_else(|| with_short(args.names), computer::Keeper::names);
     let name = names.first().map_or("macos-rdp-server", String::as_str);
     let (tls, public_key) = tls::acceptor(&args.cert_dir, name)?;
     let check = check_agents(&args.agent_identifier)?;
@@ -476,8 +524,14 @@ async fn start(args: Args) -> Result<()> {
     };
     info!(listen = %args.listen, udp = udp.is_some(), "ready");
     let local = tokio::task::LocalSet::new();
-    local.spawn_local(computer.run(to_clients, to_check));
-    let security = Security::Kerberos(tls, public_key, Domain { config, computer: state });
+    let security = if let Some(computer) = computer {
+        let (to_clients, config) = watch::channel(computer.config()?);
+        let (to_check, state) = watch::channel(computer.state());
+        local.spawn_local(computer.run(to_clients, to_check));
+        Security::Kerberos(tls, public_key, Domain { config, computer: state })
+    } else {
+        Security::Local(tls, public_key, Arc::new(Local::new(args.passwords.context("no passwords")?)))
+    };
     let minutes = |minutes: u32| (minutes > 0).then(|| Duration::from_secs(u64::from(minutes) * 60));
     let limits = limits::Limits { idle: minutes(args.idle_minutes), session: minutes(args.session_minutes) };
     let service = run(clients, udp, limits, names, security, Places::new(&args.run), ROOT, check);

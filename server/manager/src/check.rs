@@ -29,6 +29,8 @@ pub struct Account {
 /// What macOS says about itself. None where it doesn't.
 #[derive(Clone, Debug, Default)]
 pub struct System {
+    /// People log on as their Mac accounts, without a domain.
+    pub local: bool,
     pub file_vault: Option<bool>,
     /// Minutes, with the power adapter. 0 is never.
     pub sleeps_after: Option<u32>,
@@ -120,8 +122,23 @@ fn service(known: &Known, found: &mut Vec<Finding>) {
     found.push(more(
         Level::Good,
         l(format!("正在端口 {port} 等待连接"), format!("Waiting for clients on port {port}")),
-        l(format!("客户端可以用这些名字：{names}"), format!("Clients can use these names: {names}")),
+        if names.is_empty() {
+            l("客户端可以用这台 Mac 的名字或 IP 地址。", "Clients can use this Mac's name or IP address.")
+        } else {
+            l(format!("客户端可以用这些名字：{names}"), format!("Clients can use these names: {names}"))
+        },
     ));
+    if domain.local.is_some() {
+        found.push(more(
+            Level::Good,
+            l("用本地认证登录，不用域", "People log on without a domain"),
+            l(
+                "每个人用 Mac 账户名和自己的远程密码登录。",
+                "With the name of their Mac account and a remote password of their own.",
+            ),
+        ));
+        return;
+    }
     let realm = domain.realm.as_deref().unwrap_or("?");
     let account = domain.computer.as_ref();
     let named = account.map_or("?", |computer| computer.account.as_str());
@@ -208,6 +225,9 @@ fn people(known: &Known, found: &mut Vec<Finding>) {
             return;
         }
     };
+    if known.system.local {
+        return local_people(known, accounts, found);
+    }
     for person in accounts {
         let (account, users) = (&person.account, person.users.join(", "));
         found.push(match (person.users.is_empty(), person.may_log_on, person.has_card) {
@@ -253,6 +273,59 @@ fn people(known: &Known, found: &mut Vec<Finding>) {
     if !accounts.iter().any(|person| person.may_log_on && !person.users.is_empty()) {
         found.push(finding(Level::Bad, l("现在没有人可以连接", "Nobody can connect")));
     }
+    card_reader(known, accounts, found);
+}
+
+/// Without a domain. Who isn't meant to connect isn't named.
+fn local_people(known: &Known, accounts: &[Account], found: &mut Vec<Finding>) {
+    let Some(Service::Says(Domain { local: Some(passwords), .. })) = &known.service else { return };
+    let has_password = |person: &Account| passwords.contains(&person.account);
+    for person in accounts.iter().filter(|person| person.may_log_on || has_password(person)) {
+        let account = &person.account;
+        found.push(match (has_password(person), person.may_log_on, person.has_card) {
+            (false, _, _) => Finding {
+                fix: fix("password", account),
+                ..finding(
+                    Level::Note,
+                    l(format!("{account} 还没有远程密码，不能连接"), format!("{account} has no remote password, and can't connect")),
+                )
+            },
+            (true, false, _) => Finding {
+                fix: fix("allow", account),
+                ..more(
+                    Level::Note,
+                    l(format!("{account} 没有远程登录权限"), format!("{account} may not log on remotely")),
+                    l(
+                        "只有管理员和远程用户组的成员可以；停用的账户也不行。",
+                        "Only administrators and members of the group for it may, and no account that is turned off.",
+                    ),
+                )
+            },
+            (true, true, true) => Finding {
+                person: safe(account),
+                ..finding(Level::Good, l(format!("{account} 可以连接"), format!("{account} can connect")))
+            },
+            (true, true, false) => Finding {
+                person: safe(account),
+                fix: fix("pair", account),
+                ..more(
+                    Level::Note,
+                    l(
+                        format!("{account} 可以连接，但每次还要输入 Mac 密码"),
+                        format!("{account} can connect, but has to type the Mac's password as well each time"),
+                    ),
+                    l("给它一张登录卡，就不用再输。", "A login card for the account does it for them."),
+                )
+            },
+        });
+    }
+    if !accounts.iter().any(|person| person.may_log_on && has_password(person)) {
+        found.push(finding(Level::Bad, l("现在没有人可以连接", "Nobody can connect")));
+    }
+    card_reader(known, accounts, found);
+}
+
+fn card_reader(known: &Known, accounts: &[Account], found: &mut Vec<Finding>) {
     if accounts.iter().any(|person| person.has_card) && !known.system.card_reader {
         found.push(Finding {
             fix: vec!["reader".to_owned()],
@@ -422,7 +495,7 @@ mod tests {
         let names = vec!["mac.example.com".to_owned()];
         let answer = Answer::Works { ahead: 0 };
         Known {
-            service: Some(Service::Says(Domain { port: 3389, names, realm: Some("EXAMPLE.COM".into()), answer, computer: None })),
+            service: Some(Service::Says(Domain { port: 3389, names, realm: Some("EXAMPLE.COM".into()), answer, computer: None, local: None })),
             cant_start: None,
             accounts: Ok(vec![account("ann", &["ann@EXAMPLE.COM"], true, true), account("guest", &[], false, false)]),
             system: System { sleeps_after: Some(0), card_reader: true, ..System::default() },
@@ -493,6 +566,28 @@ mod tests {
 
         computer.trouble = Some("no".into());
         assert_eq!(with(&computer).1, [(Level::Note, "The password of MAC can't be changed".to_owned())]);
+    }
+
+    #[test]
+    fn without_a_domain_the_remote_passwords_count() {
+        let mut known = good();
+        known.system.local = true;
+        let mut with = |passwords: &[&str]| {
+            let Some(Service::Says(domain)) = &mut known.service else { panic!() };
+            domain.local = Some(passwords.iter().map(|&account| account.to_owned()).collect());
+            // An administrator without a card, and one who may not log on.
+            known.accounts = Ok(vec![account("ann", &[], true, false), account("guest", &[], false, false)]);
+            findings(&known).into_iter().map(|found| (found.level, found.what.en, found.fix)).skip(1).take(3).collect::<Vec<_>>()
+        };
+        let fix = |what: &str, account: &str| vec![what.to_owned(), account.to_owned()];
+        let domain = (Level::Good, "People log on without a domain".to_owned(), vec![]);
+        let none = "ann has no remote password, and can't connect".to_owned();
+        let nobody = (Level::Bad, "Nobody can connect".to_owned(), vec![]);
+        assert_eq!(with(&[]), [domain.clone(), (Level::Note, none.clone(), fix("password", "ann")), nobody.clone()]);
+        let can = "ann can connect, but has to type the Mac's password as well each time".to_owned();
+        assert_eq!(with(&["ann"])[..2], [domain.clone(), (Level::Note, can, fix("pair", "ann"))]);
+        let may_not = (Level::Note, "guest may not log on remotely".to_owned(), fix("allow", "guest"));
+        assert_eq!(with(&["guest"]), [domain, (Level::Note, none, fix("password", "ann")), may_not]);
     }
 
     #[test]

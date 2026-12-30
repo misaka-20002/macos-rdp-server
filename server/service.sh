@@ -1,8 +1,11 @@
 #!/bin/bash
 # Installs the main service on this Mac, and changes who may use it. For the Admin Console, and for the Terminal:
-#   sudo service.sh on --from <folder> [--computer file] [--names a,b] [--kdc host] [--port 3389]
+#   sudo service.sh on --from <folder> [--logon domain|local] [--computer file] [--names a,b] [--kdc host] [--port 3389]
 #                   [--udp on|off] [--idle 0] [--longest 0] [--keys a,b]
-#                                      installs or updates; what isn't given stays as it was. "keys" are options of the
+#                                      installs or updates; what isn't given stays as it was. People log on with
+#                                      "domain", as at first, with their accounts in Active Directory and Kerberos; with
+#                                      "local", without a domain, as their Mac accounts, with a password that "password"
+#                                      gives them, and NTLM. Never with both. "keys" are options of the
 #                                      agent for the keyboard and the mouse, without their "--", for people who
 #                                      haven't chosen their own in "macOS RDP". With "udp", which is off at first,
 #                                      pictures can go over UDP, on the same port.
@@ -14,6 +17,8 @@
 #                                      one-time password, and if need be kdc, the domain controller to join at
 #   sudo service.sh add <Mac account> [user@REALM]    may log on from now on, as that domain user
 #   sudo service.sh allow <Mac account>               the same without naming the domain user
+#   sudo service.sh password <Mac account> [file]     may log on without a domain from now on, with the password in the file
+#                                                     or typed here. It takes effect at once
 #   sudo service.sh pair <Mac account>                makes its login card, so that nobody types the Mac's password
 #   sudo service.sh reader                            installs the reader of the login cards, as "pair" does if need be
 #   sudo service.sh forget <Mac account>              takes all of that back. Administrators whom Platform SSO links to
@@ -24,7 +29,8 @@
 #   sudo service.sh off                               removes all of it but the logs, and login cards with their reader
 # "on" installs, for everyone on this Mac:
 #   - the hidden account _macrdp, which runs the connection service and can do nothing else;
-#   - the password of the Mac's computer account, which only that account (and root) can read;
+#   - the password of the Mac's computer account, or the hashes of the remote passwords, which only that account (and
+#     root) can read;
 #   - the manager, which runs as root, and an agent in each login session and at the login window;
 #   - in /Applications, the Admin Console, and "macOS RDP" for everybody's own choices. That one has the drivers, because
 #     macOS takes them only from there.
@@ -297,12 +303,12 @@ join() {
 
 on() {
     root
-    local port=3389 udp=off idle=0 longest=0 names='' kdc='' keys='' computer='' from='' console options=() uid file name value app_id
+    local port=3389 logon=domain udp=off idle=0 longest=0 names='' kdc='' keys='' computer='' from='' console options=() uid file name value app_id
     # The client is warned 2 minutes before.
     local minutes='^(0|[5-9]|[1-9][0-9]{1,4})$'
     # What was chosen before. Only root can write there.
     while IFS='=' read -r name value; do
-        case "$name" in port) port="$value" ;; names) names="$value" ;; kdc) kdc="$value" ;; udp) udp="$value" ;;
+        case "$name" in port) port="$value" ;; logon) logon="$value" ;; names) names="$value" ;; kdc) kdc="$value" ;; udp) udp="$value" ;;
             idle) idle="$value" ;; longest) longest="$value" ;; esac
     done < <(cat "$D/settings" 2> /dev/null || true)
     # At first, Ctrl+C and Win+E do what someone from Windows expects.
@@ -313,6 +319,7 @@ on() {
     while [ $# -gt 1 ]; do
         case "$1" in
             --from) from="$2" ;;
+            --logon) logon="$2" ;;
             --computer) computer="$2" ;;
             --names) names="$2" ;;
             --kdc) kdc="$2" ;;
@@ -326,8 +333,14 @@ on() {
         shift 2
     done
     [ $# -eq 0 ] && [ -n "$from" ] || usage
-    [[ "$port" =~ ^[0-9]{1,5}$ && "$names$kdc" =~ ^[A-Za-z0-9.,:_/-]*$ && "$keys" =~ ^[a-z,-]*$ && "$udp" =~ ^(on|off)$ && "$idle" =~ $minutes && "$longest" =~ $minutes ]] || { echo "not a port, a name or a switch" >&2; exit 1; }
-    [ -n "$computer" ] || [ -f "$D/private/computer" ] || { echo "this Mac has no computer account" >&2; exit 1; }
+    [[ "$port" =~ ^[0-9]{1,5}$ && "$names$kdc" =~ ^[A-Za-z0-9.,:_/-]*$ && "$keys" =~ ^[a-z,-]*$ && "$udp" =~ ^(on|off)$ && "$logon" =~ ^(domain|local)$ && "$idle" =~ $minutes && "$longest" =~ $minutes ]] || { echo "not a port, a name or a switch" >&2; exit 1; }
+    if [ "$logon" = domain ]; then
+        [ -n "$computer" ] || [ -f "$D/private/computer" ] || { echo "this Mac has no computer account" >&2; exit 1; }
+    elif [ -f "$D/settings" ] && [ ! -s "$D/passwords" ]; then
+        # Whoever is connected right now couldn't come back.
+        echo "nobody has a remote password: give yourself one first" >&2
+        exit 1
+    fi
 
     # Everyone may read the programs, and only root may change them. They are checked where nobody else can.
     mkdir -p "$D"
@@ -387,10 +400,12 @@ on() {
     [ -d "$D/private" ] || mkdir -m 700 "$D/private"
     chown "$uid:$uid" "$D/private"
     [ -f "$D/users" ] || (umask 077; : > "$D/users")
-    printf 'port=%s\nnames=%s\nkdc=%s\nudp=%s\nidle=%s\nlongest=%s\n' "$port" "$names" "$kdc" "$udp" "$idle" "$longest" > "$D/settings"
+    printf 'logon=%s\nport=%s\nnames=%s\nkdc=%s\nudp=%s\nidle=%s\nlongest=%s\n' "$logon" "$port" "$names" "$kdc" "$udp" "$idle" "$longest" > "$D/settings"
     chmod 644 "$D/settings" "$D/team"
+    options=(--computer "$D/private/computer")
+    [ "$logon" = domain ] || options=(--passwords "$D/private/passwords")
     [ -z "$names" ] || options+=(--names "$names")
-    [ -z "$kdc" ] || options+=(--kdc "$kdc")
+    [ -z "$kdc" ] || [ "$logon" = local ] || options+=(--kdc "$kdc")
     [ "$udp" = off ] || options+=(--udp)
     options+=(--idle-minutes "$idle" --session-minutes "$longest")
 
@@ -399,14 +414,16 @@ on() {
     touch "$LOGS/connection.log"
     chown "$uid" "$LOGS/connection.log"
 
+    local people=(--users "$D/users")
+    [ "$logon" = domain ] || people=(--local)
     file="/Library/LaunchDaemons/$MANAGER.plist"
     job "$file" "$MANAGER" "$D/manager" --run "$RUN" --service-uid "$uid" --service-identifier "$CONNECTION" \
-        --agent-identifier "$app_id" --agent-job "$AGENT" --users "$D/users"
+        --agent-identifier "$app_id" --agent-job "$AGENT" "${people[@]}"
     plutil -insert StandardErrorPath -string "$LOGS/manager.log" "$file"
 
     file="/Library/LaunchDaemons/$CONNECTION.plist"
-    job "$file" "$CONNECTION" "$D/connection" --listen "0.0.0.0:$port" --computer "$D/private/computer" \
-        --cert-dir "$D/private/cert" --run "$RUN" --agent-identifier "$app_id" ${options[@]+"${options[@]}"}
+    job "$file" "$CONNECTION" "$D/connection" --listen "0.0.0.0:$port" "${options[@]}" \
+        --cert-dir "$D/private/cert" --run "$RUN" --agent-identifier "$app_id"
     plutil -insert UserName -string "$ACCOUNT" "$file"
     plutil -insert StandardErrorPath -string "$LOGS/connection.log" "$file"
 
@@ -443,6 +460,40 @@ add() {
     ! [ -d "$LOGS" ] || agent_log "$(id -u "$account")"
 }
 
+# Has the program that reads them write the remote passwords, as its own account, and lists who has one for the console.
+passwords() {
+    (cd / && sudo -u "$ACCOUNT" "$D/connection" password --passwords "$D/private/passwords" "$@") > "$D/passwords.new" ||
+        { rm -f "$D/passwords.new"; exit 1; }
+    chmod 644 "$D/passwords.new"
+    mv -f "$D/passwords.new" "$D/passwords"
+}
+
+password() {
+    root
+    local account="${1:-}" from="${2:-}" typed again uid
+    person "$account"
+    [ -x "$D/connection" ] && [ -d "$D/private" ] || { echo "the main service isn't installed" >&2; exit 1; }
+    [ -z "$from" ] || [ -f "$from" ] || { echo "no such file: $from" >&2; exit 1; }
+    if [ -z "$from" ]; then
+        read -rsp "Remote password for $account, 12 characters or more, and not the Mac's: " typed && echo >&2
+        read -rsp "Again: " again && echo >&2
+        [ "$typed" = "$again" ] || { echo "they aren't the same" >&2; exit 1; }
+    fi
+    # As macOS writes it.
+    account="$(id -un "$account")"
+    uid="$(account)"
+    rm -f "$D/private/from"
+    if [ -n "$from" ]; then install -m 400 -o "$uid" -g "$uid" "$from" "$D/private/from"; else
+        (umask 377; printf '%s' "$typed" > "$D/private/from")
+        chown "$uid:$uid" "$D/private/from"
+    fi
+    trap 'rm -f "$D/private/from"' EXIT
+    passwords --account "$account" --from "$D/private/from"
+    rm -f "$D/private/from"
+    trap - EXIT
+    add "$account"
+}
+
 pair() {
     root
     person "${1:-}"
@@ -476,6 +527,7 @@ forget() {
     (umask 077; printf '%s\n' "$list" > "$D/users.new")
     mv -f "$D/users.new" "$D/users"
     ! dseditgroup -o checkmember -m "$account" "$GROUP" > /dev/null 2>&1 || dseditgroup -o edit -d "$account" -t user "$GROUP"
+    [ ! -f "$D/private/passwords" ] || passwords --account "$account"
     [ ! -e "$CARDS/$uid" ] || "$D/manager" card unpair "$account"
 }
 
@@ -489,13 +541,13 @@ check() {
     "$D/manager" check "$RUN" "$@"
 }
 
-usage() { sed -n '2,24s/^# //p' "$0" >&2; exit 2; }
+usage() { sed -n '2,29s/^# //p' "$0" >&2; exit 2; }
 
 main() {
     local command="${1:-}"
     [ $# -eq 0 ] || shift
     case "$command" in
-        on | off | join | add | pair | reader | forget | back | watch | awake | check) "$command" "$@" ;;
+        on | off | join | add | password | pair | reader | forget | back | watch | awake | check) "$command" "$@" ;;
         allow) add "${1:-}" ;;
         *) usage ;;
     esac

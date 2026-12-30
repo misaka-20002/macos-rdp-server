@@ -6,7 +6,7 @@ cd "$(dirname "$0")"
 # SwiftUI needs all of Xcode, not only its command line tools.
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
 case "$1" in
-    console) sources=(Console.swift ConsoleView.swift Computer.swift Service.swift) program=Console ;;
+    console) sources=(Console.swift ConsoleView.swift Computer.swift Local.swift Service.swift) program=Console ;;
     person) sources=(Person.swift) program=RDP ;;
     *) sed -n '3s/^# //p' "$0" >&2; exit 2 ;;
 esac

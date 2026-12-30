@@ -6,6 +6,8 @@
 #   try.sh other              gives the Mac's name to another account, as if it was used before
 #   try.sh connect <user> [seconds] [options of xfreerdp3]
 #                             logs on as alice or bob, takes a picture after 5 seconds, then presses Esc
+#   try.sh local              the service again, without the domain: alice and bob have remote passwords, the same as in the
+#                             domain. "connect" with '/auth-pkg-list:!kerberos,!u2u' has only NTLM then
 #   try.sh restart            the service again, with the password that it has kept
 #   try.sh log                what the service said, and the account's password changes
 #   try.sh stop               stops it all and deletes the domain
@@ -22,6 +24,20 @@ service() {
     background service target/debug/connection --listen 127.0.0.1:3394 --computer "$W/private/computer" \
         --kdc 127.0.0.1 --cert-dir "$W/certs" --run "$W/run" --agent-identifier none
     tail -1 "$W/pids" > "$W/service.pid"
+}
+
+local_logon() {
+    kill -- "-$(cat "$W/service.pid")"
+    sleep 1
+    for user in Alice Bob; do
+        (umask 077; printf '%s-trial-one' "$user" > "$W/private/from")
+        target/debug/connection password --passwords "$W/private/passwords" --account "${user,,}" --from "$W/private/from"
+    done
+    background service target/debug/connection --listen 127.0.0.1:3394 --passwords "$W/private/passwords" \
+        --cert-dir "$W/certs" --run "$W/run" --agent-identifier none
+    tail -1 "$W/pids" > "$W/service.pid"
+    sleep 1
+    cat "$W/service.log"
 }
 
 join() {
@@ -63,8 +79,8 @@ start() {
     sed -i 's/^\[global\]/[global]\n\tserver services = kdc, ldap/' "$W/dc/etc/smb.conf"
     # A real domain controller has it from the start.
     tool spn add ldap/dc.example.com 'DC$'
-    tool user create alice 'Alice-trial-1'
-    tool user create bob 'Bob-trial-1'
+    tool user create alice 'Alice-trial-one'
+    tool user create bob 'Bob-trial-one'
     background dc samba -i -M standard -s "$W/dc/etc/smb.conf"
     printf '[libdefaults]\n default_realm = EXAMPLE.COM\n dns_lookup_kdc = false\n rdns = false\n[realms]\n EXAMPLE.COM = {\n  kdc = 127.0.0.1\n }\n' > "$W/krb5.conf"
     grep -q "$NAME" /etc/hosts || echo "127.0.0.1 $NAME" >> /etc/hosts
@@ -81,7 +97,7 @@ start() {
 connect() {
     local user="$1" seconds="${2:-5}" password client
     shift $(($# < 2 ? $# : 2))
-    password="$(echo "${user:0:1}" | tr a-z A-Z)${user:1}-trial-1"
+    password="$(echo "${user:0:1}" | tr a-z A-Z)${user:1}-trial-one"
     # The web proxy of a container is not for this.
     env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
         DISPLAY=:94 KRB5_CONFIG="$W/krb5.conf" KRB5CCNAME="$W/tickets-$user" timeout $((seconds + 3)) \
@@ -107,8 +123,9 @@ stop() {
 
 case "${1:-}" in
     start | stop | restart | other) "$1" ;;
+    local) local_logon ;;
     join) shift; join "$@" ;;
     connect) shift; connect "$@" ;;
     log) cat "$W/service.log" ;;
-    *) sed -n '2,12p' "$0"; exit 1 ;;
+    *) sed -n '2,14p' "$0"; exit 1 ;;
 esac

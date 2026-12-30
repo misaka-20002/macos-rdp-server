@@ -31,7 +31,7 @@ use crate::{
     ContextNames, ContextSizes, CredentialUse, Credentials, CredentialsBuffers, DecryptionFlags, Error, ErrorKind,
     InitializeSecurityContextResult, Kerberos, KerberosConfig, Ntlm, PACKAGE_ID_NONE, PackageCapabilities, PackageInfo,
     Pku2u, Result, SecurityBuffer, SecurityBufferRef, SecurityPackageType, SecurityStatus, Sspi, SspiEx, SspiImpl,
-    builders, kerberos, ntlm, pku2u, rcg,
+    Username, UsernameParts, builders, kerberos, ntlm, pku2u, rcg,
 };
 
 pub const PKG_NAME: &str = "Negotiate";
@@ -44,6 +44,17 @@ pub static PACKAGE_INFO: LazyLock<PackageInfo> = LazyLock::new(|| PackageInfo {
     name: SecurityPackageType::Negotiate,
     comment: String::from("Microsoft Package Negotiator"),
 });
+
+/// Whether `listed` names an account without saying where it is, and `client` is that account, however it is qualified.
+///
+/// An account of the server itself has no name for its place that all clients agree on:
+/// depending on what the user typed, they send none, the server's name, their own computer's name or their domain.
+fn is_unqualified_match(listed: &Username, client: &Username) -> bool {
+    let UsernameParts::DownLevelLogonName(listed) = listed.parts() else {
+        return false;
+    };
+    listed.netbios_domain().is_none() && listed.account_name().eq_ignore_ascii_case(client.account_name())
+}
 
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
@@ -452,6 +463,7 @@ impl Negotiate {
                 // compared always has one unambiguous meaning (a UPN suffix is only ever matched against
                 // a UPN suffix, a NetBIOS domain only ever against a NetBIOS domain).
                 auth_data.username.eq_ignore_ascii_case(&username)
+                    || is_unqualified_match(&auth_data.username, &username)
             })
             .cloned()
             .map(Credentials::from)
@@ -1202,6 +1214,25 @@ mod u2u_tests {
         negotiate.authorizes_externally = true;
 
         assert!(negotiate.set_auth_identity().is_ok());
+    }
+
+    #[test]
+    fn only_a_listed_name_without_a_place_matches_from_everywhere() {
+        let matches =
+            |listed, client| is_unqualified_match(&Username::parse(listed).unwrap(), &Username::parse(client).unwrap());
+
+        for client in ["ann", "Ann", "MAC\\ann", ".\\ann", "ann@example.com"] {
+            assert!(matches("ann", client), "{client}");
+        }
+        for (listed, client) in [
+            ("ann", "bob"),
+            ("ann", "ann\\bob"),
+            ("MAC\\ann", "PC\\ann"),
+            ("ann@a", "ann@b"),
+            ("MAC\\ann", "ann"),
+        ] {
+            assert!(!matches(listed, client), "{listed} {client}");
+        }
     }
 
     #[test]

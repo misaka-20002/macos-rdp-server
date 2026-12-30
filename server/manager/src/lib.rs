@@ -254,7 +254,9 @@ impl<M: Mac> Manager<M> {
                 if let Err(error) = &person {
                     warn!(client, error = format!("{error:#}"), "logged on, but may not have a session");
                 }
-                let user = format!("{}@{realm}", name.join("/"));
+                let name = name.join("/");
+                // Without a domain it is a Mac account.
+                let user = if realm.is_empty() { name } else { format!("{name}@{realm}") };
                 let _ = heard.send(Heard::Knows(link, client, person.map_err(|_| user)));
             });
         }

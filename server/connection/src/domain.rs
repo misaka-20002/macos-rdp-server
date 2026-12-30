@@ -1,11 +1,14 @@
 //! Tries what each logon needs of the domain: a ticket for the Mac itself, with the Mac's key.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use ironrdp_tokio::reqwest::ReqwestNetworkClient;
 use link::check::{Answer, Domain};
 use sspi::generator::GeneratorState;
 use sspi::{ErrorKind, Kerberos};
+
+use crate::local::Local;
 
 /// Several domain controllers may have to be tried.
 const TIME: Duration = Duration::from_secs(15);
@@ -15,15 +18,17 @@ const TIME: Duration = Duration::from_secs(15);
 pub struct Checker {
     pub port: u16,
     pub names: Vec<String>,
-    /// None in tests, which have no domain.
+    /// None without a domain.
     pub domain: Option<crate::Domain>,
+    pub local: Option<Arc<Local>>,
 }
 
 impl Checker {
     pub async fn check(self) -> Domain {
-        let Self { port, names, domain } = self;
+        let Self { port, names, domain, local } = self;
         let Some(domain) = domain else {
-            return Domain { port, names, realm: None, answer: Answer::Works { ahead: 0 }, computer: None };
+            let local = local.map(|local| local.accounts());
+            return Domain { port, names, realm: None, answer: Answer::Works { ahead: 0 }, computer: None, local };
         };
         let (config, computer) = (domain.config.borrow().clone(), domain.computer.borrow().clone());
         let (realm, answer) = match Kerberos::new_server_from_config(config.kerberos_config, config.server_properties) {
@@ -33,7 +38,7 @@ impl Checker {
             }
             Err(error) => (None, Answer::Refused(error.to_string())),
         };
-        Domain { port, names, realm, answer, computer: Some(computer) }
+        Domain { port, names, realm, answer, computer: Some(computer), local: None }
     }
 }
 

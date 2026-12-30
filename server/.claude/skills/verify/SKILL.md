@@ -14,6 +14,7 @@ description: 通过实际运行 macOS RDP Server 的多人服务（server/）并
    - `restart` 再 `connect bob`：用自己存的新密码，还要能登录。
    - 同时运行 `connect alice 18` 和 `connect bob`：bob 只能看到自己的“没有权限”页（`log` 里的 `NoRight`）。
    - 改了加入域或登录密钥时：`other` 后 `connect bob` 要登录不了；`join` 要说出名字在 `svc-mac` 那里；`join --take yes` 后等 20 秒，`connect bob` 又能登录。期间一直连着的 `connect alice 60` 不能断。
+   - 改了登录时，也试没有域的登录：`local` 后 `connect bob`（客户端先提 Kerberos，再退到 NTLM，像 mstsc）和 `connect bob 3 '/auth-pkg-list:!kerberos,!u2u'` 都要能登录；`connect alice 3 /p:Bob-trial-one` 必须失败；连错 5 次后，正确的密码也要等 30 秒。之后 `start` 的服务对 `/auth-pkg-list:!kerberos,!u2u` 必须仍然拒绝。
    - 向 3394 端口发一段乱码，再 `connect bob`：服务要还在。
 4. **停止**：`try.sh stop`，失败时也要停。
 

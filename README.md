@@ -1,19 +1,21 @@
 # macOS RDP Server
 
-Makes a Mac a Remote Desktop host like a Windows PC. Several people share it, each with their own account in Active
-Directory and their own Mac desktop, one at a time. They connect with Remote Desktop Connection (`mstsc`).
+Makes a Mac a Remote Desktop host like a Windows PC. Several people share it, each with their own account and their own
+Mac desktop, one at a time. They connect with Remote Desktop Connection (`mstsc`).
 
 **To set it up, follow the [setup guide](docs/setup-guide.md) ([中文](docs/setup-guide.zh.md)).**
 
 **Work in progress.** There are no releases yet, and settings may change.
 
-- **Logon:** Kerberos only. The Mac has a computer account in the domain, which the setup window makes. macOS itself
-  doesn't join. `mstsc /remoteGuard` works, so Windows Hello for Business does too.
+- **Logon:** with accounts in Active Directory, by Kerberos only. The Mac has a computer account in the domain, which the
+  Admin Console makes. macOS itself doesn't join. `mstsc /remoteGuard` works, so Windows Hello for Business does too.
+- **Without a domain:** a switch in the Admin Console changes to local logon, with the name of the Mac account and a remote
+  password, by NTLM. That is weaker, so not for the open internet. Not tried with the real `mstsc` yet.
 - **Changing over:** whoever comes sees a page, and can ask the person who uses the Mac for it. Programs keep running.
 - **On the desktop:** the size of the client's window, its pointer shapes, keyboard, mouse and touch screen, clipboard with
   files, sound, and the client's drives, printers, microphone, camera, passkeys and security keys.
 - **Several monitors:** with "Use all my monitors" in mstsc, the Mac has a display for each of them. Not tried on a Mac yet.
-- **Not there:** the client's smart cards and USB devices, and logons without Active Directory.
+- **Not there:** the client's smart cards and USB devices.
 - **Updates:** if nobody gets to a desktop within 10 minutes, the version from before comes back by itself.
 
 What it protects and how is in [SECURITY.md](docs/SECURITY.md) (Chinese).
