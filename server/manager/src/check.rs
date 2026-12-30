@@ -10,7 +10,8 @@ use tokio::net::UnixStream;
 
 use crate::turns::LOGIN_WINDOW;
 
-const APP: &str = "/Applications/macOS RDP Server.app";
+/// See service.sh, which installs it there.
+const SERVICE: &str = "/Library/Application Support/macrdp-main-service/service.sh";
 
 /// A Mac account that a domain account belongs to, or that may be used remotely.
 #[derive(Clone, Debug)]
@@ -62,11 +63,17 @@ pub enum Service {
 }
 
 fn finding(level: Level, what: Text) -> Finding {
-    Finding { level, what, more: None, command: None }
+    Finding { level, what, more: None, fix: Vec::new() }
 }
 
 fn more(level: Level, what: Text, more: Text) -> Finding {
     Finding { more: Some(more), ..finding(level, what) }
+}
+
+/// The arguments for service.sh. An account whose name could mean something else in a shell gets none.
+fn fix(what: &str, account: &str) -> Vec<String> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+    if account.chars().all(plain) { vec![what.to_owned(), account.to_owned()] } else { Vec::new() }
 }
 
 /// What to show if the manager itself can't be asked.
@@ -168,13 +175,13 @@ fn people(known: &Known, found: &mut Vec<Finding>) {
                 Level::Note,
                 l(format!("{account} 没有对应的域账户"), format!("No domain account belongs to {account}")),
                 l(
-                    "这个 Mac 账户只能在本机用。要远程用，就把域账户写进用户名单，或在它里面设置 Platform SSO。",
-                    "It can only be used at the Mac. Name its domain account in the list of users, or set up Platform \
+                    "这个 Mac 账户只能在本机用。要远程用，就在这里加上它的域账户，或在它里面设置 Platform SSO。",
+                    "It can only be used at the Mac. Add its domain account in the setup window, or set up Platform \
                      SSO in it.",
                 ),
             ),
             (false, false, _) => Finding {
-                command: Some(format!("sudo dseditgroup -o edit -a {account} -t user {}", crate::GROUP)),
+                fix: fix("allow", account),
                 ..more(
                     Level::Note,
                     l(format!("{account}（{users}）没有远程登录权限"), format!("{account} ({users}) may not log on remotely")),
@@ -189,7 +196,7 @@ fn people(known: &Known, found: &mut Vec<Finding>) {
                 l(format!("{account}（{users}）可以连接"), format!("{account} ({users}) can connect")),
             ),
             (false, true, false) => Finding {
-                command: Some(format!("sudo \"{APP}/Contents/MacOS/macrdp\" --login-card pair {account}")),
+                fix: fix("pair", account),
                 ..more(
                     Level::Note,
                     l(
@@ -273,7 +280,7 @@ fn system(known: &Known, found: &mut Vec<Finding>) {
     let system = &known.system;
     if let Some(minutes @ 1..) = system.sleeps_after {
         found.push(Finding {
-            command: Some("sudo pmset -c sleep 0".to_owned()),
+            fix: vec!["awake".to_owned()],
             ..more(
                 Level::Note,
                 l(format!("Mac 闲置 {minutes} 分钟后会睡眠"), format!("The Mac goes to sleep after {minutes} minutes")),
@@ -319,6 +326,10 @@ pub async fn ask(places: &Places, manager: u32) -> Result<Vec<Finding>> {
     Ok(found)
 }
 
+fn command(finding: &Finding) -> Option<String> {
+    (!finding.fix.is_empty()).then(|| format!("sudo \"{SERVICE}\" {}", finding.fix.join(" ")))
+}
+
 /// For the Terminal.
 pub fn print(found: &[Finding], chinese: bool) -> String {
     let text = |text: &Text| if chinese { text.zh.clone() } else { text.en.clone() };
@@ -330,7 +341,7 @@ pub fn print(found: &[Finding], chinese: bool) -> String {
             Level::Bad => "✗",
         };
         out += &format!("{sign} {}\n", text(&finding.what));
-        for line in finding.more.iter().map(text).chain(finding.command.clone()) {
+        for line in finding.more.iter().map(text).chain(command(finding)) {
             out += &format!("    {line}\n");
         }
     }
@@ -407,6 +418,15 @@ mod tests {
             (Level::Note, "The Mac goes to sleep after 10 minutes"),
         ];
         assert_eq!(not_good(&known), expected.map(|(level, what)| (level, what.to_owned())));
+    }
+
+    #[test]
+    fn a_fix_is_offered_only_for_names_that_are_safe_in_a_shell() {
+        assert_eq!(fix("allow", "bob.b-1"), ["allow", "bob.b-1"]);
+        assert!(fix("allow", "bob;x").is_empty());
+        let mut known = good();
+        known.accounts = Ok(vec![account("bob", &["bob@EXAMPLE.COM"], true, false)]);
+        assert!(print(&findings(&known), false).contains("service.sh\" pair bob\n"));
     }
 
     #[test]

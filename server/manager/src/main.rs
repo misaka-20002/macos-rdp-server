@@ -105,6 +105,13 @@ async fn main() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("check") {
         return check(std::env::args().skip(2).collect()).await;
     }
+    // `manager card pair|unpair <Mac account>`, as root.
+    #[cfg(target_os = "macos")]
+    if std::env::args().nth(1).as_deref() == Some("card") {
+        // It has a runtime of its own.
+        let done = std::thread::spawn(|| login_card::manage(std::env::args().skip(2))).join();
+        return done.unwrap_or_else(|_| anyhow::bail!("it failed"));
+    }
     let args = Args::parse();
     #[cfg(target_os = "macos")]
     return tokio::task::LocalSet::new().run_until(mac::run(args)).await;

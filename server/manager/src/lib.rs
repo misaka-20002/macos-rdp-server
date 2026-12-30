@@ -18,8 +18,6 @@ pub mod turns;
 use check::{Account, Known, Permissions, Service, System};
 use turns::{Event, Facts, Order, Person, Screen, Turns};
 
-/// The Mac's group for people who may log on remotely, as in macrdp's `rights.rs`.
-pub const GROUP: &str = "macrdp_remote_users";
 /// How long the parts may take to answer a check.
 pub const CHECK_TIME: Duration = Duration::from_secs(20);
 

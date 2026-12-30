@@ -11,6 +11,7 @@ clipboard (with files), sound, the client's drives, printers, microphone, camera
 | `manager` | Knows who uses the Mac and decides who is next: `turns.rs`, which does nothing by itself and is tested on a simulated Mac. Runs as root, without network |
 | `agent` | One in each login session and one at the login window: the desktop as H.264, keyboard, mouse, clipboard, sound, the client's drives as volumes and its printers as print queues, its microphone, camera and authenticator, the question to the person there, locking. Doesn't speak RDP. Shares macrdp's code by path and by two links in `agent/src` |
 | `link` | What they say to each other |
+| `setup` | The window for all of the Mac: installs and updates, shows the check with a button for what it can put right, lets people in. `service.sh` does the work |
 | `clip` | Between the clipboard messages of `link` and IronRDP's clipboard channel, for the service and the agent |
 
 Clipboard, sound, drives, printers, microphone, camera and authenticator belong to the desktop that the client sees (`connection/src/devices.rs`). While it sees a page, the
@@ -26,14 +27,24 @@ team, each in the account that it belongs to.
 
 The manager also checks the whole setup (`manager/src/check.rs`): the connection service gets a ticket from the domain
 with the keytab, as a logon does, the agents say what macOS allows them, and the manager looks at the accounts and the
-Mac itself. `trial.sh check` shows it, and the settings window is to show the same.
+Mac itself. The setup window and `trial.sh check` show it.
 
 `cargo test` runs on Linux too; `connection/src/tests.rs` lets two real clients take a pretended Mac from each other 10
-times. On a Mac with the front door set up:
+times. On a Mac:
 
 ```
 ./trial.sh build
+open "target/main-service/macOS RDP Setup.app"
+```
+
+or, without the window:
+
+```
 sudo ./trial.sh on --names mac.example.com     # port 3393, beside the installed server
 ./trial.sh check         # for administrators: says what works, and what to do about the rest
 sudo ./trial.sh off
 ```
+
+An update keeps the port, the names, the keytab, the certificate and the list of users. The first installation takes the
+keytab and the users of the front door of `../macrdp-kerberos`, if there is one and no other keytab is chosen. The
+virtual display is Apple's undocumented `CGVirtualDisplay`, as in other programs of this kind: macOS has no public one.

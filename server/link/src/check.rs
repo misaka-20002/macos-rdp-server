@@ -29,8 +29,8 @@ pub struct Finding {
     pub what: Text,
     /// What it means, or what to do.
     pub more: Option<Text>,
-    /// Does it, in the Terminal.
-    pub command: Option<String>,
+    /// What `service.sh` puts it right with, or nothing.
+    pub fix: Vec<String>,
 }
 
 /// What the connection service knows about itself and its domain.
