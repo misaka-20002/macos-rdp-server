@@ -32,7 +32,6 @@
 use std::ffi::c_void;
 use std::os::raw::c_char;
 use std::ptr;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{anyhow, Result};
 
@@ -177,11 +176,8 @@ extern "C" {
     ) -> OsStatus;
 }
 
-/// How many feeds this process has.
-static FEEDS: AtomicUsize = AtomicUsize::new(0);
-
-/// Whether an app takes pictures from the macrdp Camera. `None` when nobody can say, as with an extension from before
-/// it counted the apps, while it is fed.
+/// Whether an app takes pictures from the macrdp Camera. `None` when nobody can say. With an extension from before it
+/// counted the apps, a feed looks like one too.
 pub fn in_use() -> Option<bool> {
     // SAFETY: as in `CameraFeed::new`.
     unsafe {
@@ -189,13 +185,7 @@ pub fn in_use() -> Option<bool> {
         if let Some(apps) = cf_string_property(device, APPS) {
             return apps.parse::<u32>().ok().map(|apps| apps > 0);
         }
-        let fed = || FEEDS.load(Ordering::SeqCst) > 0;
-        if fed() {
-            return None;
-        }
-        let running = u32_property(device, K_CMIO_DEVICE_PROPERTY_IS_RUNNING_SOMEWHERE)?;
-        // A feed may have started in the meantime.
-        (!fed()).then_some(running != 0)
+        u32_property(device, K_CMIO_DEVICE_PROPERTY_IS_RUNNING_SOMEWHERE).map(|running| running != 0)
     }
 }
 
@@ -284,10 +274,8 @@ impl CameraFeed {
             if st != 0 || queue.is_null() {
                 return Err(anyhow!("CMIOStreamCopyBufferQueue OSStatus {st}"));
             }
-            FEEDS.fetch_add(1, Ordering::SeqCst);
             let st = CMIODeviceStartStream(device_id, sink_stream_id);
             if st != 0 {
-                FEEDS.fetch_sub(1, Ordering::SeqCst);
                 CFRelease(queue);
                 return Err(anyhow!("CMIODeviceStartStream OSStatus {st}"));
             }
@@ -392,7 +380,6 @@ impl Drop for CameraFeed {
         // SAFETY: ids/queue are valid for the feed's lifetime.
         unsafe {
             CMIODeviceStopStream(self.device_id, self.sink_stream_id);
-            FEEDS.fetch_sub(1, Ordering::SeqCst);
             if !self.queue.is_null() {
                 CFRelease(self.queue);
             }

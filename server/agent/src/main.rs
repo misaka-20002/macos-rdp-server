@@ -265,6 +265,8 @@ fn helper() -> Option<i32> {
     let mut next = || args.next().unwrap_or_default();
     match what.as_str() {
         input_source::NEXT_ARG => Some(input_source::run_next()),
+        recorders::CAMERA_ARG => Some(recorders::run(link::Recorder::Camera)),
+        recorders::MICROPHONE_ARG => Some(recorders::run(link::Recorder::Microphone)),
         virtual_display::SELECT_MODE_ARG => Some(virtual_display::run_select_mode_helper(&next())),
         virtual_display::ARRANGE_ARG => {
             Some(virtual_display::run_arrange_helper(&next(), next() == virtual_display::FOR_SESSION_ARG))

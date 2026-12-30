@@ -200,11 +200,18 @@ impl Devices {
 
     /// The client may have it, and wants to know when it is used.
     pub fn watch(&mut self, recorder: Recorder, permit: u32, to: &Outgoing) {
-        let watched = Some(Watched::new(recorder, permit, to));
-        match recorder {
-            Recorder::Camera => self.camera_watch = watched,
-            Recorder::Microphone => self.microphone_watch = watched,
+        let watch = match recorder {
+            Recorder::Camera => &mut self.camera_watch,
+            Recorder::Microphone => &mut self.microphone_watch,
+        };
+        // It goes on when the same desktop is shown anew, as in another size.
+        if watch.as_ref().is_some_and(|watch| watch.permit == permit) {
+            return;
         }
+        // The old one says something last.
+        *watch = None;
+        let watched = Watched::new(recorder, permit, to);
+        *watch = watched.inspect_err(|error| warn!(?recorder, error = format!("{error:#}"), "it stays off")).ok();
     }
 
     /// What no app uses any more ends here.
