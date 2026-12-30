@@ -78,7 +78,7 @@ struct Sign: View {
     }
 }
 
-/// Outside of all screens, and looks like one that is used.
+/// Can be below the screen, and looks like one that is used.
 private final class Elsewhere: NSWindow {
     override func constrainFrameRect(_ frame: NSRect, to screen: NSScreen?) -> NSRect { frame }
     override var isKeyWindow: Bool { true }
@@ -128,13 +128,15 @@ final class OneWindow: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { true }
 
-    /// Draws the window into a PNG file, for looking at its layout. Nobody sees it meanwhile. macOS has to allow the
+    /// Draws the window into a PNG file, for looking at its layout, below the screen. macOS has to allow the
     /// program that starts this to record the screen.
     func render(to path: String) -> Bool {
         NSApplication.shared.setActivationPolicy(.accessory)
         let window = make(Elsewhere.self)
         window.appearance = NSAppearance(named: .aqua)
-        window.setFrameOrigin(NSPoint(x: -9000, y: -9000))
+        // macOS only draws what is on a screen: one line of it.
+        let screen = NSScreen.screens.first?.frame ?? .zero
+        window.setFrameOrigin(NSPoint(x: screen.minX, y: screen.minY - window.frame.height + 1))
         window.orderBack(nil)
         RunLoop.current.run(until: Date().addingTimeInterval(1.5))
         let picture = Process()
