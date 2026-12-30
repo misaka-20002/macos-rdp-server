@@ -212,7 +212,7 @@ mod for_macrdp {
     }
 
     pub mod multi_monitor {
-        /// It stays empty: only the main display is shown.
+        /// The client's monitors and the display of each, if there are several.
         pub type ActiveMonitors = std::sync::Arc<std::sync::Mutex<Option<(crate::monitor_layout::Layout, Vec<u32>)>>>;
     }
 

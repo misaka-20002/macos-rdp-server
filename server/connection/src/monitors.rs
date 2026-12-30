@@ -1,0 +1,87 @@
+//! The client's monitors: one as large as its window, or several if it uses all of its monitors.
+
+use ironrdp_displaycontrol::pdu::MonitorLayoutEntry;
+use ironrdp_pdu::gcc::{Monitor, MonitorFlags};
+
+use crate::monitor_layout::Layout;
+use crate::LARGEST;
+
+fn monitor((left, top): (i32, i32), (width, height): (i32, i32)) -> Monitor {
+    // The main one is at the origin.
+    let flags = if (left, top) == (0, 0) { MonitorFlags::PRIMARY } else { MonitorFlags::empty() };
+    Monitor { left, top, right: left + width - 1, bottom: top + height - 1, flags }
+}
+
+pub fn one((width, height): (u16, u16)) -> Layout {
+    let monitor = monitor((0, 0), (width.max(1).into(), height.max(1).into()));
+    Layout::from_client(&[monitor]).expect("one monitor always has a layout")
+}
+
+/// What a client changes to while it is connected. If its monitors can't be used, only the main one is.
+pub fn asked_for(entries: &[MonitorLayoutEntry]) -> Option<Layout> {
+    several(entries).or_else(|| {
+        let entry = entries.iter().find(|entry| entry.is_primary()).or(entries.first())?;
+        let (width, height) = entry.dimensions();
+        // H.264 takes even sizes only.
+        let part = |pixels: u32, most: u16| u16::try_from(pixels).unwrap_or(most).clamp(200, most) & !1;
+        Some(one((part(width, LARGEST.width), part(height, LARGEST.height))))
+    })
+}
+
+fn several(entries: &[MonitorLayoutEntry]) -> Option<Layout> {
+    let monitors: Option<Vec<_>> = entries
+        .iter()
+        .map(|entry| {
+            // Nothing larger is taken, and the edges are calculated from it.
+            let side = |pixels: u32| u16::try_from(pixels).ok().map(i32::from);
+            let place = |at: i32| (-0xFFFF..=0xFFFF).contains(&at).then_some(at);
+            let (left, top) = if entry.is_primary() { (0, 0) } else { entry.position()? };
+            let (width, height) = entry.dimensions();
+            Some(monitor((place(left)?, place(top)?), (side(width)?, side(height)?)))
+        })
+        .collect();
+    Layout::from_mid_session(&monitors?, (LARGEST.width, LARGEST.height))
+}
+
+/// As an agent is told of them.
+pub fn for_agent(layout: &Layout) -> Vec<link::Monitor> {
+    let places = layout.client_monitors().iter().zip(layout.monitors());
+    places
+        .map(|(client, monitor)| link::Monitor {
+            left: client.left,
+            top: client.top,
+            width: monitor.width,
+            height: monitor.height,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(primary: bool, at: (i32, i32), (width, height): (u32, u32)) -> MonitorLayoutEntry {
+        if primary {
+            return MonitorLayoutEntry::new_primary(width, height).unwrap();
+        }
+        MonitorLayoutEntry::new_secondary(width, height).unwrap().with_position(at.0, at.1).unwrap()
+    }
+
+    #[test]
+    fn the_client_s_monitors_keep_their_places() {
+        let layout = asked_for(&[entry(false, (-1920, 100), (1920, 1080)), entry(true, (0, 0), (3840, 2160))]).unwrap();
+        assert_eq!((layout.desktop(), layout.primary()), ((5760, 2160), 1));
+        let monitor = |left, top, width, height| link::Monitor { left, top, width, height };
+        assert_eq!(for_agent(&layout), [monitor(-1920, 100, 1920, 1080), monitor(0, 0, 3840, 2160)]);
+    }
+
+    #[test]
+    fn of_monitors_that_can_t_be_used_the_main_one_is() {
+        for other in [(1000, 0), (70_000, 0)] {
+            let layout = asked_for(&[entry(false, other, (1920, 1080)), entry(true, (0, 0), (1600, 901))]).unwrap();
+            assert_eq!(layout, one((1600, 900)));
+        }
+        assert_eq!(asked_for(&[entry(true, (0, 0), (8192, 8192))]), Some(one((4096, 2304))));
+        assert_eq!(asked_for(&[]), None);
+    }
+}

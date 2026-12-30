@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{ensure, Result};
 use link::control::{self, Pin, Places};
-use link::{FromAgent, Keyboard, ToAgent};
+use link::{FromAgent, Keyboard, Monitor, ToAgent};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::time::Instant;
@@ -18,11 +18,11 @@ use tracing::{info, warn};
 pub type Outgoing = UnboundedSender<(FromAgent, Vec<u8>)>;
 
 /// What the connection service wants to be shown.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Wanted {
     pub show: u32,
     pub permit: u32,
-    pub size: (u16, u16),
+    pub monitors: Vec<Monitor>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub keyboard: Keyboard,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -45,8 +45,8 @@ pub trait Desktop {
     /// Asks the person at the desktop whether `name` may have the Mac.
     fn ask(&self, name: &str, withdrawn: Arc<AtomicBool>, answer: Box<dyn FnOnce(bool) + Send>);
     fn type_pin(&self, pin: Pin);
-    /// The client has seen a picture.
-    fn seen(&mut self);
+    /// The client has seen a picture of this monitor.
+    fn seen(&mut self, monitor: usize);
     fn input(&mut self, message: &ToAgent);
     /// The client's end of a device, with the bytes of the message. What the desktop says goes to `to` with the
     /// `permit`, until it is hidden.
@@ -110,8 +110,8 @@ impl<D: Desktop> Agent<D> {
             }
             Event::Orders(order) => self.order(order),
             Event::Says(message, bytes) => match message {
-                ToAgent::Show { show, permit, size, keyboard, fingers } => {
-                    self.wanted = Some(Wanted { show, permit, size, keyboard, fingers });
+                ToAgent::Show { show, permit, monitors, keyboard, fingers } => {
+                    self.wanted = Some(Wanted { show, permit, monitors, keyboard, fingers });
                     self.failed = None;
                     self.shown = false;
                     self.show();
@@ -120,7 +120,7 @@ impl<D: Desktop> Agent<D> {
                     self.wanted = None;
                     self.hide();
                 }
-                ToAgent::Seen => self.desktop.seen(),
+                ToAgent::Seen { monitor } => self.desktop.seen(monitor.into()),
                 _ if !self.shown => {}
                 ToAgent::Sound | ToAgent::Clipboard(_) | ToAgent::Microphone { .. } | ToAgent::Camera { .. } | ToAgent::Drives | ToAgent::Printers | ToAgent::Worked { .. } | ToAgent::Authenticator | ToAgent::Authenticated { .. } => {
                     if let (Some(permit), Some(service)) = (self.permit, &self.service) {
@@ -220,7 +220,7 @@ impl<D: Desktop> Agent<D> {
 
     /// The pictures go on, or start again, or it is clear that they don't.
     fn check(&mut self) {
-        let (true, Some(wanted), Some(service)) = (self.shown, self.wanted, &self.service) else { return };
+        let (true, Some(wanted), Some(service)) = (self.shown, &self.wanted, &self.service) else { return };
         let now = Instant::now();
         if self.failed.is_some_and(|(_, last)| now - last < TRY_AGAIN) {
             return;
@@ -236,7 +236,7 @@ impl<D: Desktop> Agent<D> {
             return self.hide();
         }
         self.failed = Some((since, now));
-        self.desktop.show(&wanted, service);
+        self.desktop.show(wanted, service);
     }
 }
 
@@ -379,7 +379,7 @@ mod tests {
         fn type_pin(&self, _: Pin) {
             self.note("pin");
         }
-        fn seen(&mut self) {}
+        fn seen(&mut self, _: usize) {}
         fn input(&mut self, _: &ToAgent) {
             self.note("input");
         }
@@ -420,7 +420,8 @@ mod tests {
     }
 
     fn show(permit: u32) -> Event {
-        says(ToAgent::Show { show: 1, permit, size: (800, 600), keyboard: Keyboard::default(), fingers: 0 })
+        let monitors = vec![Monitor { left: 0, top: 0, width: 800, height: 600 }];
+        says(ToAgent::Show { show: 1, permit, monitors, keyboard: Keyboard::default(), fingers: 0 })
     }
 
     fn says(message: ToAgent) -> Event {

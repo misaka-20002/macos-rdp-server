@@ -190,6 +190,8 @@ A yellow sign doesn't keep anyone from connecting. It says, for example, that Fi
 
 For USB sticks that are plugged in later, also tick "Drives that I plug in later" under Drives.
 
+With several monitors, tick "Use all my monitors for the remote session" under Display (`use multimon:i:1`): the Mac then has a display for each of them.
+
 3. Click "Connect" and log on with the domain account. Some Windows PCs don't use Kerberos this way, and the logon is refused. Use the command below then.
 
 To use the domain account that is logged on to Windows, also with Windows Hello for Business, and type no password. This always uses Kerberos:

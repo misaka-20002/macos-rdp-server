@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 /// Both sides have to have the same.
-pub const VERSION: u32 = 11;
+pub const VERSION: u32 = 12;
 
 /// A check of a Mac with many accounts has a long answer.
 const MAX_VALUE: usize = 1024 * 1024;
@@ -65,28 +65,37 @@ pub struct PointerShape {
     pub hot: (u16, u16),
 }
 
+/// One of the client's monitors, in pixels. The main one is at (0, 0), so others may have negative positions.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Monitor {
+    pub left: i32,
+    pub top: i32,
+    pub width: u16,
+    pub height: u16,
+}
+
 /// From the connection service to an agent.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ToAgent {
-    /// Send the desktop from now on, `size` pixels large, if the manager gave the same `permit`. `show` is new each
-    /// time. `fingers` is how many the client's touch screen takes, or 0.
-    Show { show: u32, permit: u32, size: (u16, u16), keyboard: Keyboard, fingers: u16 },
+    /// Send the desktop from now on, as large as these monitors, if the manager gave the same `permit`. `show` is new
+    /// each time. `fingers` is how many the client's touch screen takes, or 0.
+    Show { show: u32, permit: u32, monitors: Vec<Monitor>, keyboard: Keyboard, fingers: u16 },
     /// Send nothing more. Keys that are still down are let go.
     Hide,
-    /// The client has one more of the pictures. See [`IN_FLIGHT`].
-    Seen,
+    /// The client has one more of the pictures of this monitor. See [`IN_FLIGHT`].
+    Seen { monitor: u8 },
     /// A key by its PC scan code.
     Key { code: u8, extended: bool, down: bool },
     /// A UTF-16 unit, from a client's on-screen keyboard.
     Unicode { unit: u16, down: bool },
     /// Num Lock and the like, as RDP's TS_SYNC flags.
     Locks { flags: u8 },
-    /// Positions are pixels of the pictures.
+    /// Positions are pixels from the top left corner of the rectangle around all monitors.
     Move { x: u16, y: u16 },
     Click { x: u16, y: u16, button: Button, down: bool },
     /// The mouse went this far, and maybe a button changed there.
     Nudge { x: i32, y: i32, button: Option<(Button, bool)> },
-    /// All fingers that changed at the same time.
+    /// All fingers that changed at the same time. Positions are pixels from the corner of the main monitor.
     Fingers(Vec<Finger>),
     /// 120 is one notch. Up and right are positive.
     Wheel { x: i16, y: i16 },
@@ -110,7 +119,7 @@ pub enum ToAgent {
     Authenticated { ask: u32, done: bool },
 }
 
-/// How many pictures an agent sends before the client has seen the first of them.
+/// How many pictures of a monitor an agent sends before the client has seen the first of them.
 pub const IN_FLIGHT: usize = 3;
 
 /// From an agent to the connection service.
@@ -118,8 +127,9 @@ pub const IN_FLIGHT: usize = 3;
 pub enum FromAgent {
     /// The first message.
     Hello { version: u32 },
-    /// A picture in H.264 (Annex B) comes with this. The first one of each `show` is a key frame.
-    Picture { show: u32, width: u16, height: u16, key: bool },
+    /// A picture of the monitor with this number in the list, in H.264 (Annex B), comes with this. The first one of each
+    /// monitor is a key frame. A monitor that the Mac has no display for gets none.
+    Picture { show: u32, monitor: u8, width: u16, height: u16, key: bool },
     /// The pointer has this shape now, or is hidden. Its pixels come with this: blue, green, red, alpha, the lowest row
     /// first.
     Pointer { show: u32, shape: Option<PointerShape> },
@@ -172,7 +182,7 @@ mod tests {
 
     #[tokio::test]
     async fn messages_arrive_as_they_were_sent() {
-        let picture = FromAgent::Picture { show: 7, width: 1920, height: 1080, key: true };
+        let picture = FromAgent::Picture { show: 7, monitor: 0, width: 1920, height: 1080, key: true };
         let mut wire = Vec::new();
         write(&mut wire, &picture, &[1, 2, 3]).await.unwrap();
         write(&mut wire, &ToAgent::Hide, &[]).await.unwrap();

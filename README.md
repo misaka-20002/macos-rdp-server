@@ -12,7 +12,8 @@ Directory and their own Mac desktop, one at a time. They connect with Remote Des
 - **Changing over:** whoever comes sees a page, and can ask the person who uses the Mac for it. Programs keep running.
 - **On the desktop:** the size of the client's window, its pointer shapes, keyboard, mouse and touch screen, clipboard with
   files, sound, and the client's drives, printers, microphone, camera, passkeys and security keys.
-- **Not there:** several monitors, UDP, the client's smart cards and USB devices, and logons without Active Directory.
+- **Several monitors:** with "Use all my monitors" in mstsc, the Mac has a display for each of them. Not tried on a Mac yet.
+- **Not there:** UDP, the client's smart cards and USB devices, and logons without Active Directory.
 - **Updates:** if nobody gets to a desktop within 10 minutes, the version from before comes back by itself.
 
 What it protects and how is in [SECURITY.md](docs/SECURITY.md) (Chinese).

@@ -13,6 +13,8 @@ use tokio::time::Instant;
 use tracing::{info, warn};
 
 use crate::devices::{Agent, Devices};
+use crate::monitor_layout::Layout;
+use crate::monitors;
 use crate::page::{button_at, words, Words};
 use crate::pointer::Pointer;
 
@@ -29,13 +31,13 @@ const ENTER: u8 = 0x1C;
 
 /// The client's side.
 pub trait Client {
-    /// A page for a window of this size.
-    fn page(&mut self, size: (u16, u16), words: &Words, keyboard: u32);
-    /// Pictures of this size follow.
-    fn desktop(&mut self, width: u16, height: u16);
+    /// A page on the main monitor of this window.
+    fn page(&mut self, window: &Layout, words: &Words, keyboard: u32);
+    /// Pictures for these monitors follow.
+    fn desktop(&mut self, screen: &Layout);
     fn pointer(&mut self, pointer: Pointer);
-    /// The number of the picture, or None if it wasn't sent.
-    fn picture(&mut self, h264: &[u8]) -> Option<u32>;
+    /// All pictures of a monitor have the same size. The number of this one, or None if it wasn't sent.
+    fn picture(&mut self, monitor: usize, size: (u16, u16), h264: &[u8]) -> Option<u32>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -67,15 +69,15 @@ pub struct Stage<C> {
     page: Option<Page>,
     desktop: Option<Desktop>,
     show: u32,
-    /// Pictures that the client hasn't confirmed.
-    unseen: VecDeque<(u32, Instant)>,
+    /// Pictures that the client hasn't confirmed, and their monitors.
+    unseen: VecDeque<(u32, u8, Instant)>,
     /// The client doesn't confirm pictures.
     silent: bool,
     /// The first picture of this desktop, until it is confirmed.
     first: Option<u32>,
     /// What the client's window had last, and what it has now.
-    window: (u16, u16),
-    new_window: Option<((u16, u16), Instant)>,
+    window: Layout,
+    new_window: Option<(Layout, Instant)>,
     keyboard: Keyboard,
     /// Of the client's touch screen.
     fingers: u16,
@@ -87,7 +89,7 @@ impl<C: Client> Stage<C> {
     /// Shows nothing until it is told to.
     pub fn new(
         client: C,
-        window: (u16, u16),
+        window: Layout,
         keyboard: Keyboard,
         fingers: u16,
         devices: Rc<RefCell<Devices>>,
@@ -127,7 +129,7 @@ impl<C: Client> Stage<C> {
     }
 
     fn draw(&mut self) {
-        self.client.page(self.window, &words(self.page.as_ref()), self.keyboard.layout);
+        self.client.page(&self.window, &words(self.page.as_ref()), self.keyboard.layout);
     }
 
     /// Shows a page. None is the one without the manager.
@@ -164,7 +166,7 @@ impl<C: Client> Stage<C> {
         self.tell(ToAgent::Show {
             show: self.show,
             permit: desktop.permit,
-            size: self.window,
+            monitors: monitors::for_agent(&self.window),
             keyboard: self.keyboard,
             fingers: self.fingers,
         });
@@ -195,16 +197,16 @@ impl<C: Client> Stage<C> {
         }
     }
 
-    /// The client's window changes its size, maybe not for the last time.
-    pub fn window_changes(&mut self, window: (u16, u16)) {
+    /// The client's window changes its size or its monitors, maybe not for the last time.
+    pub fn window_changes(&mut self, window: Layout) {
         self.new_window = Some((window, Instant::now()));
     }
 
-    fn resize(&mut self, window: (u16, u16)) {
+    fn resize(&mut self, window: Layout) {
         if window == self.window {
             return;
         }
-        info!(?window, before = ?self.window, "the client's window has a new size");
+        info!(now = ?window.monitors(), before = ?self.window.monitors(), "the client's window has a new size");
         self.window = window;
         match self.on {
             On::Page => self.draw(),
@@ -216,8 +218,8 @@ impl<C: Client> Stage<C> {
     pub fn agent_says(&mut self, uid: u32, message: &FromAgent, bytes: &[u8]) -> Option<u32> {
         let desktop = self.desktop.as_ref().filter(|desktop| desktop.uid == uid)?;
         match *message {
-            FromAgent::Picture { show, width, height, key } if show == self.show => {
-                self.picture(width, height, key, bytes);
+            FromAgent::Picture { show, monitor, width, height, key } if show == self.show => {
+                self.picture(monitor, (width, height), key, bytes);
             }
             // It can come before the first picture, and not again.
             FromAgent::Pointer { show, shape } if show == self.show => {
@@ -246,30 +248,32 @@ impl<C: Client> Stage<C> {
         None
     }
 
-    fn picture(&mut self, width: u16, height: u16, key: bool, h264: &[u8]) {
+    fn picture(&mut self, monitor: u8, (width, height): (u16, u16), key: bool, h264: &[u8]) {
         if self.on == On::Opening {
             if !key {
                 return;
             }
-            info!(width, height, ms = self.since.elapsed().as_millis(), "the desktop's first picture is there");
-            self.client.desktop(width, height);
+            info!(monitor, width, height, ms = self.since.elapsed().as_millis(), "the desktop's first picture is there");
+            // One monitor is as large as its pictures, which can be a little smaller than the window.
+            let single = self.window.monitors().len() == 1;
+            self.client.desktop(&if single { monitors::one((width, height)) } else { self.window.clone() });
             self.change(On::Desktop);
             let desktop = self.desktop.as_ref().filter(|desktop| desktop.uid != LOGIN_WINDOW);
             if let Some(agent) = desktop.and_then(|desktop| desktop.agent.as_ref()) {
                 self.devices.borrow_mut().desktop_comes(agent);
             }
         }
-        let sent = self.client.picture(h264);
+        let sent = self.client.picture(monitor.into(), (width, height), h264);
         if let Some(number) = sent {
             if self.first.is_none() && self.unseen.is_empty() && key {
                 self.first = Some(number);
             }
             if !self.silent {
-                self.unseen.push_back((number, Instant::now()));
+                self.unseen.push_back((number, monitor, Instant::now()));
                 return;
             }
         }
-        self.tell(ToAgent::Seen);
+        self.tell(ToAgent::Seen { monitor });
     }
 
     /// The client has decoded this picture and those before it. `silent` if it won't confirm the next ones.
@@ -281,17 +285,15 @@ impl<C: Client> Stage<C> {
             info!(uid, ms = self.since.elapsed().as_millis(), "the client shows the desktop");
         }
         self.silent = silent;
-        while self.unseen.front().is_some_and(|(sent, _)| silent || *sent <= number) {
-            self.unseen.pop_front();
-            self.tell(ToAgent::Seen);
+        while let Some((_, monitor, _)) = self.unseen.pop_front_if(|(sent, ..)| silent || *sent <= number) {
+            self.tell(ToAgent::Seen { monitor });
         }
     }
 
     /// The permit of a desktop that takes too long.
     pub fn tick(&mut self) -> Option<u32> {
-        while self.unseen.front().is_some_and(|(_, at)| at.elapsed() > UNSEEN) {
-            self.unseen.pop_front();
-            self.tell(ToAgent::Seen);
+        while let Some((_, monitor, _)) = self.unseen.pop_front_if(|(.., at)| at.elapsed() > UNSEEN) {
+            self.tell(ToAgent::Seen { monitor });
         }
         if let Some((window, _)) = self.new_window.take_if(|(_, at)| at.elapsed() >= SETTLED) {
             self.resize(window);
@@ -345,7 +347,11 @@ impl<C: Client> Stage<C> {
         if self.on == On::Page {
             // Pressing is enough: not every client tells of the release at the same place.
             return match *event {
-                MouseEvent::Button { x, y, button: MouseButton::Left, pressed: true } => self.press(x, y),
+                MouseEvent::Button { x, y, button: MouseButton::Left, pressed: true } => {
+                    // The mouse counts from the corner of all monitors, a finger from the main one's.
+                    let main = self.window.monitors()[self.window.primary()];
+                    self.press(x.checked_sub(main.x)?, y.checked_sub(main.y)?)
+                }
                 _ => None,
             };
         }
@@ -374,7 +380,8 @@ impl<C: Client> Stage<C> {
     }
 
     fn press(&self, x: u16, y: u16) -> Option<Choice> {
-        let hit = button_at(self.window, &words(self.page.as_ref()), (x, y));
+        let main = self.window.monitors()[self.window.primary()];
+        let hit = button_at((main.width, main.height), &words(self.page.as_ref()), (x, y));
         info!(x, y, ?hit, "a press on the page");
         hit
     }
@@ -391,6 +398,7 @@ impl<C: Client> Stage<C> {
 mod tests {
     use std::cell::RefCell;
 
+    use ironrdp_pdu::gcc::{Monitor, MonitorFlags};
     use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
     use tokio::time::advance;
 
@@ -400,18 +408,21 @@ mod tests {
     struct Fake(Log, u32);
 
     impl Client for Fake {
-        fn page(&mut self, (width, height): (u16, u16), words: &Words, _: u32) {
+        fn page(&mut self, window: &Layout, words: &Words, _: u32) {
+            let (width, height) = window.desktop();
             self.0.borrow_mut().push(format!("page {width}x{height} {}", words.buttons.len()));
         }
-        fn desktop(&mut self, width: u16, height: u16) {
+        fn desktop(&mut self, screen: &Layout) {
+            let (width, height) = screen.desktop();
             self.0.borrow_mut().push(format!("desktop {width}x{height}"));
         }
         fn pointer(&mut self, pointer: Pointer) {
             self.0.borrow_mut().push(format!("pointer {pointer:?}"));
         }
-        fn picture(&mut self, h264: &[u8]) -> Option<u32> {
+        fn picture(&mut self, monitor: usize, _: (u16, u16), h264: &[u8]) -> Option<u32> {
             self.1 += 1;
-            self.0.borrow_mut().push(format!("picture {}", h264[0]));
+            let of = if monitor == 0 { String::new() } else { format!(" of {monitor}") };
+            self.0.borrow_mut().push(format!("picture {}{of}", h264[0]));
             Some(self.1)
         }
     }
@@ -423,7 +434,7 @@ mod tests {
     fn stage() -> (Stage<Fake>, UnboundedReceiver<(ToAgent, Vec<u8>)>, Log) {
         let (agent, told) = unbounded_channel();
         let log = Log::default();
-        let mut stage = Stage::new(Fake(Rc::clone(&log), 0), SIZE, KEYBOARD, 0, Rc::default(), Shows::default());
+        let mut stage = Stage::new(Fake(Rc::clone(&log), 0), monitors::one(SIZE), KEYBOARD, 0, Rc::default(), Shows::default());
         stage.show_desktop(501, 7, Some(agent));
         log.borrow_mut().clear();
         (stage, told, log)
@@ -434,11 +445,13 @@ mod tests {
     }
 
     fn picture(show: u32, key: bool) -> FromAgent {
-        FromAgent::Picture { show, width: 800, height: 600, key }
+        FromAgent::Picture { show, monitor: 0, width: 800, height: 600, key }
     }
 
+    const SEEN: ToAgent = ToAgent::Seen { monitor: 0 };
+
     fn show(show: u32, size: (u16, u16)) -> ToAgent {
-        ToAgent::Show { show, permit: 7, size, keyboard: KEYBOARD, fingers: 0 }
+        ToAgent::Show { show, permit: 7, monitors: monitors::for_agent(&monitors::one(size)), keyboard: KEYBOARD, fingers: 0 }
     }
 
     #[tokio::test(start_paused = true)]
@@ -454,7 +467,7 @@ mod tests {
         assert_eq!(*log.borrow(), ["desktop 800x600", "picture 2", "picture 3"]);
         assert_eq!(told(&mut agent), []);
         stage.seen(2, false);
-        assert_eq!(told(&mut agent), [ToAgent::Seen, ToAgent::Seen]);
+        assert_eq!(told(&mut agent), [SEEN, SEEN]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -495,7 +508,7 @@ mod tests {
         told(&mut agent);
         // While it is dragged, nothing happens.
         for width in [900, 1000, 1100] {
-            stage.window_changes((width, 700));
+            stage.window_changes(monitors::one((width, 700)));
             advance(Duration::from_millis(100)).await;
             stage.tick();
         }
@@ -504,15 +517,55 @@ mod tests {
         stage.tick();
         assert_eq!(told(&mut agent), [show(2, (1100, 700))]);
         // The size it has already.
-        stage.window_changes((1100, 700));
+        stage.window_changes(monitors::one((1100, 700)));
         advance(Duration::from_secs(1)).await;
         stage.tick();
         assert_eq!(told(&mut agent), []);
         stage.show_page(None);
-        stage.window_changes((640, 480));
+        stage.window_changes(monitors::one((640, 480)));
         advance(Duration::from_secs(1)).await;
         stage.tick();
         assert_eq!(*log.borrow(), ["pointer Arrow", "page 1100x700 1", "page 640x480 1"]);
+    }
+
+    /// The main one of 800x600 with a smaller one on its left.
+    fn two_monitors() -> Layout {
+        let monitor = |left: i32, right, bottom, flags| Monitor { left, top: 0, right, bottom, flags };
+        let monitors = [monitor(-640, -1, 479, MonitorFlags::empty()), monitor(0, 799, 599, MonitorFlags::PRIMARY)];
+        Layout::from_client(&monitors).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_monitor_has_its_own_pictures() {
+        let (mut stage, mut agent, log) = stage();
+        stage.window_changes(two_monitors());
+        advance(SETTLED).await;
+        stage.tick();
+        let Some(ToAgent::Show { show: 2, monitors, .. }) = told(&mut agent).pop() else { panic!("not asked for") };
+        assert_eq!((monitors.len(), monitors[0].left, monitors[1].left), (2, -640, 0));
+        let picture = |monitor, key| FromAgent::Picture { show: 2, monitor, width: 640, height: 480, key };
+        stage.agent_says(501, &picture(1, true), &[1]);
+        stage.agent_says(501, &picture(0, true), &[2]);
+        stage.agent_says(501, &picture(1, false), &[3]);
+        assert_eq!(*log.borrow(), ["desktop 1440x600", "picture 1 of 1", "picture 2", "picture 3 of 1"]);
+        stage.seen(2, false);
+        assert_eq!(told(&mut agent), [ToAgent::Seen { monitor: 1 }, ToAgent::Seen { monitor: 0 }]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_page_is_on_the_main_monitor() {
+        let (mut stage, _agent, _) = stage();
+        stage.show_page(Some(Page::Available));
+        stage.window_changes(two_monitors());
+        advance(SETTLED).await;
+        stage.tick();
+        let button = crate::page::layout(SIZE, 2).1[0];
+        let (x, y) = ((button.x + 1) as u16, (button.y + 1) as u16);
+        let click = |x| MouseEvent::Button { x, y, button: MouseButton::Left, pressed: true };
+        assert_eq!((stage.mouse(&click(x)), stage.mouse(&click(640 + x))), (None, Some(Choice::Open)));
+        // Fingers count from the main monitor's corner.
+        let finger = Finger { id: 1, x: x.into(), y: y.into(), down: false, canceled: false };
+        assert_eq!(stage.touch(vec![finger]), Some(Choice::Open));
     }
 
     #[tokio::test(start_paused = true)]
@@ -537,10 +590,10 @@ mod tests {
         stage.agent_says(501, &picture(1, true), &[1]);
         advance(UNSEEN * 2).await;
         stage.tick();
-        assert_eq!(told(&mut agent).last(), Some(&ToAgent::Seen));
+        assert_eq!(told(&mut agent).last(), Some(&SEEN));
         stage.seen(1, true);
         stage.agent_says(501, &picture(1, false), &[2]);
-        assert_eq!(told(&mut agent), [ToAgent::Seen]);
+        assert_eq!(told(&mut agent), [SEEN]);
     }
 
     #[tokio::test(start_paused = true)]

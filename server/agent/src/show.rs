@@ -1,4 +1,4 @@
-//! Captures the client's display, encodes it and sends it. What is on the screen when the client has caught up is
+//! Captures the client's displays, encodes them and sends them, each on its own. What is on the screen when the client has caught up is
 //! sent last, however many pictures were left out before.
 
 use std::process::{Child, Command};
@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context as _, Result};
 use core_graphics::display::CGDisplay;
+use ironrdp_pdu::gcc::{Monitor, MonitorFlags};
 use link::control::Pin;
 use link::{FromAgent, ToAgent};
 use screencapturekit::cm::CMSampleBuffer;
@@ -23,12 +24,14 @@ use tracing::{info, warn};
 use crate::client::Client;
 use crate::devices::Devices;
 use crate::pointer::Pointer;
-use crate::screen::{fit_or_main, Screen};
+use crate::monitor_layout::Layout;
+use crate::screen::{fit_or_main, places, Screen};
 use crate::videotoolbox::{EncodedFrame, Encoder};
 use agent::flow::Flow;
 use agent::serve::{Desktop, Outgoing, Wanted};
 
 const FPS: u32 = 60;
+/// Of the largest monitor. The others get as much for their size.
 const BITRATE: u32 = 30_000_000;
 /// What H.264 level 5.2 and mstsc can show.
 const LARGEST: (u16, u16) = (4096, 2304);
@@ -53,7 +56,7 @@ impl Pipeline {
     }
 }
 
-/// Of the capture that runs or is about to. The client's answers count from its first picture on, which comes before
+/// Of a capture that runs or is about to. The client's answers count from its first picture on, which comes before
 /// the capture is known to have started.
 type SharedPipeline = Arc<Mutex<Pipeline>>;
 
@@ -61,21 +64,29 @@ fn lock(pipeline: &SharedPipeline) -> MutexGuard<'_, Pipeline> {
     pipeline.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A desktop that is being sent.
-struct Shown {
+/// A display that is being sent.
+struct Capture {
     stream: SCStream,
     /// macOS stopped the capture.
     stopped: Arc<AtomicBool>,
-    /// The display that is captured.
-    display: u32,
-    size: (u16, u16),
     /// How many pictures macOS has given.
     pictures: Arc<AtomicU32>,
+}
+
+/// A desktop that is being sent.
+struct Shown {
+    captures: Vec<Capture>,
+    layout: Layout,
+    /// The display for each monitor. Where there is none, it is the main one.
+    displays: Vec<u32>,
+    main: u32,
+    /// Of the rectangle around all monitors.
+    size: (u16, u16),
     since: Instant,
     _pointer: Pointer,
 }
 
-impl Drop for Shown {
+impl Drop for Capture {
     fn drop(&mut self) {
         // macOS may take its time to confirm, and nothing has to wait for that.
         let stream = self.stream.clone();
@@ -127,17 +138,23 @@ fn find_display(id: u32) -> Result<SCDisplay> {
     }
 }
 
-/// Sends a display in this size.
-fn start(show: u32, id: u32, (width, height): (u16, u16), pipeline: SharedPipeline, to: &Outgoing) -> Result<Shown> {
+/// Sends a display as this monitor, in this size.
+fn capture(
+    (show, monitor): (u32, u8),
+    id: u32,
+    (width, height): (u16, u16),
+    bitrate: u32,
+    pipeline: SharedPipeline,
+    to: &Outgoing,
+) -> Result<Capture> {
     let display = find_display(id)?;
-    let mut encoder = Encoder::new(width, height, FPS, BITRATE, 60.0)?;
+    let mut encoder = Encoder::new(width, height, FPS, bitrate, 60.0)?;
     let encoded = encoder.take_receiver().context("no output")?;
-    let for_pointer = to.clone();
     let to = to.clone();
     std::thread::Builder::new().name("encoded".into()).spawn(move || {
         // Ends with the encoder, or with the connection service.
         for frame in encoded {
-            let message = FromAgent::Picture { show, width, height, key: frame.is_keyframe };
+            let message = FromAgent::Picture { show, monitor, width, height, key: frame.is_keyframe };
             if to.send((message, annex_b(&frame))).is_err() {
                 return;
             }
@@ -179,15 +196,64 @@ fn start(show: u32, id: u32, (width, height): (u16, u16), pipeline: SharedPipeli
         SCStreamOutputType::Screen,
     );
     stream.start_capture().map_err(|error| anyhow!("the capture doesn't start: {error:?}"))?;
-    let pointer = Pointer::new(show, id, (width, height), for_pointer);
-    Ok(Shown { stream, stopped, display: id, size: (width, height), pictures, since: Instant::now(), _pointer: pointer })
+    Ok(Capture { stream, stopped, pictures })
+}
+
+/// The client's monitors as [`Layout`] knows them.
+fn layout(monitors: &[link::Monitor]) -> Result<Layout> {
+    let monitor = |monitor: &link::Monitor| Monitor {
+        left: monitor.left,
+        top: monitor.top,
+        right: monitor.left + i32::from(monitor.width) - 1,
+        bottom: monitor.top + i32::from(monitor.height) - 1,
+        flags: if (monitor.left, monitor.top) == (0, 0) { MonitorFlags::PRIMARY } else { MonitorFlags::empty() },
+    };
+    Layout::from_client(&monitors.iter().map(monitor).collect::<Vec<_>>()).context("no monitors")
+}
+
+/// Sends the displays of these monitors. Only the main one has to work.
+fn start(show: u32, layout: Layout, displays: &[Option<u32>], pipelines: &[SharedPipeline], to: &Outgoing) -> Result<Shown> {
+    let main = layout.primary();
+    let main_display = displays.get(main).copied().flatten().context("no main display")?;
+    let sizes: Vec<_> = layout.monitors().iter().map(|monitor| picture_size((monitor.width, monitor.height))).collect();
+    let area = |size: (u16, u16)| u64::from(size.0) * u64::from(size.1);
+    let largest = sizes.iter().copied().map(area).max().unwrap_or(1).max(1);
+    // Each on its own, since macOS takes a moment for every one.
+    let started: Vec<_> = std::thread::scope(|scope| {
+        let starts: Vec<_> = (0u8..)
+            .zip(displays)
+            .zip(sizes.iter().zip(pipelines))
+            .filter_map(|((number, display), (size, pipeline))| {
+                let (display, pipeline) = ((*display)?, Arc::clone(pipeline));
+                let bitrate = (u64::from(BITRATE) * area(*size) / largest) as u32;
+                Some((number, scope.spawn(move || capture((show, number), display, *size, bitrate, pipeline, to))))
+            })
+            .collect();
+        starts.into_iter().map(|(number, start)| (number, start.join())).collect()
+    });
+    let (mut captures, mut shown) = (Vec::new(), vec![main_display; sizes.len()]);
+    for (number, start) in started {
+        let monitor = usize::from(number);
+        match start.unwrap_or_else(|_| Err(anyhow!("the capture crashed"))) {
+            Ok(capture) => {
+                captures.push(capture);
+                shown[monitor] = displays[monitor].unwrap_or(main_display);
+            }
+            Err(error) if monitor == main => return Err(error),
+            Err(error) => warn!(monitor, error = format!("{error:#}"), "this monitor stays black"),
+        }
+    }
+    let size = if sizes.len() == 1 { sizes[0] } else { layout.desktop() };
+    let pointer = Pointer::new(show, main_display, sizes[main], to.clone());
+    Ok(Shown { captures, layout, displays: shown, main: main_display, size, since: Instant::now(), _pointer: pointer })
 }
 
 pub struct ThisDesktop {
     shown: Option<Shown>,
     /// The capture starts on a thread of its own: macOS may take long, and a lock must not wait for that.
     starting: Option<(Wanted, Receiver<Result<Shown>>)>,
-    pipeline: SharedPipeline,
+    /// One for each monitor.
+    pipelines: Vec<SharedPipeline>,
     screen: Screen,
     client: Client,
     devices: Devices,
@@ -200,7 +266,7 @@ impl ThisDesktop {
         Ok(Self {
             shown: None,
             starting: None,
-            pipeline: SharedPipeline::default(),
+            pipelines: Vec::new(),
             screen: Screen::default(),
             client: Client::new(options)?,
             devices: Devices::new(at_login_window()),
@@ -208,20 +274,42 @@ impl ThisDesktop {
         })
     }
 
-    /// The display stays.
+    /// The displays stay.
     fn stop(&mut self) {
         self.starting = None;
-        self.pipeline = SharedPipeline::default();
+        self.pipelines.clear();
         if let Some(shown) = self.shown.take() {
             self.client.stop();
-            let (pictures, seconds) = (shown.pictures.load(Ordering::Relaxed), shown.since.elapsed().as_secs());
-            info!(pictures, seconds, "the desktop isn't shown any more");
+            let pictures: Vec<_> = shown.captures.iter().map(|one| one.pictures.load(Ordering::Relaxed)).collect();
+            let seconds = shown.since.elapsed().as_secs();
+            info!(?pictures, seconds, "the desktop isn't shown any more");
         }
         if let Some(mut awake) = self.awake.take() {
             let _ = awake.kill();
             let _ = awake.wait();
         }
     }
+}
+
+/// This display for the main monitor, and none for the others.
+fn only_main(layout: &Layout, display: u32) -> Vec<Option<u32>> {
+    (0..layout.monitors().len()).map(|monitor| (monitor == layout.primary()).then_some(display)).collect()
+}
+
+/// Displays for the client's monitors. The login window is only on the main one.
+fn own_displays(screen: &Screen, asked: u32, layout: &Layout, login_window: bool) -> Result<Vec<Option<u32>>> {
+    let main = layout.primary();
+    let sizes: Vec<_> = layout.monitors().iter().map(|monitor| picture_size((monitor.width, monitor.height))).collect();
+    let mut wanted = places(layout, &sizes);
+    // The main one is the first there.
+    wanted[..=main].rotate_right(1);
+    if login_window {
+        wanted.truncate(1);
+    }
+    let mut displays = fit_or_main(screen, asked, &wanted, !login_window)?;
+    displays.resize(sizes.len(), None);
+    displays[..=main].rotate_left(1);
+    Ok(displays)
 }
 
 /// The agent of the login window runs as root.
@@ -256,34 +344,37 @@ impl Desktop for ThisDesktop {
         });
         let me = std::process::id().to_string();
         self.awake = Command::new("/usr/bin/caffeinate").args(["-d", "-w", &me]).spawn().ok();
-        let (show, size, to) = (wanted.show, picture_size(wanted.size), to.clone());
-        let (pipeline, screen, asked) = (Arc::clone(&self.pipeline), self.screen.clone(), self.screen.ask());
+        self.pipelines = wanted.monitors.iter().map(|_| SharedPipeline::default()).collect();
+        let (show, monitors, to) = (wanted.show, wanted.monitors.clone(), to.clone());
+        let (pipelines, screen, asked) = (self.pipelines.clone(), self.screen.clone(), self.screen.ask());
         let login_window = at_login_window();
         let (done, started) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let since = Instant::now();
-            // Off the screen, a new display would go to the person who is on it.
-            let display = if login_window || crate::console::on_console() {
-                fit_or_main(&screen, asked, size, !login_window)
-            } else {
-                Ok(CGDisplay::main().id)
-            };
-            let shown = display.and_then(|display| start(show, display, size, pipeline, &to));
-            info!(show, ?size, ok = shown.is_ok(), ms = since.elapsed().as_millis(), "the capture started");
+            let shown = layout(&monitors).and_then(|layout| {
+                let displays = if login_window || crate::console::on_console() {
+                    own_displays(&screen, asked, &layout, login_window)?
+                } else {
+                    // A new display would go to the person who is on the screen.
+                    only_main(&layout, CGDisplay::main().id)
+                };
+                start(show, layout, &displays, &pipelines, &to)
+            });
+            info!(show, ?monitors, ok = shown.is_ok(), ms = since.elapsed().as_millis(), "the capture started");
             // If nobody wants it any more, it ends here.
             let _ = done.send(shown);
         });
-        self.starting = Some((*wanted, started));
+        self.starting = Some((wanted.clone(), started));
     }
 
     fn check(&mut self) -> Result<()> {
         if let Some((wanted, started)) = &self.starting {
             match started.try_recv() {
                 Ok(shown) => {
-                    let wanted = *wanted;
+                    let (keyboard, fingers) = (wanted.keyboard, wanted.fingers);
                     self.starting = None;
                     let shown = shown?;
-                    self.client.start(shown.display, shown.size, wanted.keyboard, wanted.fingers);
+                    self.client.start(&shown.layout, &shown.displays, shown.size, keyboard, fingers);
                     self.shown = Some(shown);
                 }
                 Err(TryRecvError::Empty) => return Ok(()),
@@ -294,9 +385,12 @@ impl Desktop for ThisDesktop {
             }
         }
         let shown = self.shown.as_ref().context("nothing is shown")?;
-        lock(&self.pipeline).send(Flow::lost);
-        anyhow::ensure!(!shown.stopped.load(Ordering::Relaxed), "macOS stopped the capture");
-        anyhow::ensure!(shown.display == CGDisplay::main().id, "another display is the main one now");
+        for pipeline in &self.pipelines {
+            lock(pipeline).send(Flow::lost);
+        }
+        let stopped = shown.captures.iter().any(|capture| capture.stopped.load(Ordering::Relaxed));
+        anyhow::ensure!(!stopped, "macOS stopped the capture");
+        anyhow::ensure!(shown.main == CGDisplay::main().id, "another display is the main one now");
         Ok(())
     }
 
@@ -361,8 +455,10 @@ impl Desktop for ThisDesktop {
         std::thread::spawn(move || crate::type_pin::type_pin(&pin.0));
     }
 
-    fn seen(&mut self) {
-        lock(&self.pipeline).send(Flow::seen);
+    fn seen(&mut self, monitor: usize) {
+        if let Some(pipeline) = self.pipelines.get(monitor) {
+            lock(pipeline).send(Flow::seen);
+        }
     }
 
     fn input(&mut self, message: &ToAgent) {

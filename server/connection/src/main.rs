@@ -44,6 +44,10 @@ mod printers;
 mod rdpdr;
 mod graphics;
 mod hub;
+#[allow(dead_code)]
+#[path = "../../../macrdp-kerberos/src/monitor_layout.rs"]
+mod monitor_layout;
+mod monitors;
 mod page;
 #[cfg(target_os = "macos")]
 #[allow(dead_code)]
@@ -59,6 +63,7 @@ mod tls;
 mod touch;
 
 use hub::{Event, FromClient, Hub, Who};
+use monitor_layout::Layout;
 
 /// How long a client may take from connecting until it can show a page.
 const LOGON_TIME: Duration = Duration::from_secs(40);
@@ -112,12 +117,12 @@ impl RdpServerInputHandler for Input {
     }
 }
 
-/// What H.264 level 5.2 has room for.
+/// What H.264 level 5.2 has room for: the largest monitor.
 const LARGEST: DesktopSize = DesktopSize { width: 4096, height: 2304 };
 
-/// All pictures go through [`graphics`]; this only knows the size and the pointer.
+/// All pictures go through [`graphics`]; this only knows the monitors and the pointer.
 struct Display {
-    size: Arc<Mutex<(u16, u16)>>,
+    window: Arc<Mutex<Layout>>,
     pointer: watch::Receiver<pointer::Pointer>,
     events: ToHub,
 }
@@ -125,12 +130,16 @@ struct Display {
 #[async_trait::async_trait]
 impl RdpServerDisplay for Display {
     async fn size(&mut self) -> DesktopSize {
-        let (width, height) = *self.size.lock().unwrap_or_else(PoisonError::into_inner);
+        let (width, height) = self.window.lock().unwrap_or_else(PoisonError::into_inner).desktop();
         DesktopSize { width, height }
     }
 
     async fn request_initial_size(&mut self, client_size: DesktopSize) -> DesktopSize {
-        *self.size.lock().unwrap_or_else(PoisonError::into_inner) = (client_size.width, client_size.height);
+        let mut window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
+        // The size around several monitors comes here too, after the monitors.
+        if window.monitors().len() == 1 || window.desktop() != (client_size.width, client_size.height) {
+            *window = monitors::one((client_size.width, client_size.height));
+        }
         client_size
     }
 
@@ -140,18 +149,21 @@ impl RdpServerDisplay for Display {
     }
 
     fn request_layout(&mut self, layout: DisplayControlMonitorLayout) {
-        let monitors = layout.monitors();
-        let Some(monitor) = monitors.iter().find(|monitor| monitor.is_primary()).or(monitors.first()) else { return };
-        let (width, height) = monitor.dimensions();
-        // H.264 takes even sizes only.
-        let part = |pixels: u32, most: u16| u16::try_from(pixels).unwrap_or(most).clamp(200, most) & !1;
-        let size = (part(width, LARGEST.width), part(height, LARGEST.height));
-        self.events.send(FromClient::Window(size));
+        if let Some(window) = monitors::asked_for(layout.monitors()) {
+            self.events.send(FromClient::Window(window));
+        }
+    }
+
+    /// The most that a client may change to while it is connected; how many it connects with doesn't matter here.
+    /// Windows App for Windows showed nothing with 16.
+    async fn monitor_count(&mut self) -> u32 {
+        2
     }
 }
 
 struct Watch {
     events: ToHub,
+    window: Arc<Mutex<Layout>>,
     ready: Arc<Notify>,
 }
 
@@ -161,6 +173,11 @@ impl ConnectionHandler for Watch {
             .client_general_capabilities
             .as_ref()
             .is_some_and(|general| general.major_platform_type == MajorPlatformType::OSX);
+        // It comes before the graphics.
+        if let Some(window) = info.monitor_layout.as_deref().and_then(Layout::from_client) {
+            info!(client = self.events.client, monitors = ?window.monitors(), "the client uses several monitors");
+            *self.window.lock().unwrap_or_else(PoisonError::into_inner) = window;
+        }
         self.events.send(FromClient::Keyboard(link::Keyboard { layout: info.keyboard_layout, mac }));
         self.ready.notify_one();
     }
@@ -194,7 +211,7 @@ fn auth(config: KerberosServerConfig, who: &Who) -> KerberosAuth {
 
 /// The RDP server of one client.
 fn server(address: SocketAddr, security: Security, who: &Who, ready: Arc<Notify>, events: &ToHub) -> RdpServer {
-    let size = Arc::new(Mutex::new((1024, 768)));
+    let window = Arc::new(Mutex::new(monitors::one((1024, 768))));
     let builder = RdpServer::builder().with_addr(address);
     let (builder, auth) = match security {
         Security::Kerberos(tls, public_key, domain) => {
@@ -206,14 +223,14 @@ fn server(address: SocketAddr, security: Security, who: &Who, ready: Arc<Notify>
     let (to_pointer, pointer) = watch::channel(pointer::Pointer::default());
     let graphics = graphics::Factory {
         events: events.clone(),
-        size: Arc::clone(&size),
+        window: Arc::clone(&window),
         to_client: Arc::default(),
         pointer: Arc::new(to_pointer),
     };
-    let watch = Watch { events: events.clone(), ready };
+    let watch = Watch { events: events.clone(), window: Arc::clone(&window), ready };
     let mut server = builder
         .with_input_handler(Input(events.clone()))
-        .with_display_handler(Display { size, pointer, events: events.clone() })
+        .with_display_handler(Display { window, pointer, events: events.clone() })
         .with_gfx_factory(Some(Box::new(graphics)))
         .with_cliprdr_factory(Some(Box::new(clipboard::Factory { events: events.clone(), to_client: None })))
         .with_sound_factory(Some(Box::new(sound::Factory { events: events.clone(), to_client: None })))
@@ -223,6 +240,7 @@ fn server(address: SocketAddr, security: Security, who: &Who, ready: Arc<Notify>
         .with_rdpei_factory(Some(Box::new(touch::Factory(events.clone()))))
         .with_connection_handler(Some(Box::new(watch)))
         .with_honor_client_desktop_size(Some(LARGEST))
+        .with_honor_client_monitor_layout(true)
         .build();
     server.set_credentials(None);
     server.set_kerberos_auth(auth);

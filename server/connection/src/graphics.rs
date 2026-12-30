@@ -7,7 +7,6 @@ use std::time::Instant;
 use ironrdp_dvc::encode_dvc_messages;
 use ironrdp_egfx::pdu::{Avc420Region, CapabilitiesAdvertisePdu, CapabilitySet};
 use ironrdp_egfx::server::{GraphicsPipelineHandler, GraphicsPipelineServer};
-use ironrdp_pdu::gcc::{Monitor, MonitorFlags};
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 use ironrdp_server::{
     EgfxServerMessage, GfxContext, GfxDvcBridge, GfxServerFactory, GfxServerHandle, ServerEvent, ServerEventSender,
@@ -18,6 +17,8 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 
 use crate::hub::FromClient;
+use crate::monitor_layout::Layout;
+use crate::monitors;
 use crate::page::{self, Words};
 use crate::pointer::Pointer;
 use crate::stage::Client;
@@ -29,8 +30,8 @@ const NO_MORE_CONFIRMATIONS: u32 = 0xFFFF_FFFF;
 /// Makes the graphics channel of each connection.
 pub struct Factory {
     pub events: ToHub,
-    /// The size that the client asked for.
-    pub size: Arc<Mutex<(u16, u16)>>,
+    /// What the client asked for.
+    pub window: Arc<Mutex<Layout>>,
     pub to_client: Arc<Mutex<Option<UnboundedSender<ServerEvent>>>>,
     pub pointer: Arc<watch::Sender<Pointer>>,
 }
@@ -54,10 +55,10 @@ impl GfxServerFactory for Factory {
             // Weak, because the handler is a part of the server.
             server: Arc::downgrade(&server),
             to_client: Arc::clone(&self.to_client),
-            client_size: Arc::clone(&self.size),
+            window: Arc::clone(&self.window),
             pointer: Arc::clone(&self.pointer),
-            size: (0, 0),
-            surface: None,
+            screen: monitors::one((1, 1)),
+            surfaces: Vec::new(),
             on_page: false,
             started: Instant::now(),
         });
@@ -93,22 +94,29 @@ impl GraphicsPipelineHandler for Handler {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Surface {
+    id: u16,
+    size: (u16, u16),
+}
+
 #[derive(Clone)]
 pub struct Graphics {
     server: std::sync::Weak<Mutex<GraphicsPipelineServer>>,
     to_client: Arc<Mutex<Option<UnboundedSender<ServerEvent>>>>,
-    client_size: Arc<Mutex<(u16, u16)>>,
+    window: Arc<Mutex<Layout>>,
     pointer: Arc<watch::Sender<Pointer>>,
-    size: (u16, u16),
-    surface: Option<u16>,
-    /// What the surface was made for.
+    screen: Layout,
+    /// One for each monitor that shows something, with its size. mstsc doesn't show one that is larger than a monitor.
+    surfaces: Vec<Option<Surface>>,
+    /// What they were made for.
     on_page: bool,
     started: Instant,
 }
 
 impl Graphics {
-    pub fn client_size(&self) -> (u16, u16) {
-        *self.client_size.lock().unwrap_or_else(PoisonError::into_inner)
+    pub fn window(&self) -> Layout {
+        self.window.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     fn now(&self) -> u32 {
@@ -136,27 +144,39 @@ impl Graphics {
         result
     }
 
-    /// A new, empty screen of this size.
-    fn start(&mut self, (width, height): (u16, u16)) {
-        self.size = (width, height);
-        self.surface = self.with(|server| {
+    /// A new, empty screen.
+    fn start(&mut self, screen: &Layout) {
+        self.surfaces = vec![None; screen.monitors().len()];
+        self.screen = screen.clone();
+        let (width, height) = screen.desktop();
+        self.with(|server| {
             // Some clients (FreeRDP) refuse a screen without monitors.
-            server.resize_with_monitors(width, height, vec![Monitor {
-                left: 0,
-                top: 0,
-                right: i32::from(width) - 1,
-                bottom: i32::from(height) - 1,
-                flags: MonitorFlags::PRIMARY,
-            }]);
-            let id = server.create_surface(width, height)?;
-            server.map_surface_to_output(id, 0, 0);
-            Some(id)
+            server.resize_with_monitors(width, height, screen.client_monitors().to_vec());
+            Some(())
         });
     }
 
-    /// Pixels as [`page::draw`] makes them, somewhere on the screen.
-    fn put(&self, at: page::Rect, pixels: &[u8]) -> bool {
-        let (Some(surface), now) = (self.surface, self.now()) else { return false };
+    /// The surface of this monitor, for pictures of this size. It gets one with the first of them.
+    fn surface(&mut self, monitor: usize, size: (u16, u16)) -> Option<Surface> {
+        if let Some(surface) = *self.surfaces.get(monitor)? {
+            return (surface.size == size).then_some(surface);
+        }
+        let at = *self.screen.monitors().get(monitor)?;
+        let id = self.with(|server| {
+            let id = server.create_surface(size.0, size.1)?;
+            server.map_surface_to_output(id, at.x.into(), at.y.into());
+            Some(id)
+        })?;
+        let surface = Surface { id, size };
+        self.surfaces[monitor] = Some(surface);
+        Some(surface)
+    }
+
+    /// Pixels as [`page::draw`] makes them, somewhere on the main monitor.
+    fn put(&mut self, at: page::Rect, pixels: &[u8]) -> bool {
+        let main = self.screen.primary();
+        let size = self.screen.monitors()[main];
+        let (Some(Surface { id: surface, .. }), now) = (self.surface(main, (size.width, size.height)), self.now()) else { return false };
         let small = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
         let region = ExclusiveRectangle {
             left: small(at.x),
@@ -175,20 +195,22 @@ impl Graphics {
 }
 
 impl Client for Graphics {
-    fn page(&mut self, size: (u16, u16), words: &Words, keyboard: u32) {
+    fn page(&mut self, screen: &Layout, words: &Words, keyboard: u32) {
         // From one page to the next, only the card changes.
-        if !self.on_page || self.size != size || self.surface.is_none() {
-            self.start(size);
+        if !self.on_page || self.screen != *screen || self.surfaces.iter().all(Option::is_none) {
+            self.start(screen);
             self.on_page = true;
         }
+        let main = screen.monitors()[screen.primary()];
+        let size = (main.width, main.height);
         let (card, _) = page::layout(size, words.buttons.len());
         if !self.put(card, &page::draw(size, words, keyboard)) {
             warn!(?size, "the page wasn't sent");
         }
     }
 
-    fn desktop(&mut self, width: u16, height: u16) {
-        self.start((width, height));
+    fn desktop(&mut self, screen: &Layout) {
+        self.start(screen);
         self.on_page = false;
     }
 
@@ -196,8 +218,8 @@ impl Client for Graphics {
         self.pointer.send_replace(pointer);
     }
 
-    fn picture(&mut self, h264: &[u8]) -> Option<u32> {
-        let ((width, height), surface, now) = (self.size, self.surface?, self.now());
+    fn picture(&mut self, monitor: usize, (width, height): (u16, u16), h264: &[u8]) -> Option<u32> {
+        let (surface, now) = (self.surface(monitor, (width, height))?.id, self.now());
         self.with(|server| {
             server
                 .try_send_avc420_frame(surface, h264, &[Avc420Region::full_frame(width, height, 22)], now)

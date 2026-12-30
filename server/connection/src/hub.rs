@@ -18,6 +18,7 @@ use tracing::{info, warn};
 use crate::devices::{self, Agent, Devices};
 use crate::domain::Checker;
 use crate::graphics::Graphics;
+use crate::monitor_layout::Layout;
 use crate::stage::{Shows, Stage};
 
 /// How long the login card may take before the client sees what happens. mstsc gives up after 30 seconds.
@@ -48,8 +49,8 @@ pub enum FromClient {
     Keyboard(Keyboard),
     /// It can show pictures.
     Ready(Graphics),
-    /// The size of its window.
-    Window((u16, u16)),
+    /// The size of its window, or its monitors.
+    Window(Layout),
     Seen { number: u32, silent: bool },
     Key(KeyboardEvent),
     Mouse(MouseEvent),
@@ -305,8 +306,8 @@ impl Hub {
             }
             FromClient::Ready(_) if client.ended => None,
             FromClient::Ready(graphics) => {
-                let (size, shows) = (graphics.client_size(), self.shows.clone());
-                let stage = Stage::new(graphics, size, client.keyboard, client.fingers, Rc::clone(&client.devices), shows);
+                let (window, shows) = (graphics.window(), self.shows.clone());
+                let stage = Stage::new(graphics, window, client.keyboard, client.fingers, Rc::clone(&client.devices), shows);
                 client.stage = Some(stage);
                 self.logged_on(id);
                 self.shows(id);
@@ -330,8 +331,8 @@ impl Hub {
             }
             FromClient::Connects { .. } => None,
             other => client.stage.as_mut().and_then(|stage| match other {
-                FromClient::Window(size) => {
-                    stage.window_changes(size);
+                FromClient::Window(window) => {
+                    stage.window_changes(window);
                     None
                 }
                 FromClient::Seen { number, silent } => {

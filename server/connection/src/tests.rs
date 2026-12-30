@@ -219,8 +219,9 @@ impl rustls::client::danger::ServerCertVerifier for AnyCertificate {
     }
 }
 
-fn config(name: &str) -> Config {
-    use ironrdp_pdu::gcc::{ConnectionType, KeyboardType, RdpVersion};
+/// `two_monitors`: also one on the left of the main one.
+fn config(name: &str, two_monitors: bool) -> Config {
+    use ironrdp_pdu::gcc::{ClientMonitorData, ConnectionType, Monitor, MonitorFlags, KeyboardType, RdpVersion};
     use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
     use ironrdp_pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
 
@@ -258,7 +259,12 @@ fn config(name: &str) -> Config {
         timezone_info: TimezoneInfo::default(),
         alternate_shell: String::new(),
         work_dir: String::new(),
-        monitor_layout: None,
+        monitor_layout: two_monitors.then(|| {
+            let (width, height) = (i32::from(PAGE.0), i32::from(PAGE.1));
+            let left = Monitor { left: -640, top: 0, right: -1, bottom: 479, flags: MonitorFlags::empty() };
+            let main = Monitor { left: 0, top: 0, right: width - 1, bottom: height - 1, flags: MonitorFlags::PRIMARY };
+            ClientMonitorData { monitors: vec![left, main] }
+        }),
         enable_standard_rdp_security: false,
         enable_audio_capture: false,
         support_dyn_vc_gfx_protocol: true,
@@ -351,6 +357,7 @@ pub fn name_of(client: SocketAddr) -> Option<String> {
 /// Connects, and does what the server says until the connection ends.
 async fn client(
     name: &str,
+    two_monitors: bool,
     address: SocketAddr,
     shown: UnboundedSender<Shown>,
     mut input: UnboundedReceiver<FastPathInputEvent>,
@@ -376,7 +383,7 @@ async fn client(
     let gfx = GraphicsPipelineClient::new(Box::new(Watches(shown)), Some(Box::new(Gray)));
     let channels = DrdynvcClient::new();
     let channels = if name == BLIND { channels } else { channels.with_dynamic_channel(gfx) };
-    let mut connector = ClientConnector::new(config(name), (Ipv4Addr::LOCALHOST, 0).into())
+    let mut connector = ClientConnector::new(config(name, two_monitors), (Ipv4Addr::LOCALHOST, 0).into())
         .with_static_channel(channels.with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new()))).with_dynamic_channel(Microphone(false)).with_dynamic_channel(Key(name.into())))
         .with_static_channel(channel)
         .with_static_channel(sound)
@@ -582,7 +589,7 @@ impl manager::Mac for FakeMac {
 struct FakeDesktop {
     mac: TheMac,
     uid: u32,
-    shown: Option<(u32, Outgoing)>,
+    shown: Option<(u32, u8, Outgoing)>,
     /// It has read the file, and does the next thing when it hears its person.
     read: bool,
     /// Its own person has signed something.
@@ -591,17 +598,19 @@ struct FakeDesktop {
 
 impl FakeDesktop {
     fn picture(&self, key: bool) {
-        let Some((show, to)) = &self.shown else { return };
+        let Some((show, monitors, to)) = &self.shown else { return };
         // What macOS captures is what is on the screen.
         let on_screen = self.mac.lock().unwrap().screen;
-        let picture = FromAgent::Picture { show: *show, width: width(on_screen), height: HEIGHT, key };
-        let _ = to.send((picture, vec![0, 0, 0, 1, 0x65, ((width(on_screen) - 1600) / 16) as u8]));
+        for monitor in 0..*monitors {
+            let picture = FromAgent::Picture { show: *show, monitor, width: width(on_screen), height: HEIGHT, key };
+            let _ = to.send((picture, vec![0, 0, 0, 1, 0x65, ((width(on_screen) - 1600) / 16) as u8]));
+        }
     }
 }
 
 impl Desktop for FakeDesktop {
     fn show(&mut self, wanted: &Wanted, to: &Outgoing) {
-        self.shown = Some((wanted.show, to.clone()));
+        self.shown = Some((wanted.show, wanted.monitors.len() as u8, to.clone()));
         self.picture(true);
     }
     fn check(&mut self) -> Result<()> {
@@ -644,7 +653,7 @@ impl Desktop for FakeDesktop {
             }
         });
     }
-    fn seen(&mut self) {
+    fn seen(&mut self, _: usize) {
         self.picture(false);
     }
     fn input(&mut self, _: &ToAgent) {}
@@ -700,6 +709,8 @@ impl Desktop for FakeDesktop {
                 (FromAgent::Print { permit, ask: 2, printer: 8 }, job)
             }
             ToAgent::Worked { ask: 1 | 2, refused: None } => return,
+            // The client has left.
+            ToAgent::Worked { refused: Some(_), .. } | ToAgent::Authenticated { done: false, .. } => return,
             other => panic!("not expected: {other:?}"),
         };
         let _ = to.send((answer, bytes));
@@ -716,8 +727,12 @@ struct Someone {
 
 impl Someone {
     fn comes(name: &'static str, address: SocketAddr) -> Self {
+        Self::comes_with(name, false, address)
+    }
+
+    fn comes_with(name: &'static str, two_monitors: bool, address: SocketAddr) -> Self {
         let ((to, shown), (keys, pressed)) = (unbounded_channel(), unbounded_channel());
-        Self { pages: 0, shown, keys, client: tokio::task::spawn_local(client(name, address, to, pressed)) }
+        Self { pages: 0, shown, keys, client: tokio::task::spawn_local(client(name, two_monitors, address, to, pressed)) }
     }
 
     /// Presses Return on every page until the desktop is there, with its clipboard, sound, drive, printer, microphone and authenticator. Nobody else's may show
@@ -839,6 +854,23 @@ async fn two_people_change_ten_times() -> Result<()> {
         }
         // The last one closes the window.
         before.client.abort();
+        while !mac.lock().unwrap().open().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // One who uses two monitors gets a desktop on each of them.
+        let mut wide = Someone::comes_with("ann", true, address);
+        let (mut screen, mut surfaces) = (None, 0);
+        while surfaces < 2 {
+            let next = tokio::time::timeout(Duration::from_secs(8), wide.shown.recv()).await.expect("no desktop");
+            match next.expect("the client ended") {
+                Shown::Screen(width, height) => screen = Some((width, height)),
+                Shown::Surface(now, height) if (now, height) == (width(ANN), HEIGHT) => surfaces += 1,
+                Shown::Surface(now, height) => assert_eq!((now, height), PAGE),
+                _ => {}
+            }
+        }
+        assert_eq!(screen, Some((640 + u32::from(PAGE.0), PAGE.1.into())));
+        wide.client.abort();
         while !mac.lock().unwrap().open().is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

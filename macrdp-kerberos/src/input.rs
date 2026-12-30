@@ -1434,6 +1434,9 @@ mod keystate;
 // runs on demand.
 #[cfg(target_os = "macos")]
 pub(crate) use macos::gather_windows_onto_display;
+#[cfg(target_os = "macos")]
+#[allow(unused_imports)] // for ../../server
+pub(crate) use macos::gather_windows_onto_displays;
 
 #[cfg(target_os = "macos")]
 pub use macos::{end_screenshot, password_field_length};
@@ -5220,6 +5223,12 @@ mod macos {
     /// Returns how many windows were moved. Triggered on demand by the
     /// Ctrl+Option+G hotkey (see `try_symbolic_hotkey`).
     pub(crate) fn gather_windows_onto_display(display_id: u32) -> usize {
+        gather_windows_onto_displays(display_id, &[])
+    }
+
+    /// The same with several displays: a window mostly on them together stays
+    /// where it is, and the others go to the first one.
+    pub(crate) fn gather_windows_onto_displays(display_id: u32, others: &[u32]) -> usize {
         // CFRelease + CGPoint are already in scope (the mod-level extern block /
         // `use` above); importing them here would shadow.
         use core_foundation::base::{CFTypeRef, TCFType};
@@ -5237,6 +5246,10 @@ mod macos {
         if tw <= 0.0 || th <= 0.0 {
             return 0;
         }
+        let targets: Vec<_> = std::iter::once(display_id)
+            .chain(others.iter().copied())
+            .map(|id| CGDisplay::new(id).bounds())
+            .collect();
         // Land stranded windows a little inside the top-left so the title bar is
         // grabbable.
         let (nx, ny) = (tx + 40.0, ty + 40.0);
@@ -5311,9 +5324,15 @@ mod macos {
                         // is still swept, instead of being left half-cut. A window
                         // fully off the target overlaps by 0 and is always moved; a
                         // window fully on it overlaps 100% and is always left.
-                        let ix = (px + sw).min(tx + tw) - px.max(tx);
-                        let iy = (py + sh).min(ty + th) - py.max(ty);
-                        let on_target = ix.max(0.0) * iy.max(0.0);
+                        let on_target: f64 = targets
+                            .iter()
+                            .map(|b| {
+                                let (tx, ty) = (b.origin.x, b.origin.y);
+                                let ix = (px + sw).min(tx + b.size.width) - px.max(tx);
+                                let iy = (py + sh).min(ty + b.size.height) - py.max(ty);
+                                ix.max(0.0) * iy.max(0.0)
+                            })
+                            .sum();
                         let win_area = (sw * sh).max(1.0);
                         if on_target >= win_area * 0.5 {
                             // Mostly (or fully) visible on the target — leave it be.
