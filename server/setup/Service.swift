@@ -170,7 +170,7 @@ final class Service: ObservableObject {
         let watch = Task {
             while !Task.isCancelled {
                 let text = (try? String(contentsOf: said, encoding: .utf8)) ?? ""
-                pin = text.firstMatch(of: /It is (\d+)\./).map { String($0.1) }
+                pin = text.firstMatch(of: #/It is (\d+)\./#).map { String($0.1) }
                 try? await Task.sleep(for: .milliseconds(300))
             }
         }
