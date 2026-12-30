@@ -19,7 +19,6 @@ fn person(uid: u32) -> Person {
 struct Known {
     cards: HashSet<u32>,
     desktops: HashSet<u32>,
-    administrators: HashSet<u32>,
 }
 
 impl Facts for Rc<RefCell<Known>> {
@@ -29,9 +28,6 @@ impl Facts for Rc<RefCell<Known>> {
     }
     fn has_desktop(&self, uid: u32) -> bool {
         self.borrow().desktops.contains(&uid)
-    }
-    fn may_confirm(&self, uid: u32) -> bool {
-        self.has_card(uid) && self.borrow().administrators.contains(&uid)
     }
 }
 
@@ -50,7 +46,6 @@ enum Later {
     LogIn(u32),
     Locked(u32, bool),
     AgentStarts(u32),
-    Prompt(Option<u32>),
 }
 
 struct Mac {
@@ -71,8 +66,6 @@ struct Mac {
     ended: Vec<(u32, Reason)>,
     /// What a person answers. None is silence.
     answer: Option<bool>,
-    /// The number of what macOS asks on the screen.
-    prompt: Option<u32>,
     /// How many PINs macOS refuses.
     refuses: u32,
     locks: bool,
@@ -85,7 +78,7 @@ impl Mac {
     /// The login window, and Ann and Bob with desktops behind it.
     fn new() -> Self {
         let both = HashSet::from([ANN, BOB]);
-        let known = Rc::new(RefCell::new(Known { cards: both.clone(), desktops: both, administrators: HashSet::from([ANN]) }));
+        let known = Rc::new(RefCell::new(Known { cards: both.clone(), desktops: both }));
         let mut mac = Self {
             turns: Turns::new(Rc::clone(&known)),
             known,
@@ -99,7 +92,6 @@ impl Mac {
             clients: BTreeMap::new(),
             ended: Vec::new(),
             answer: Some(true),
-            prompt: None,
             refuses: 0,
             locks: true,
             moves: true,
@@ -129,12 +121,6 @@ impl Mac {
         match what {
             Later::Says(Event::Agent { uid, .. }) if !self.agents.contains_key(&uid) => {}
             Later::Says(event) => self.says(event),
-            Later::Prompt(number) => {
-                self.prompt = number;
-                let prompt = number.map(|number| Prompt { number, what: format!("Prompt\n{number}") });
-                let uid = self.screen.expect("a desktop");
-                self.says(Event::Agent { uid, message: FromAgent::Prompt(prompt) });
-            }
             Later::ToLoginWindow(uid) if self.moves && self.screen == Some(uid) => {
                 self.screen = None;
                 self.locked.insert(uid, true);
@@ -210,18 +196,6 @@ impl Mac {
                 self.after(1000, Later::Says(Event::CardOpened));
                 self.after(1500, if uid == LOGIN_WINDOW { Later::LogIn(card) } else { Later::Locked(card, false) });
             }
-            Order::Confirm { uid, prompt } => {
-                assert_eq!((self.card, self.screen, self.locked[&uid]), (Some(uid), Some(uid), false));
-                assert_eq!(self.prompt, Some(prompt));
-                self.typing = true;
-                if self.refuses > 0 {
-                    self.refuses -= 1;
-                    return self.after(1000, Later::Says(Event::CardRefused));
-                }
-                self.after(1000, Later::Says(Event::CardOpened));
-                self.after(1500, Later::Prompt(None));
-            }
-            Order::CloseCard => assert!(!self.typing && self.card.is_some(), "the PIN is still needed"),
             Order::TakeCardOut => {
                 assert!(!self.typing, "macOS takes the PIN for a password");
                 assert!(self.card.take().is_some(), "no card");
@@ -258,11 +232,7 @@ impl Mac {
                     self.after(3000, Later::Says(Event::Agent { uid, message: FromAgent::Answer { ask, yes } }));
                 }
             }
-            ToAgent::Dismiss { prompt } => {
-                assert_eq!(self.prompt, Some(prompt));
-                self.after(300, Later::Prompt(None));
-            }
-            ToAgent::StopAsking | ToAgent::TypePin { .. } | ToAgent::Confirm { .. } => {}
+            ToAgent::StopAsking | ToAgent::TypePin { .. } => {}
         }
     }
 
@@ -344,12 +314,12 @@ fn a_ticket_opens_the_own_desktop() {
     assert_eq!(mac.page(1), Page::Opening);
     mac.runs(8.0);
     assert_eq!(mac.desktop(1), Some(ANN));
-    // The card of an administrator stays in, and goes with the client.
+    // The card goes out by itself.
     mac.runs(6.0);
-    assert_eq!((mac.card, mac.log.last()), (Some(ANN), Some(&Order::CloseCard)));
+    assert_eq!(mac.card, None);
     mac.leaves(1);
     mac.runs(1.0);
-    assert!(mac.locked[&ANN] && mac.screen == Some(ANN) && mac.card.is_none());
+    assert!(mac.locked[&ANN] && mac.screen == Some(ANN));
     // Back at the same desktop, unlocked by the card.
     mac.comes(2, ANN);
     mac.runs(8.0);
@@ -733,154 +703,4 @@ fn whatever_happens_desktops_stay_private() {
         assert!(matches!(mac.turns.state, State::Free), "round {round}");
     }
     assert!(opened > 500, "only {opened} rounds had a desktop in the end");
-}
-
-/// Ann's desktop, on which macOS asks for an administrator.
-fn asked() -> Mac {
-    let mut mac = Mac::new();
-    mac.comes(1, ANN);
-    mac.runs(15.0);
-    mac.happens(Later::Prompt(Some(7)));
-    assert_eq!(mac.page(1), Page::Confirm { prompt: 7, what: "Prompt 7".into() });
-    mac
-}
-
-#[test]
-fn a_yes_answers_macos_with_the_card() {
-    let mut mac = asked();
-    mac.runs(5.0);
-    assert!(!mac.log.iter().any(|order| matches!(order, Order::Confirm { .. })), "nobody said yes yet");
-    mac.log.clear();
-    mac.chooses(1, Choice::Allow(7));
-    assert_eq!(mac.page(1), Page::Confirming { prompt: 7 });
-    mac.runs(2.0);
-    assert_eq!((mac.desktop(1), mac.prompt), (Some(ANN), None));
-    mac.runs(2.0);
-    assert!(mac.log.contains(&Order::CloseCard) && !mac.log.contains(&Order::TakeCardOut));
-    // The next one goes the same way.
-    mac.happens(Later::Prompt(Some(8)));
-    mac.chooses(1, Choice::Allow(8));
-    mac.runs(2.0);
-    assert_eq!((mac.prompt, mac.card), (None, Some(ANN)));
-}
-
-#[test]
-fn the_card_is_out_while_the_desktop_is_locked() {
-    let mut mac = Mac::new();
-    mac.comes(1, ANN);
-    mac.runs(15.0);
-    mac.happens(Later::Locked(ANN, true));
-    mac.runs(0.2);
-    assert_eq!(mac.card, None);
-    mac.happens(Later::Locked(ANN, false));
-    mac.runs(0.2);
-    assert_eq!(mac.card, Some(ANN));
-}
-
-#[test]
-fn a_pin_that_the_person_typed_takes_the_card_out_for_a_while() {
-    let mut mac = Mac::new();
-    mac.comes(1, ANN);
-    mac.runs(15.0);
-    mac.says(Event::CardRefused);
-    mac.runs(50.0);
-    assert_eq!(mac.card, None);
-    mac.runs(15.0);
-    assert_eq!(mac.card, Some(ANN));
-}
-
-#[test]
-fn a_no_cancels_the_prompt() {
-    let mut mac = asked();
-    mac.chooses(1, Choice::Deny(7));
-    mac.runs(1.0);
-    assert_eq!((mac.desktop(1), mac.prompt, mac.card), (Some(ANN), None, Some(ANN)));
-}
-
-#[test]
-fn a_yes_is_only_for_the_prompt_that_was_read() {
-    let mut mac = asked();
-    mac.happens(Later::Prompt(Some(8)));
-    mac.chooses(1, Choice::Allow(7));
-    mac.runs(5.0);
-    assert_eq!(mac.page(1), Page::Confirm { prompt: 8, what: "Prompt 8".into() });
-    // Another client has no say.
-    mac.comes(2, BOB);
-    mac.chooses(2, Choice::Allow(8));
-    mac.runs(1.0);
-    assert!(!mac.log.iter().any(|order| matches!(order, Order::Confirm { .. })));
-}
-
-#[test]
-fn a_prompt_that_changes_after_the_yes_gets_no_pin() {
-    let mut mac = Mac::new();
-    mac.comes(1, ANN);
-    mac.runs(15.0);
-    // The card was just out.
-    mac.happens(Later::Locked(ANN, true));
-    mac.runs(1.0);
-    mac.happens(Later::Locked(ANN, false));
-    mac.happens(Later::Prompt(Some(7)));
-    mac.chooses(1, Choice::Allow(7));
-    mac.runs(1.0);
-    mac.happens(Later::Prompt(Some(8)));
-    mac.runs(5.0);
-    assert_eq!(mac.page(1), Page::Confirm { prompt: 8, what: "Prompt 8".into() });
-    assert!(!mac.log.iter().any(|order| matches!(order, Order::Confirm { .. })));
-}
-
-#[test]
-fn what_the_card_can_t_answer_is_left_on_the_desktop() {
-    for refused in [true, false] {
-        let mut mac = asked();
-        mac.refuses = u32::from(refused);
-        if !refused {
-            // The card is on its way in again.
-            mac.happens(Later::Locked(ANN, true));
-            mac.runs(1.0);
-            mac.happens(Later::Locked(ANN, false));
-        }
-        mac.chooses(1, Choice::Allow(7));
-        if !refused {
-            mac.says(Event::CardFailed);
-        }
-        mac.runs(8.0);
-        assert_eq!((mac.desktop(1), mac.prompt, mac.card), (Some(ANN), Some(7), None));
-    }
-    let mut mac = asked();
-    mac.chooses(1, Choice::Myself(7));
-    mac.runs(30.0);
-    assert_eq!((mac.desktop(1), mac.prompt, mac.card), (Some(ANN), Some(7), None));
-}
-
-#[test]
-fn only_an_administrator_is_asked() {
-    let mut mac = Mac::new();
-    mac.comes(1, BOB);
-    mac.runs(15.0);
-    mac.happens(Later::Prompt(Some(7)));
-    mac.runs(1.0);
-    assert_eq!(mac.desktop(1), Some(BOB));
-}
-
-#[test]
-fn a_client_that_leaves_takes_its_yes_along() {
-    for seconds in [0.0, 1.0, 2.5, 3.6, 4.2] {
-        let mut mac = asked();
-        mac.chooses(1, Choice::Allow(7));
-        mac.runs(seconds);
-        mac.leaves(1);
-        mac.runs(20.0);
-        assert!(mac.card.is_none() && mac.locked[&ANN], "{seconds}");
-        mac.comes(2, ANN);
-        mac.runs(20.0);
-        assert!(mac.sees(2) != Shows::Nothing);
-    }
-}
-
-#[test]
-fn what_a_prompt_says_fits_on_the_page() {
-    assert_eq!(readable("one\ntwo\u{7}"), "one two");
-    assert_eq!(readable(&"x".repeat(300)).chars().count(), WHAT_LENGTH + 1);
-    assert_eq!(readable(&"安".repeat(300)).chars().count(), WHAT_LENGTH / 2 + 1);
 }

@@ -400,7 +400,7 @@ impl<C: Client> Stage<C> {
             // Return is pressed easily once too often, which must not end the connection.
             (ENTER, _) => {
                 let first = words.buttons.first().map(|button| button.1);
-                first.filter(|choice| !matches!(choice, Choice::Cancel | Choice::Allow(_)))
+                first.filter(|choice| *choice != Choice::Cancel)
             }
             (ESCAPE, false) => words.buttons.last().map(|button| button.1),
             _ => None,
@@ -546,14 +546,14 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_question_of_macos_covers_the_desktop_and_takes_no_hasty_yes() {
+    async fn a_warning_covers_the_desktop_and_takes_no_hasty_answer() {
         let (mut stage, mut agent, log) = stage();
         let first = stage.show;
         stage.agent_says(501, &picture(first, true), &[1]);
         stage.key(&KeyboardEvent::Pressed { code: ENTER, extended: false });
         told(&mut agent);
         log.borrow_mut().clear();
-        stage.show_page(Some(Page::Confirm { prompt: 3, what: "?".into() }));
+        stage.show_page(Some(Page::Ends { idle: false }));
         // The desktop goes on, without its pictures and without the keys.
         stage.agent_says(501, &picture(first, false), &[2]);
         let up = ToAgent::Key { code: ENTER, extended: false, down: false };
@@ -565,15 +565,14 @@ mod tests {
             stage.key(&KeyboardEvent::Released { code, extended: false });
             chosen
         };
-        let allow = |stage: &mut Stage<Fake>| {
-            let button = crate::page::layout(SIZE, 3).1[0];
+        let click = |stage: &mut Stage<Fake>| {
+            let button = crate::page::layout(SIZE, 1).1[0];
             let (x, y) = (button.x as u16 + 2, button.y as u16 + 2);
             stage.mouse(&MouseEvent::Button { x, y, button: MouseButton::Left, pressed: true })
         };
-        assert_eq!((press(&mut stage, ESCAPE), allow(&mut stage)), (None, None));
+        assert_eq!((press(&mut stage, ESCAPE), click(&mut stage)), (None, None));
         advance(READING * 2).await;
-        assert_eq!(press(&mut stage, ENTER), None, "Return isn't a yes");
-        assert_eq!((press(&mut stage, ESCAPE), allow(&mut stage)), (Some(Choice::Deny(3)), Some(Choice::Allow(3))));
+        assert_eq!((press(&mut stage, ESCAPE), click(&mut stage)), (Some(Choice::Cancel), Some(Choice::Cancel)));
         told(&mut agent);
         // The same permit: nothing was left.
         let (to, _) = unbounded_channel();

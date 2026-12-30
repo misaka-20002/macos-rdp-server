@@ -15,13 +15,8 @@ pub fn typing() -> bool {
 /// the field and types nothing, then one key at a time. The keys are the keypad's, which are digits on every keyboard
 /// layout. If macOS tells how many characters have arrived and it isn't all of them, they are typed again before Return,
 /// because a wrong PIN counts.
-pub fn type_pin(pin: &str) -> bool {
-    type_pin_while(pin, || true)
-}
-
-/// The same as long as `may` says so before each key. False if it stopped.
 #[cfg(target_os = "macos")]
-pub fn type_pin_while(pin: &str, may: impl Fn() -> bool) -> bool {
+pub fn type_pin(pin: &str) -> bool {
     use std::thread::sleep;
     use std::time::Duration;
 
@@ -44,20 +39,19 @@ pub fn type_pin_while(pin: &str, may: impl Fn() -> bool) -> bool {
         return false;
     };
     let press = |key: u16| {
-        let may = may();
-        if may {
-            press_with(&source, key);
+        for down in [true, false] {
+            if let Ok(event) = CGEvent::new_keyboard_event(source.clone(), key, down) {
+                event.set_flags(CGEventFlags::empty());
+                event.post(crate::console::event_tap());
+            }
         }
-        may
+        sleep(Duration::from_millis(25));
     };
     // A lock screen that nobody used for 30 seconds rests: it takes keys, but not the Return, until macOS hears of a
     // user. That goes for displays that aren't asleep yet too.
     crate::virtual_display::wake_display();
     crate::virtual_display::wake_displays_and_wait(Duration::from_secs(3));
     sleep(Duration::from_millis(600));
-    if !may() {
-        return false;
-    }
     TYPING.store(true, Ordering::Relaxed);
     let _typing = Typing;
     for flags in [CGEventFlags::CGEventFlagShift, CGEventFlags::empty()] {
@@ -71,14 +65,10 @@ pub fn type_pin_while(pin: &str, may: impl Fn() -> bool) -> bool {
     for _ in 0..3 {
         // What was typed there before.
         for _ in 0..12 {
-            if !press(DELETE) {
-                return false;
-            }
+            press(DELETE);
         }
         sleep(Duration::from_millis(150));
-        if !digits.iter().copied().all(press) {
-            return false;
-        }
+        digits.iter().copied().for_each(press);
         sleep(Duration::from_millis(150));
         let arrived = crate::input::password_field_length();
         tracing::info!(typed = digits.len(), ?arrived, "typed the PIN of the login card");
@@ -87,31 +77,11 @@ pub fn type_pin_while(pin: &str, may: impl Fn() -> bool) -> bool {
             break;
         }
     }
-    press(RETURN)
-}
-
-#[cfg(target_os = "macos")]
-fn press_with(source: &core_graphics::event_source::CGEventSource, key: u16) {
-    for down in [true, false] {
-        if let Ok(event) = core_graphics::event::CGEvent::new_keyboard_event(source.clone(), key, down) {
-            event.set_flags(core_graphics::event::CGEventFlags::empty());
-            event.post(crate::console::event_tap());
-        }
-    }
-    std::thread::sleep(std::time::Duration::from_millis(25));
-}
-
-/// Presses one key, by its Mac key code.
-#[cfg(target_os = "macos")]
-#[allow(dead_code)]
-pub fn press_key(key: u16) {
-    use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
-    if let Ok(source) = CGEventSource::new(CGEventSourceStateID::CombinedSessionState) {
-        press_with(&source, key);
-    }
+    press(RETURN);
+    true
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn type_pin_while(_pin: &str, _may: impl Fn() -> bool) -> bool {
+pub fn type_pin(_pin: &str) -> bool {
     false
 }

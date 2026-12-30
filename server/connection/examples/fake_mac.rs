@@ -19,9 +19,6 @@ impl Facts for FakeMac {
     fn has_desktop(&self, _: u32) -> bool {
         false
     }
-    fn may_confirm(&self, _: u32) -> bool {
-        false
-    }
 }
 
 #[async_trait::async_trait(?Send)]

@@ -1,11 +1,10 @@
 #!/bin/bash
 # Installs the main service on this Mac, and changes who may use it. For the setup window, and for the Terminal:
 #   sudo service.sh on --from <folder> [--computer file] [--names a,b] [--kdc host] [--port 3389]
-#                   [--udp on|off] [--confirm on|off] [--idle 0] [--longest 0] [--keys a,b]
+#                   [--udp on|off] [--idle 0] [--longest 0] [--keys a,b]
 #                                      installs or updates; what isn't given stays as it was. "keys" are options of the
 #                                      agent for the keyboard and the mouse, without their "--". With "udp", which
-#                                      is off at first, pictures can go over UDP, on the same port. With "confirm", off
-#                                      at first too, an administrator answers macOS with a yes instead of a password.
+#                                      is off at first, pictures can go over UDP, on the same port.
 #                                      "idle" and "longest" are minutes after which a client is disconnected that does
 #                                      nothing, or at all: 5 or more, or 0 for never
 #   sudo service.sh join <file>        makes a computer account of the domain this Mac's, and disconnects nobody. The
@@ -261,12 +260,12 @@ join() {
 
 on() {
     root
-    local port=3389 udp=off confirm=off idle=0 longest=0 names='' kdc='' keys='' computer='' from='' setup options=() uid file name value app_id
+    local port=3389 udp=off idle=0 longest=0 names='' kdc='' keys='' computer='' from='' setup options=() uid file name value app_id
     # The client is warned 2 minutes before.
     local minutes='^(0|[5-9]|[1-9][0-9]{1,4})$'
     # What was chosen before. Only root can write there.
     while IFS='=' read -r name value; do
-        case "$name" in port) port="$value" ;; names) names="$value" ;; kdc) kdc="$value" ;; udp) udp="$value" ;; confirm) confirm="$value" ;;
+        case "$name" in port) port="$value" ;; names) names="$value" ;; kdc) kdc="$value" ;; udp) udp="$value" ;;
             idle) idle="$value" ;; longest) longest="$value" ;; esac
     done < <(cat "$D/settings" 2> /dev/null || true)
     keys="$({ plutil -extract ProgramArguments json -o - "/Library/LaunchAgents/$AGENT.plist" 2> /dev/null || true; } |
@@ -279,7 +278,6 @@ on() {
             --kdc) kdc="$2" ;;
             --port) port="$2" ;;
             --udp) udp="$2" ;;
-            --confirm) confirm="$2" ;;
             --idle) idle="$2" ;;
             --longest) longest="$2" ;;
             --keys) keys="$2" ;;
@@ -288,7 +286,7 @@ on() {
         shift 2
     done
     [ $# -eq 0 ] && [ -n "$from" ] || usage
-    [[ "$port" =~ ^[0-9]{1,5}$ && "$names$kdc" =~ ^[A-Za-z0-9.,:_/-]*$ && "$keys" =~ ^[a-z,-]*$ && "$udp,$confirm" =~ ^(on|off),(on|off)$ && "$idle" =~ $minutes && "$longest" =~ $minutes ]] || { echo "not a port, a name or a switch" >&2; exit 1; }
+    [[ "$port" =~ ^[0-9]{1,5}$ && "$names$kdc" =~ ^[A-Za-z0-9.,:_/-]*$ && "$keys" =~ ^[a-z,-]*$ && "$udp" =~ ^(on|off)$ && "$idle" =~ $minutes && "$longest" =~ $minutes ]] || { echo "not a port, a name or a switch" >&2; exit 1; }
     [ -n "$computer" ] || [ -f "$D/private/computer" ] || { echo "this Mac has no computer account" >&2; exit 1; }
 
     # Everyone may read the programs, and only root may change them. They are checked where nobody else can.
@@ -344,7 +342,7 @@ on() {
     [ -d "$D/private" ] || mkdir -m 700 "$D/private"
     chown "$uid:$uid" "$D/private"
     [ -f "$D/users" ] || (umask 077; : > "$D/users")
-    printf 'port=%s\nnames=%s\nkdc=%s\nudp=%s\nconfirm=%s\nidle=%s\nlongest=%s\n' "$port" "$names" "$kdc" "$udp" "$confirm" "$idle" "$longest" > "$D/settings"
+    printf 'port=%s\nnames=%s\nkdc=%s\nudp=%s\nidle=%s\nlongest=%s\n' "$port" "$names" "$kdc" "$udp" "$idle" "$longest" > "$D/settings"
     chmod 644 "$D/settings" "$D/team"
     [ -z "$names" ] || options+=(--names "$names")
     [ -z "$kdc" ] || options+=(--kdc "$kdc")
@@ -359,7 +357,6 @@ on() {
     file="/Library/LaunchDaemons/$MANAGER.plist"
     job "$file" "$MANAGER" "$D/manager" --run "$RUN" --service-uid "$uid" --service-identifier "$CONNECTION" \
         --agent-identifier "$app_id" --agent-job "$AGENT" --users "$D/users"
-    [ "$confirm" = off ] || plutil -insert ProgramArguments -string --confirm -append "$file"
     plutil -insert StandardErrorPath -string "$LOGS/manager.log" "$file"
 
     file="/Library/LaunchDaemons/$CONNECTION.plist"

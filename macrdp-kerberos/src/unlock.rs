@@ -30,7 +30,6 @@ const KEYCHAIN_TIME: Duration = Duration::from_secs(5);
 
 /// A card in the reader. Dropping it takes the card out.
 pub trait Card {
-    /// A new one each time. What the last one opened is closed.
     fn pin(&self) -> Pin;
     /// Whether macOS has read who it belongs to.
     fn was_read(&self) -> bool;

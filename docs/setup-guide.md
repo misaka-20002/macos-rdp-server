@@ -153,8 +153,6 @@ Click "Make Card…" next to the account under "Check" in the setup window. A PI
 
 The keys of the cards are in a folder that only root can read. Whoever can read them can log in to these Mac accounts.
 
-For administrators with a login card there is also "Administrators confirm without a password (trial)" in the setup window: when macOS wants an administrator's password, the person who is connected only clicks "Allow". Keychains still want the password. `sudo` in a terminal may ask for a PIN first: press Return, then type the password.
-
 **5.4 The first login**
 
 At their first connection, and after the Mac was restarted or they logged out, people type the Mac's password once at its login window. The card only brings back a desktop that is running. A new account shows macOS's Setup Assistant first.

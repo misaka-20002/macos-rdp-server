@@ -23,11 +23,10 @@ pub const CHECK_TIME: Duration = Duration::from_secs(20);
 
 /// The login card in its reader. Dropping it takes it out.
 pub trait Card {
-    /// A new one each time. What the last one opened is closed.
     fn pin(&self) -> Pin;
     /// Whether macOS has read who it belongs to.
     fn was_read(&self) -> bool;
-    /// Whether macOS gave it the PIN that is right now.
+    /// Whether macOS gave it the right PIN.
     fn was_opened(&self) -> bool;
     /// How many wrong PINs macOS gave it.
     fn refusals(&self) -> u8;
@@ -62,9 +61,6 @@ impl<M: Mac> Facts for Shared<M> {
     }
     fn has_desktop(&self, uid: u32) -> bool {
         self.0.has_desktop(uid)
-    }
-    fn may_confirm(&self, uid: u32) -> bool {
-        self.0.may_confirm(uid)
     }
 }
 
@@ -284,11 +280,6 @@ impl<M: Mac> Manager<M> {
                     self.tell(uid, ToAgent::TypePin { pin });
                 }
             }
-            Order::Confirm { uid, prompt } => {
-                if let Some(pin) = self.card.as_ref().map(|card| card.pin()) {
-                    self.tell(uid, ToAgent::Confirm { prompt, pin });
-                }
-            }
             Order::InsertCard(person) => {
                 info!(account = person.account, "putting the login card in");
                 self.cards += 1;
@@ -298,12 +289,6 @@ impl<M: Mac> Manager<M> {
                     let card = mac.insert_card(&person).await;
                     let _ = heard.send(Heard::Card(card, number));
                 });
-            }
-            Order::CloseCard => {
-                if let Some(card) = &self.card {
-                    info!("the login card stays in, with another PIN");
-                    drop(card.pin());
-                }
             }
             Order::TakeCardOut => {
                 self.cards += 1;
@@ -337,7 +322,7 @@ impl<M: Mac> Manager<M> {
         if refusals > std::mem::replace(&mut self.refusals, refusals) {
             self.happens(Event::CardRefused);
         }
-        if !std::mem::replace(&mut self.was_opened, opened) && opened {
+        if opened && !std::mem::replace(&mut self.was_opened, true) {
             self.happens(Event::CardOpened);
         }
     }

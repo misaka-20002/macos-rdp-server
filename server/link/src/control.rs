@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::check::{Domain, Finding};
 
 /// All sides have to have the same.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 /// Where the parts meet: sockets in a folder that only root can write to.
 #[derive(Clone, Debug)]
@@ -65,11 +65,6 @@ pub enum Page {
     /// This domain account may not log on.
     NoRight { user: String },
     Failed(Trouble),
-    /// macOS asks for an administrator's password on the client's desktop, in the prompt with this number. `what` is the
-    /// prompt's own text. The desktop stays behind the page.
-    Confirm { prompt: u32, what: String },
-    /// The login card answers it. The desktop stays behind this page too.
-    Confirming { prompt: u32 },
     /// The connection ends in 2 minutes, because nobody does anything or because its time is up. The connection service
     /// shows it by itself.
     Ends { idle: bool },
@@ -78,7 +73,7 @@ pub enum Page {
 impl Page {
     /// Whether the desktop goes on behind it.
     pub fn is_over_desktop(&self) -> bool {
-        matches!(self, Self::Confirm { .. } | Self::Confirming { .. } | Self::Ends { .. })
+        matches!(self, Self::Ends { .. })
     }
 }
 
@@ -113,11 +108,6 @@ pub enum Choice {
     Ask,
     /// End the connection.
     Cancel,
-    /// The login card may answer the prompt with this number.
-    Allow(u32),
-    /// The person answers it on the desktop.
-    Myself(u32),
-    Deny(u32),
 }
 
 /// Why the service ends a connection.
@@ -159,15 +149,6 @@ pub enum ToService {
     Check { ask: u32 },
 }
 
-/// macOS asks for an administrator's password.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Prompt {
-    /// New for each one.
-    pub number: u32,
-    /// What it says, in the language of the Mac.
-    pub what: String,
-}
-
 /// From an agent to the manager.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum FromAgent {
@@ -179,10 +160,6 @@ pub enum FromAgent {
     Answer { ask: u32, yes: bool },
     /// The answer to a [`ToAgent::Check`]: whether macOS lets it record the screen, and use the keyboard and the mouse.
     Checked { ask: u32, screen: bool, input: bool },
-    /// Whenever it changes.
-    Prompt(Option<Prompt>),
-    /// The prompt with this number didn't take the PIN.
-    CantConfirm { prompt: u32 },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -198,10 +175,6 @@ pub enum ToAgent {
     StopAsking,
     /// Type the PIN of the card in the reader.
     TypePin { pin: Pin },
-    /// Type it into the prompt with this number, and nowhere else.
-    Confirm { prompt: u32, pin: Pin },
-    /// Cancel the prompt with this number.
-    Dismiss { prompt: u32 },
     /// Say what macOS allows. `ask` is new each time.
     Check { ask: u32 },
 }

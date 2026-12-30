@@ -31,7 +31,6 @@ struct ThisMac {
     app: String,
     agent_job: String,
     users: Option<PathBuf>,
-    confirm: bool,
 }
 
 pub async fn run(args: Args) -> Result<()> {
@@ -57,7 +56,6 @@ pub async fn run(args: Args) -> Result<()> {
         app: args.agent_identifier,
         agent_job: args.agent_job,
         users: args.users,
-        confirm: args.confirm,
     };
     manager::run(mac, &places).await
 }
@@ -133,11 +131,6 @@ impl Facts for ThisMac {
 
     fn has_desktop(&self, uid: u32) -> bool {
         has_desktop(uid)
-    }
-
-    /// macOS takes only the card of an administrator.
-    fn may_confirm(&self, uid: u32) -> bool {
-        self.confirm && self.has_card(uid) && rights::is_administrator(uid)
     }
 }
 

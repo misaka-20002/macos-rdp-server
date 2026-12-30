@@ -89,7 +89,6 @@ final class Service: ObservableObject {
     @Published var kdc = ""
     @Published var port = "3389"
     @Published var udp = false
-    @Published var confirm = false
     /// Minutes, or 0 for never.
     @Published var idle = 0
     @Published var longest = 0
@@ -125,7 +124,6 @@ final class Service: ObservableObject {
         kdc = settings["kdc"] ?? kdc
         port = settings["port"] ?? port
         udp = settings["udp"] == "on"
-        confirm = settings["confirm"] == "on"
         idle = settings["idle"].flatMap(Int.init) ?? 0
         longest = settings["longest"].flatMap(Int.init) ?? 0
         let job = NSDictionary(contentsOfFile: "/Library/LaunchAgents/io.github.misaka-20002.macos-rdp-server.agent.plist")
@@ -225,7 +223,7 @@ final class Service: ObservableObject {
 
     func install() async {
         var arguments = ["on", "--from", programs, "--port", port.trimmed, "--names", names.trimmed, "--kdc", kdc.trimmed,
-                         "--udp", udp ? "on" : "off", "--confirm", confirm ? "on" : "off",
+                         "--udp", udp ? "on" : "off",
                          "--idle", String(idle), "--longest", String(longest),
                          "--keys", keys.sorted().joined(separator: ",")]
         // One that is installed joins without it, and nobody is disconnected.

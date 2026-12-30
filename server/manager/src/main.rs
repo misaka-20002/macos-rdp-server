@@ -70,9 +70,6 @@ struct Args {
     /// The Mac accounts of people that Platform SSO didn't link to one, one `user@REALM = mac-account` per line.
     #[arg(long)]
     users: Option<PathBuf>,
-    /// When macOS asks for an administrator's password, a yes of the client is enough, and the login card does the rest.
-    #[arg(long)]
-    confirm: bool,
 }
 
 /// `manager check <folder> [--json]`: has the running manager check the whole setup. For administrators.

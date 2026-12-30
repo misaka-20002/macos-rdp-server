@@ -110,7 +110,6 @@ async fn serve_all(listener: UnixListener, reader: Reader) {
 /// A card in the reader. Dropping it takes the card out.
 pub struct InReader {
     reader: Reader,
-    /// Until the first call of `Card::pin`.
     pin: Zeroizing<String>,
     serving: JoinHandle<()>,
     turn: Option<tokio::sync::OwnedMutexGuard<()>>,
@@ -118,18 +117,7 @@ pub struct InReader {
 
 impl crate::unlock::Card for InReader {
     fn pin(&self) -> crate::takeover::Pin {
-        let mut reader = self.reader.lock().unwrap_or_else(PoisonError::into_inner);
-        let new = random_pin().and_then(|pin| {
-            reader.as_mut().map_or(Ok(()), |card| card.change_pin(&pin))?;
-            Ok(pin)
-        });
-        match new {
-            Ok(pin) => crate::takeover::Pin(pin.to_string()),
-            Err(error) => {
-                tracing::error!(error = format!("{error:#}"), "no new PIN for the login card");
-                crate::takeover::Pin(String::new())
-            }
-        }
+        crate::takeover::Pin(self.pin.to_string())
     }
 
     fn was_read(&self) -> bool {
