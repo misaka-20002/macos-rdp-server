@@ -591,9 +591,25 @@ impl Bridge {
         result
     }
 
+    /// The way to the server, whose channels this opens.
+    pub fn opens(&self, events: mpsc::UnboundedSender<ServerEvent>) {
+        let _ = self.events.set(events);
+    }
+
+    /// A new session: looks for the client's authenticator.
+    pub fn client_comes(&self) {
+        self.sessions.fetch_add(1, Ordering::Relaxed);
+        self.probe(&CONNECT_PROBES);
+    }
+
     /// Serves the passkey provider until the process exits.
     pub async fn serve(self, events: mpsc::UnboundedSender<ServerEvent>, path: PathBuf) {
-        let _ = self.events.set(events);
+        self.opens(events);
+        self.listen(path).await;
+    }
+
+    /// Ends only if there is no socket.
+    pub async fn listen(self, path: PathBuf) {
         let listener = match crate::local_socket::bind_private(&path) {
             Ok(l) => l,
             Err(e) => {
@@ -717,8 +733,7 @@ pub struct WebAuthnHook(pub Bridge);
 
 impl ConnectionHandler for WebAuthnHook {
     fn on_connection_info(&mut self, _info: &ConnectionInfo) {
-        self.0.sessions.fetch_add(1, Ordering::Relaxed);
-        self.0.probe(&CONNECT_PROBES);
+        self.0.client_comes();
     }
 
     /// Also runs for a connection that never became the session, so it looks
@@ -739,4 +754,5 @@ impl ConnectionHandler for WebAuthnHook {
 mod tests;
 
 #[cfg(test)]
-pub(crate) use tests::client as test_client;
+#[allow(unused_imports)]
+pub(crate) use tests::{client as test_client, fake_client as test_answer};

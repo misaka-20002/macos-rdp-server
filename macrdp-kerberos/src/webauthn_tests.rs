@@ -59,7 +59,7 @@ fn auth_data(rp_id: &str, id: &[u8], key: &CborValue) -> Vec<u8> {
 }
 
 /// What a Windows client would answer to one request on the channel.
-fn fake_client(request: &[u8]) -> Vec<u8> {
+pub(crate) fn fake_client(request: &[u8]) -> Vec<u8> {
     let request = RdpewaRequest::decode(request).unwrap();
     if request.command != RpcCommand::WebAuthn {
         return RdpewaResponse::with_u32(S_OK, 1).to_bytes();

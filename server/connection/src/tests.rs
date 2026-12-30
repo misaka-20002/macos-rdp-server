@@ -270,24 +270,24 @@ fn config(name: &str) -> Config {
     }
 }
 
-/// A message of the microphone's channel.
-struct Audin(Vec<u8>);
+/// A message of a dynamic channel.
+struct Raw(Vec<u8>);
 
-impl ironrdp_core::Encode for Audin {
+impl ironrdp_core::Encode for Raw {
     fn encode(&self, dst: &mut ironrdp_core::WriteCursor<'_>) -> ironrdp_core::EncodeResult<()> {
         ironrdp_core::ensure_size!(in: dst, size: self.0.len());
         dst.write_slice(&self.0);
         Ok(())
     }
     fn name(&self) -> &'static str {
-        "Audin"
+        "Raw"
     }
     fn size(&self) -> usize {
         self.0.len()
     }
 }
 
-impl DvcEncode for Audin {}
+impl DvcEncode for Raw {}
 
 /// The client's microphone. True once the server has opened it.
 struct Microphone(bool);
@@ -311,11 +311,31 @@ impl DvcProcessor for Microphone {
             }
             other => panic!("not expected: {other}"),
         };
-        Ok(vec![Box::new(Audin(answer))])
+        Ok(vec![Box::new(Raw(answer))])
     }
 }
 
 impl DvcClientProcessor for Microphone {}
+
+/// The client's authenticator. It says whose it is, whatever it is asked.
+struct Key(String);
+
+ironrdp_core::impl_as_any!(Key);
+
+impl DvcProcessor for Key {
+    fn channel_name(&self) -> &str {
+        "WebAuthN_Channel"
+    }
+    fn start(&mut self, _: u32) -> PduResult<Vec<DvcMessage>> {
+        Ok(vec![])
+    }
+    fn process(&mut self, _: u32, request: &[u8]) -> PduResult<Vec<DvcMessage>> {
+        assert_eq!(request, b"sign");
+        Ok(vec![Box::new(Raw(self.0.as_bytes().to_vec()))])
+    }
+}
+
+impl DvcClientProcessor for Key {}
 
 /// Connects, and does what the server says until the connection ends.
 async fn client(
@@ -344,7 +364,7 @@ async fn client(
         .with_redirected_printer(RdpdrPrinter::new(8, name.into(), "Microsoft Print to PDF".into()));
     let gfx = GraphicsPipelineClient::new(Box::new(Watches(shown)), Some(Box::new(Gray)));
     let mut connector = ClientConnector::new(config(name), (Ipv4Addr::LOCALHOST, 0).into())
-        .with_static_channel(DrdynvcClient::new().with_dynamic_channel(gfx).with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new()))).with_dynamic_channel(Microphone(false)))
+        .with_static_channel(DrdynvcClient::new().with_dynamic_channel(gfx).with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new()))).with_dynamic_channel(Microphone(false)).with_dynamic_channel(Key(name.into())))
         .with_static_channel(channel)
         .with_static_channel(sound)
         .with_static_channel(drive);
@@ -401,7 +421,7 @@ async fn client(
                 let microphone = stage.get_dvc::<Microphone>().filter(|channel| channel.processor().0);
                 let Some(channel) = microphone.map(|channel| channel.channel_id()) else { continue };
                 let sound = [&[6], name.as_bytes()].concat();
-                let messages = encode_dvc_messages(channel, vec![Box::new(Audin(sound))], ironrdp_svc::ChannelFlags::empty())?;
+                let messages = encode_dvc_messages(channel, vec![Box::new(Raw(sound))], ironrdp_svc::ChannelFlags::empty())?;
                 vec![ActiveStageOutput::ResponseFrame(stage.encode_dvc_messages(messages)?)]
             }
             Some((message, bytes)) = clipboard.recv() => {
@@ -536,6 +556,8 @@ struct FakeDesktop {
     shown: Option<(u32, Outgoing)>,
     /// It has read the file, and does the next thing when it hears its person.
     read: bool,
+    /// Its own person has signed something.
+    signed: bool,
 }
 
 impl FakeDesktop {
@@ -612,7 +634,7 @@ impl Desktop for FakeDesktop {
                 };
                 (FromAgent::Clipboard { permit, message }, bytes)
             }
-            // It reads a file of its own person, and makes a folder once it hears them.
+            // It reads a file of its own person, and makes a folder once they have signed something and it hears them.
             ToAgent::Drives => {
                 let name = person(self.uid).name;
                 assert_eq!(serde_json::from_slice::<Vec<Drive>>(&bytes).unwrap(), [Drive { id: 7, name }]);
@@ -626,11 +648,17 @@ impl Desktop for FakeDesktop {
             }
             ToAgent::Microphone { .. } => {
                 assert_eq!(bytes, person(self.uid).name.as_bytes());
-                if !std::mem::take(&mut self.read) {
+                if !(self.signed && std::mem::take(&mut self.read)) {
                     return;
                 }
                 let work = Work::CreateFolder { folder: format!("\\{}", self.uid) };
                 (FromAgent::Work { permit, ask: 1, drive: 7, work }, vec![])
+            }
+            ToAgent::Authenticator => (FromAgent::Authenticate { permit, ask: 3 }, b"sign".to_vec()),
+            ToAgent::Authenticated { ask: 3, done: true } => {
+                assert_eq!(bytes, person(self.uid).name.as_bytes());
+                self.signed = true;
+                (FromAgent::Authenticated { permit, ask: 3 }, vec![])
             }
             // It prints more than fits into one write.
             ToAgent::Printers => {
@@ -659,7 +687,7 @@ impl Someone {
         Self { shown, keys, client: tokio::task::spawn_local(client(name, address, to, pressed)) }
     }
 
-    /// Presses Return on every page until the desktop is there, with its clipboard, sound, drive, printer and microphone. Nobody else's may show
+    /// Presses Return on every page until the desktop is there, with its clipboard, sound, drive, printer, microphone and authenticator. Nobody else's may show
     /// on the way.
     async fn gets_to(&mut self, uid: u32, mac: &TheMac) {
         let mut presses = tokio::time::interval(Duration::from_millis(50));
@@ -752,7 +780,7 @@ async fn two_people_change_ten_times() -> Result<()> {
             for next in &mut mac.lock().unwrap().next {
                 next.push_back(uid);
             }
-            let (folder, desktop) = (folder.clone(), FakeDesktop { mac: Arc::clone(&mac), uid, shown: None, read: false });
+            let (folder, desktop) = (folder.clone(), FakeDesktop { mac: Arc::clone(&mac), uid, shown: None, read: false, signed: false });
             tokio::task::spawn_local(async move {
                 agent::serve::run(&Places::new(&folder), me, me, desktop).await;
             });

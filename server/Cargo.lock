@@ -59,6 +59,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "block2",
  "clip",
  "core-foundation 0.10.1",
@@ -71,6 +72,7 @@ dependencies = [
  "ironrdp-core",
  "ironrdp-dvc",
  "ironrdp-pdu",
+ "ironrdp-rdpewa",
  "ironrdp-rdpsnd",
  "ironrdp-server",
  "libc",
@@ -83,6 +85,7 @@ dependencies = [
  "screencapturekit",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -1974,6 +1977,17 @@ dependencies = [
  "ironrdp-pdu",
  "ironrdp-str",
  "ironrdp-usb",
+]
+
+[[package]]
+name = "ironrdp-rdpewa"
+version = "0.2.0"
+dependencies = [
+ "ironrdp-core",
+ "ironrdp-dvc",
+ "ironrdp-pdu",
+ "ironrdp-svc",
+ "tracing",
 ]
 
 [[package]]

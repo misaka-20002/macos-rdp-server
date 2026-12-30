@@ -227,6 +227,8 @@ impl<C: Client> Stage<C> {
             | FromAgent::Work { permit, .. }
             | FromAgent::UseXps { permit, .. }
             | FromAgent::Print { permit, .. }
+            | FromAgent::Authenticate { permit, .. }
+            | FromAgent::Authenticated { permit, .. }
                 if permit == desktop.permit =>
             {
                 self.devices.borrow_mut().desktop_says(message, bytes);

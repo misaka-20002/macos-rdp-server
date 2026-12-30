@@ -365,6 +365,8 @@ impl Desktop for ThisDesktop {
             ToAgent::Drives => self.devices.drives(&bytes, permit, to),
             ToAgent::Printers => self.devices.printers(&bytes, permit, to),
             ToAgent::Worked { ask, refused } => self.devices.worked(ask, refused, bytes),
+            ToAgent::Authenticator if !at_login_window() => self.devices.authenticator(permit, to),
+            ToAgent::Authenticated { ask, done } => self.devices.authenticated(ask, done.then_some(bytes)),
             _ => {}
         }
     }

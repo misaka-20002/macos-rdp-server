@@ -17,6 +17,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 async-trait = "0.1"
+base64 = "0.22"
 block2 = "0.5"
 clip = { path = "../clip" }
 core-foundation = "0.10"
@@ -28,7 +29,9 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 # Only for the types that the shared code takes.
 ironrdp-cliprdr = "0.9"
 ironrdp-core = "0.3"
+ironrdp-dvc = "0.10"
 ironrdp-pdu = "0.11"
+ironrdp-rdpewa = { path = "../../ironrdp-kerberos/crates/ironrdp-rdpewa" }
 ironrdp-rdpsnd = "0.11"
 ironrdp-server = "0.14"
 nfsserve = "0.11.0"
@@ -44,4 +47,4 @@ tokio = { version = "1", features = ["test-util"] }
 
 # For macrdp's own tests of the parts that are shared.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-ironrdp-dvc = "0.10"
+sha2 = "0.10"

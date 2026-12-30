@@ -42,6 +42,8 @@ mod audio_driver;
 #[path = "../../../macrdp-kerberos/src/audio_stale.rs"]
 mod audio_stale;
 #[cfg(target_os = "macos")]
+mod authenticator;
+#[cfg(target_os = "macos")]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/camera/mod.rs"]
 mod camera;
@@ -104,6 +106,10 @@ mod input_source;
 mod keyboard_layout;
 #[cfg(target_os = "macos")]
 #[allow(dead_code, unused_imports)]
+#[path = "../../../macrdp-kerberos/src/local_socket.rs"]
+mod local_socket;
+#[cfg(target_os = "macos")]
+#[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/login_sessions.rs"]
 mod login_sessions;
 #[cfg(target_os = "macos")]
@@ -117,6 +123,10 @@ mod monitor_layout;
 #[cfg(target_os = "macos")]
 mod old_server;
 #[cfg(target_os = "macos")]
+#[allow(dead_code, unused_imports)]
+#[path = "../../../macrdp-kerberos/src/peer_signature.rs"]
+mod peer_signature;
+#[cfg(target_os = "macos")]
 mod printers;
 #[cfg(target_os = "macos")]
 #[allow(dead_code, unused_imports)]
@@ -128,6 +138,10 @@ mod reaper;
 mod runloop_thread;
 #[cfg(target_os = "macos")]
 mod screen;
+#[cfg(target_os = "macos")]
+#[allow(dead_code, unused_imports)]
+#[path = "../../../macrdp-kerberos/src/security_key/mod.rs"]
+mod security_key;
 #[cfg(target_os = "macos")]
 mod show;
 #[cfg(target_os = "macos")]
@@ -162,6 +176,10 @@ mod virtual_display;
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/virtual_hid.rs"]
 mod virtual_hid;
+#[cfg(target_os = "macos")]
+#[allow(dead_code, unused_imports)]
+#[path = "../../../macrdp-kerberos/src/webauthn.rs"]
+mod webauthn;
 #[cfg(target_os = "macos")]
 use for_macrdp::{
     boost_thread_qos, multi_monitor, permissions, shield, time_limits, AUDIO_STREAM_BUILDS, REBIND_AUDIO, RESYNC_AUDIO,

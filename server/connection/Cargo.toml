@@ -13,6 +13,7 @@ clap = { version = "4", features = ["derive"] }
 clip = { path = "../clip" }
 ironrdp-acceptor = "0.12"
 ironrdp-cliprdr = "0.9"
+ironrdp-core = "0.3"
 ironrdp-displaycontrol = "0.10"
 ironrdp-dvc = "0.10"
 ironrdp-egfx = "0.5"
@@ -48,6 +49,5 @@ agent = { path = "../agent" }
 manager = { path = "../manager" }
 ironrdp = { version = "0.17", features = ["session", "graphics"] }
 ironrdp-connector = "0.12"
-ironrdp-core = "0.3"
 ironrdp-tokio = { version = "0.12", features = ["reqwest"] }
 tokio = { version = "1", features = ["test-util"] }

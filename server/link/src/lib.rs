@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 /// Both sides have to have the same.
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 
 const MAX_VALUE: usize = 64 * 1024;
 /// A copied picture of a large screen is not compressed.
@@ -93,6 +93,10 @@ pub enum ToAgent {
     Printers,
     /// The answer to a [`FromAgent::Work`] or [`FromAgent::Print`]. What was asked for comes with this.
     Worked { ask: u32, refused: Option<drive::Refusal> },
+    /// The client can be asked for its authenticator (MS-RDPEWA), if it has one, for as long as the desktop is shown.
+    Authenticator,
+    /// The answer to a [`FromAgent::Authenticate`] comes with this, or there won't be one.
+    Authenticated { ask: u32, done: bool },
 }
 
 /// How many pictures an agent sends before the client has seen the first of them.
@@ -116,6 +120,10 @@ pub enum FromAgent {
     UseXps { permit: u32, printer: u32 },
     /// The job comes with this. `ask` is as for a [`FromAgent::Work`].
     Print { permit: u32, ask: u32, printer: u32 },
+    /// The request comes with this, as MS-RDPEWA has it. `ask` is new each time.
+    Authenticate { permit: u32, ask: u32 },
+    /// Nothing more is wanted of that request.
+    Authenticated { permit: u32, ask: u32 },
 }
 
 pub async fn write<T: Serialize>(to: &mut (impl AsyncWrite + Unpin), value: &T, bytes: &[u8]) -> io::Result<()> {

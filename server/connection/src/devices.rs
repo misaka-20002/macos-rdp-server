@@ -12,6 +12,7 @@ use link::printer::Printer;
 use link::{FromAgent, ToAgent};
 use tokio::sync::mpsc::{Sender, UnboundedSender};
 
+use crate::authenticator::Authenticator;
 use crate::camera::Camera;
 use crate::clipboard::Clipboard;
 use crate::drives::Drives;
@@ -23,6 +24,8 @@ pub type Agent = UnboundedSender<(ToAgent, Vec<u8>)>;
 
 /// From the client's channels.
 pub enum Event {
+    /// Channels can be opened to it.
+    HasChannels(UnboundedSender<ServerEvent>),
     HasClipboard(UnboundedSender<ServerEvent>),
     Clipboard(Message, Vec<u8>),
     HasSound(Sender<AudioWave>),
@@ -43,11 +46,13 @@ pub struct Devices {
     drives: Drives,
     printers: Printers,
     camera: Camera,
+    authenticator: Authenticator,
 }
 
 impl Devices {
     pub fn client(&mut self, event: Event) {
         match event {
+            Event::HasChannels(client) => self.authenticator.opens(client, self.desktop.as_ref()),
             Event::HasClipboard(client) => self.clipboard.opens(client),
             Event::Clipboard(message, bytes) => self.clipboard.client_says(message, bytes, self.desktop.as_ref()),
             Event::HasSound(client) => self.sound.opens(client, self.desktop.as_ref()),
@@ -73,6 +78,7 @@ impl Devices {
             self.drives.desktop_comes(agent);
             self.printers.desktop_comes(agent);
             self.camera.desktop_comes(agent);
+            self.authenticator.desktop_comes(agent);
             self.desktop = Some(agent.clone());
         }
     }
@@ -80,6 +86,7 @@ impl Devices {
     pub fn desktop_goes(&mut self) {
         if self.desktop.take().is_some() {
             self.clipboard.desktop_goes();
+            self.authenticator.desktop_goes();
         }
     }
 
@@ -96,6 +103,8 @@ impl Devices {
             FromAgent::Print { ask, printer, .. } => {
                 self.printers.desktop_prints(*ask, *printer, bytes.to_vec(), desktop);
             }
+            FromAgent::Authenticate { ask, .. } => self.authenticator.desktop_asks(*ask, bytes.to_vec(), desktop),
+            FromAgent::Authenticated { ask, .. } => self.authenticator.desktop_ends(*ask),
             _ => {}
         }
     }

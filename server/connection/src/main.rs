@@ -33,6 +33,7 @@ use tracing::{info, warn};
 #[allow(dead_code)]
 #[path = "../../../macrdp-kerberos/src/allowed_user.rs"]
 mod allowed_user;
+mod authenticator;
 mod camera;
 mod clipboard;
 mod devices;
@@ -251,6 +252,7 @@ async fn serve(stream: TcpStream, security: Security, events: ToHub) {
     let (who, ready) = (Who::default(), Arc::new(Notify::new()));
     let mut server = server(address, security, &who, Arc::clone(&ready), &events);
     events.send(FromClient::Connects { who: Arc::clone(&who), end: server.error_info_disconnect_handle() });
+    events.send(FromClient::Device(devices::Event::HasChannels(server.event_sender().clone())));
     let too_long = async {
         if tokio::time::timeout(LOGON_TIME, ready.notified()).await.is_ok() {
             std::future::pending::<()>().await;

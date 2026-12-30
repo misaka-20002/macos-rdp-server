@@ -18,6 +18,7 @@ use agent::serve::Outgoing;
 
 use crate::audio::Tap;
 use crate::asks::Asks;
+use crate::authenticator::Authenticator;
 use crate::clipboard::MacCliprdr;
 use crate::drives::Drives;
 use crate::printers::Printers;
@@ -108,6 +109,7 @@ pub struct Devices {
     microphone: Option<(Box<dyn AudinSampleSink>, u16)>,
     /// With the size of its pictures.
     camera: Option<(Box<dyn CameraSampleSink>, (u32, u32))>,
+    authenticator: Option<Authenticator>,
 }
 
 impl Devices {
@@ -119,7 +121,7 @@ impl Devices {
         let drives = drives.and_then(|made| made.inspect_err(|error| warn!(%error, "no drives")).ok());
         let printers = if login_window { None } else { alone("printers", Printers::new) };
         let printers = printers.and_then(|made| made.inspect_err(|error| warn!(%error, "no printers")).ok());
-        Self { clipboard, sound: None, asks: Asks::new(), drives, printers, microphone: None, camera: None }
+        Self { clipboard, sound: None, asks: Asks::new(), drives, printers, microphone: None, camera: None, authenticator: None }
     }
 
     pub fn clipboard(&mut self, message: Message, bytes: Vec<u8>, permit: u32, to: &Outgoing) {
@@ -217,11 +219,23 @@ impl Devices {
         }
     }
 
+    pub fn authenticator(&mut self, permit: u32, to: &Outgoing) {
+        let made = alone("authenticator", || Authenticator::new(permit, to));
+        self.authenticator = made.and_then(|made| made.inspect_err(|error| warn!(%error, "no authenticator")).ok());
+    }
+
+    pub fn authenticated(&mut self, ask: u32, answer: Option<Vec<u8>>) {
+        if let Some(authenticator) = &self.authenticator {
+            authenticator.answered(ask, answer);
+        }
+    }
+
     /// The desktop isn't shown any more.
     pub fn client_goes(&mut self) {
         self.sound = None;
         self.microphone = None;
         self.camera = None;
+        self.authenticator = None;
         self.asks.client_goes();
         if let Some(printers) = &mut self.printers {
             if alone("printers", || printers.client_goes()).is_none() {

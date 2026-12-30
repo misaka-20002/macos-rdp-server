@@ -17,8 +17,12 @@ use crate::{input, main_display, old_server};
 const PRODUCT: u32 = u32::from_be_bytes(*b"macS");
 const SERIAL: u32 = 0x0020_0000;
 const REFRESH_HZ: u32 = 60;
-/// How long macOS may take to let go of the last display, or to change the main one.
+/// How long macOS may take to let go of the last display.
 const PATIENCE: Duration = Duration::from_secs(2);
+/// How long it may take to change the main one. After a change of person, other displays still come and go, and what
+/// was arranged can be lost.
+const ARRANGES: Duration = Duration::from_secs(6);
+const ARRANGE_AGAIN: Duration = Duration::from_millis(500);
 /// Orders come in pairs: the one after "withdraw" may need the display still.
 const STAYS: Duration = Duration::from_millis(500);
 /// For a login window that no client sees yet.
@@ -31,15 +35,20 @@ pub struct Screen {
     newest: Arc<AtomicU32>,
 }
 
-fn wait_until(done: impl Fn() -> bool) -> bool {
-    let end = Instant::now() + PATIENCE;
-    while !done() {
-        if Instant::now() > end {
-            return false;
+/// True if anything moved.
+fn make_main(id: u32) -> Result<bool> {
+    let since = Instant::now();
+    let mut moved = main_display::arrange_as_main(&[(id, 0, 0)])?;
+    let mut arranged = Instant::now();
+    while CGDisplay::main().id != id {
+        anyhow::ensure!(since.elapsed() < ARRANGES, "macOS doesn't make it the main display");
+        if arranged.elapsed() > ARRANGE_AGAIN {
+            moved |= main_display::arrange_as_main(&[(id, 0, 0)])?;
+            arranged = Instant::now();
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    true
+    Ok(moved)
 }
 
 fn create((width, height): (u16, u16)) -> Result<VirtualDisplay> {
@@ -107,8 +116,7 @@ impl Screen {
         };
         let screen = display.as_ref().context("no display")?;
         let id = screen.display_id();
-        let moved = main_display::arrange_as_main(&[(id, 0, 0)])?;
-        anyhow::ensure!(wait_until(|| CGDisplay::main().id == id), "macOS doesn't make it the main display");
+        let moved = make_main(id)?;
         if made || changed || moved {
             info!(id, ?size, points = ?screen.size_pts(), made, moved, ms = since.elapsed().as_millis(), "the display is ready");
         }
