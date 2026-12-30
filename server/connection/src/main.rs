@@ -56,6 +56,7 @@ mod peer_signature;
 mod peers;
 mod pointer;
 mod sound;
+mod speed;
 mod stage;
 #[cfg(test)]
 mod tests;
@@ -265,8 +266,9 @@ async fn serve(stream: TcpStream, security: Security, udp: Option<Arc<Udp>>, eve
     let (who, ready) = (Who::default(), Arc::new(Notify::new()));
     let way = Arc::new(udp.as_deref().map(Udp::way).unwrap_or_default());
     let mut server = server(address, security, &who, Arc::clone(&ready), &way, &events);
+    way.measure(&mut server, &stream);
     if let Some(udp) = udp {
-        udp.offer(&mut server, &stream, &way);
+        udp.offer(&mut server, &way);
     }
     events.send(FromClient::Connects { who: Arc::clone(&who), end: server.error_info_disconnect_handle() });
     events.send(FromClient::Device(devices::Event::HasChannels(server.event_sender().clone())));

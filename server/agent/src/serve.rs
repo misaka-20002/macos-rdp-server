@@ -27,6 +27,9 @@ pub struct Wanted {
     pub keyboard: Keyboard,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fingers: u16,
+    /// Bits per second for all monitors together.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub bitrate: u32,
 }
 
 /// A desktop that can be shown. Nothing here may take long.
@@ -52,6 +55,8 @@ pub trait Desktop {
     fn dismiss(&self, prompt: u32);
     /// The client has seen a picture of this monitor.
     fn seen(&mut self, monitor: usize);
+    /// The pictures that come may take this many bits per second, all monitors together.
+    fn set_bitrate(&mut self, bitrate: u32);
     fn input(&mut self, message: &ToAgent);
     /// The client's end of a device, with the bytes of the message. What the desktop says goes to `to` with the
     /// `permit`, until it is hidden.
@@ -117,8 +122,8 @@ impl<D: Desktop> Agent<D> {
             }
             Event::Orders(order) => self.order(order),
             Event::Says(message, bytes) => match message {
-                ToAgent::Show { show, permit, monitors, keyboard, fingers } => {
-                    self.wanted = Some(Wanted { show, permit, monitors, keyboard, fingers });
+                ToAgent::Show { show, permit, monitors, keyboard, fingers, bitrate } => {
+                    self.wanted = Some(Wanted { show, permit, monitors, keyboard, fingers, bitrate });
                     self.failed = None;
                     self.shown = false;
                     self.show();
@@ -128,6 +133,12 @@ impl<D: Desktop> Agent<D> {
                     self.hide();
                 }
                 ToAgent::Seen { monitor } => self.desktop.seen(monitor.into()),
+                ToAgent::Bitrate { bitrate } => {
+                    if let Some(wanted) = &mut self.wanted {
+                        wanted.bitrate = bitrate;
+                        self.desktop.set_bitrate(bitrate);
+                    }
+                }
                 _ if !self.shown => {}
                 ToAgent::Sound | ToAgent::Clipboard(_) | ToAgent::Microphone { .. } | ToAgent::Camera { .. } | ToAgent::Drives | ToAgent::Printers | ToAgent::Worked { .. } | ToAgent::Authenticator | ToAgent::Authenticated { .. } => {
                     if let (Some(permit), Some(service)) = (self.permit, &self.service) {
@@ -406,6 +417,7 @@ mod tests {
         }
         fn dismiss(&self, _: u32) {}
         fn seen(&mut self, _: usize) {}
+        fn set_bitrate(&mut self, _: u32) {}
         fn input(&mut self, _: &ToAgent) {
             self.note("input");
         }
@@ -448,7 +460,7 @@ mod tests {
 
     fn show(permit: u32) -> Event {
         let monitors = vec![Monitor { left: 0, top: 0, width: 800, height: 600 }];
-        says(ToAgent::Show { show: 1, permit, monitors, keyboard: Keyboard::default(), fingers: 0 })
+        says(ToAgent::Show { show: 1, permit, monitors, keyboard: Keyboard::default(), fingers: 0, bitrate: 1 })
     }
 
     fn says(message: ToAgent) -> Event {

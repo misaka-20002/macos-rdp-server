@@ -32,8 +32,6 @@ use agent::flow::Flow;
 use agent::serve::{Desktop, Outgoing, Wanted};
 
 const FPS: u32 = 60;
-/// Of the largest monitor. The others get as much for their size.
-const BITRATE: u32 = 30_000_000;
 /// What H.264 level 5.2 and mstsc can show.
 const LARGEST: (u16, u16) = (4096, 2304);
 
@@ -44,6 +42,8 @@ const APPEARS: Duration = Duration::from_secs(2);
 struct Pipeline {
     /// None until the capture starts.
     encoder: Option<Encoder>,
+    /// Bits per second.
+    bitrate: u32,
     flow: Flow<CVPixelBuffer>,
 }
 
@@ -53,6 +53,13 @@ impl Pipeline {
         let (Some(picture), Some(encoder)) = (next(&mut self.flow), &mut self.encoder) else { return };
         if let Err(error) = encoder.encode_pixel_buffer(&picture, false) {
             warn!(error = format!("{error:#}"), "can't encode a picture");
+        }
+    }
+
+    fn set_bitrate(&mut self, bitrate: u32) {
+        self.bitrate = bitrate;
+        if let Some(Err(error)) = self.encoder.as_ref().map(|encoder| encoder.set_bitrate(bitrate)) {
+            warn!(error = format!("{error:#}"), "the pictures stay as large as they are");
         }
     }
 }
@@ -144,11 +151,11 @@ fn capture(
     (show, monitor): (u32, u8),
     id: u32,
     (width, height): (u16, u16),
-    bitrate: u32,
     pipeline: SharedPipeline,
     to: &Outgoing,
 ) -> Result<Capture> {
     let display = find_display(id)?;
+    let bitrate = lock(&pipeline).bitrate;
     let mut encoder = Encoder::new(width, height, FPS, bitrate, 60.0)?;
     let encoded = encoder.take_receiver().context("no output")?;
     let to = to.clone();
@@ -161,7 +168,15 @@ fn capture(
             }
         }
     })?;
-    lock(&pipeline).encoder = Some(encoder);
+    {
+        let mut pipeline = lock(&pipeline);
+        pipeline.encoder = Some(encoder);
+        // It may have changed in between.
+        if pipeline.bitrate != bitrate {
+            let bitrate = pipeline.bitrate;
+            pipeline.set_bitrate(bitrate);
+        }
+    }
 
     let config = SCStreamConfiguration::new()
         .with_width(width.into())
@@ -217,8 +232,6 @@ fn start(show: u32, layout: Layout, displays: &[Option<u32>], pipelines: &[Share
     let main = layout.primary();
     let main_display = displays.get(main).copied().flatten().context("no main display")?;
     let sizes: Vec<_> = layout.monitors().iter().map(|monitor| picture_size((monitor.width, monitor.height))).collect();
-    let area = |size: (u16, u16)| u64::from(size.0) * u64::from(size.1);
-    let largest = sizes.iter().copied().map(area).max().unwrap_or(1).max(1);
     // Each on its own, since macOS takes a moment for every one.
     let started: Vec<_> = std::thread::scope(|scope| {
         let starts: Vec<_> = (0u8..)
@@ -226,8 +239,7 @@ fn start(show: u32, layout: Layout, displays: &[Option<u32>], pipelines: &[Share
             .zip(sizes.iter().zip(pipelines))
             .filter_map(|((number, display), (size, pipeline))| {
                 let (display, pipeline) = ((*display)?, Arc::clone(pipeline));
-                let bitrate = (u64::from(BITRATE) * area(*size) / largest) as u32;
-                Some((number, scope.spawn(move || capture((show, number), display, *size, bitrate, pipeline, to))))
+                Some((number, scope.spawn(move || capture((show, number), display, *size, pipeline, to))))
             })
             .collect();
         starts.into_iter().map(|(number, start)| (number, start.join())).collect()
@@ -255,6 +267,8 @@ pub struct ThisDesktop {
     starting: Option<(Wanted, Receiver<Result<Shown>>)>,
     /// One for each monitor.
     pipelines: Vec<SharedPipeline>,
+    /// Of the same monitors. Each gets as much of the bitrate.
+    areas: Vec<u64>,
     screen: Screen,
     client: Client,
     devices: Devices,
@@ -269,6 +283,7 @@ impl ThisDesktop {
             shown: None,
             starting: None,
             pipelines: Vec::new(),
+            areas: Vec::new(),
             screen: Screen::default(),
             client: Client::new(options)?,
             devices: Devices::new(at_login_window()),
@@ -348,6 +363,8 @@ impl Desktop for ThisDesktop {
         let me = std::process::id().to_string();
         self.awake = Command::new("/usr/bin/caffeinate").args(["-d", "-w", &me]).spawn().ok();
         self.pipelines = wanted.monitors.iter().map(|_| SharedPipeline::default()).collect();
+        self.areas = wanted.monitors.iter().map(|monitor| u64::from(monitor.width) * u64::from(monitor.height)).collect();
+        self.set_bitrate(wanted.bitrate);
         let (show, monitors, to) = (wanted.show, wanted.monitors.clone(), to.clone());
         let (pipelines, screen, asked) = (self.pipelines.clone(), self.screen.clone(), self.screen.ask());
         let login_window = at_login_window();
@@ -398,6 +415,13 @@ impl Desktop for ThisDesktop {
         anyhow::ensure!(!stopped, "macOS stopped the capture");
         anyhow::ensure!(shown.main == CGDisplay::main().id, "another display is the main one now");
         Ok(())
+    }
+
+    fn set_bitrate(&mut self, bitrate: u32) {
+        let all = self.areas.iter().sum::<u64>().max(1);
+        for (pipeline, area) in self.pipelines.iter().zip(&self.areas) {
+            lock(pipeline).set_bitrate((u64::from(bitrate) * area / all) as u32);
+        }
     }
 
     fn hide(&mut self) {

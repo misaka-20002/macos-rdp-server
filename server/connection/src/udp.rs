@@ -58,13 +58,11 @@ impl Udp {
     }
 
     /// Offers it to the client of this connection, unless the network is slow: there it holds up more than it helps.
-    pub fn offer(&self, server: &mut RdpServer, stream: &TcpStream, way: &Way) {
+    pub fn offer(&self, server: &mut RdpServer, way: &Way) {
         if lock(&self.trouble).is_some_and(|at| at.elapsed() < PAUSE) {
             info!("no UDP: nothing got through a short time ago");
             return;
         }
-        server.set_link_rtt_handle(Arc::new(AtomicU32::new(0)));
-        server.sample_link_rtt(stream);
         server.set_multitransport_provider(Some(Box::new(Reliable)));
         server.set_multitransport_cookie_registry(Some(self.clients.clone()));
         server.set_multitransport_tunnel_sender(Some(self.to_clients.clone()));
@@ -82,6 +80,8 @@ pub struct Way {
     /// Tells it to go back to TCP.
     back: Arc<AtomicBool>,
     pictures: Mutex<Pictures>,
+    /// To the client and back before the login, in milliseconds. 0 if macOS doesn't say.
+    round_trip: Arc<AtomicU32>,
     trouble: Trouble,
 }
 
@@ -104,6 +104,17 @@ fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Way {
     fn is_udp(&self) -> bool {
         self.over_udp.load(Ordering::Relaxed) && !self.back.load(Ordering::Relaxed)
+    }
+
+    /// Before the login: later, pictures hold up the answers.
+    pub fn measure(&self, server: &mut RdpServer, stream: &TcpStream) {
+        server.set_link_rtt_handle(Arc::clone(&self.round_trip));
+        server.sample_link_rtt(stream);
+    }
+
+    pub fn round_trip(&self) -> Option<Duration> {
+        let known = Some(self.round_trip.load(Ordering::Relaxed)).filter(|ms| *ms > 0);
+        known.map(|ms| Duration::from_millis(ms.into()))
     }
 
     pub fn has_window(&self, minimized: Arc<AtomicBool>) {

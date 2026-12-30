@@ -695,6 +695,7 @@ impl Desktop for FakeDesktop {
     }
     fn confirm(&self, _: u32, _: Pin, _: Box<dyn FnOnce() + Send>) {}
     fn dismiss(&self, _: u32) {}
+    fn set_bitrate(&mut self, _: u32) {}
     fn seen(&mut self, _: usize) {
         self.picture(false);
     }

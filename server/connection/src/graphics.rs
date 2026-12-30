@@ -2,7 +2,7 @@
 //! surface of its own after a reset of the graphics, so that nothing of the last one can stay on the client's screen.
 
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ironrdp_dvc::encode_dvc_messages;
 use ironrdp_egfx::pdu::{Avc420Region, CapabilitiesAdvertisePdu, CapabilitySet};
@@ -220,6 +220,10 @@ impl Client for Graphics {
     fn desktop(&mut self, screen: &Layout) {
         self.start(screen);
         self.on_page = false;
+    }
+
+    fn round_trip(&self) -> Option<Duration> {
+        self.way.round_trip()
     }
 
     fn is_blank(&mut self) -> bool {

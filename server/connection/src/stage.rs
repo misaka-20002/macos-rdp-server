@@ -17,6 +17,7 @@ use crate::monitor_layout::Layout;
 use crate::monitors;
 use crate::page::{button_at, words, Words};
 use crate::pointer::Pointer;
+use crate::speed::{self, Speed};
 
 /// How long an agent may take to its first picture, or to come back.
 const OPENING: Duration = Duration::from_secs(12);
@@ -39,9 +40,18 @@ pub trait Client {
     fn desktop(&mut self, screen: &Layout);
     /// Whether pictures were lost since the last time. The next one is on an empty screen.
     fn is_blank(&mut self) -> bool;
+    /// To the client and back, measured before the login. None if that isn't known.
+    fn round_trip(&self) -> Option<Duration>;
     fn pointer(&mut self, pointer: Pointer);
     /// All pictures of a monitor have the same size. The number of this one, or None if it wasn't sent.
     fn picture(&mut self, monitor: usize, size: (u16, u16), h264: &[u8]) -> Option<u32>;
+}
+
+/// A picture that the client hasn't confirmed.
+struct Unseen {
+    number: u32,
+    monitor: u8,
+    picture: speed::Picture,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -73,8 +83,10 @@ pub struct Stage<C> {
     page: Option<Page>,
     desktop: Option<Desktop>,
     show: u32,
-    /// Pictures that the client hasn't confirmed, and their monitors.
-    unseen: VecDeque<(u32, u8, Instant)>,
+    unseen: VecDeque<Unseen>,
+    /// How many of them the agent of the desktop counts as on the way, for each monitor.
+    counted: Vec<usize>,
+    speed: Speed,
     /// The client doesn't confirm pictures.
     silent: bool,
     /// The first picture of this desktop, until it is confirmed.
@@ -99,6 +111,7 @@ impl<C: Client> Stage<C> {
         devices: Rc<RefCell<Devices>>,
         shows: Shows,
     ) -> Self {
+        let speed = Speed::new(client.round_trip());
         Self {
             client,
             devices,
@@ -109,6 +122,8 @@ impl<C: Client> Stage<C> {
             desktop: None,
             show: 0,
             unseen: VecDeque::new(),
+            counted: Vec::new(),
+            speed,
             silent: false,
             first: None,
             window,
@@ -123,7 +138,24 @@ impl<C: Client> Stage<C> {
         self.on = on;
         self.since = Instant::now();
         self.unseen.clear();
+        self.counted.clear();
+        self.speed.starts();
         self.first = None;
+    }
+
+    /// Tells the agent which pictures count as seen. A client that is far away gets more of them ahead.
+    fn count(&mut self, monitor: u8) {
+        let on_the_way = self.unseen.iter().filter(|unseen| unseen.monitor == monitor).count();
+        let Some(&counted) = self.counted.get(usize::from(monitor)) else { return };
+        let left = counted.min(on_the_way.saturating_sub(self.speed.ahead()));
+        self.counted[usize::from(monitor)] = left;
+        (left..counted).for_each(|_| self.tell(ToAgent::Seen { monitor }));
+    }
+
+    fn new_bitrate(&mut self) {
+        let bitrate = self.speed.bitrate();
+        info!(bitrate, "the pictures follow the network");
+        self.tell(ToAgent::Bitrate { bitrate });
     }
 
     fn tell(&self, message: ToAgent) {
@@ -178,6 +210,7 @@ impl<C: Client> Stage<C> {
             monitors: monitors::for_agent(&self.window),
             keyboard: self.keyboard,
             fingers: self.fingers,
+            bitrate: self.speed.bitrate(),
         });
     }
 
@@ -285,8 +318,12 @@ impl<C: Client> Stage<C> {
                 self.first = Some(number);
             }
             if !self.silent {
-                self.unseen.push_back((number, monitor, Instant::now()));
-                return;
+                let picture = speed::Picture { sent: Instant::now(), bytes: h264.len(), key };
+                self.unseen.push_back(Unseen { number, monitor, picture });
+                let monitors = self.counted.len().max(usize::from(monitor) + 1);
+                self.counted.resize(monitors, 0);
+                self.counted[usize::from(monitor)] += 1;
+                return self.count(monitor);
             }
         }
         self.tell(ToAgent::Seen { monitor });
@@ -301,15 +338,26 @@ impl<C: Client> Stage<C> {
             info!(uid, ms = self.since.elapsed().as_millis(), "the client shows the desktop");
         }
         self.silent = silent;
-        while let Some((_, monitor, _)) = self.unseen.pop_front_if(|(sent, ..)| silent || *sent <= number) {
-            self.tell(ToAgent::Seen { monitor });
+        let mut seen = Vec::new();
+        while let Some(unseen) = self.unseen.pop_front_if(|unseen| silent || unseen.number <= number) {
+            seen.push(unseen);
+        }
+        for unseen in &seen {
+            self.count(unseen.monitor);
+        }
+        let pictures: Vec<_> = seen.iter().map(|unseen| unseen.picture).collect();
+        if !silent && self.speed.seen(&pictures) {
+            self.new_bitrate();
         }
     }
 
     /// The permit of a desktop that takes too long.
     pub fn tick(&mut self) -> Option<u32> {
-        while let Some((_, monitor, _)) = self.unseen.pop_front_if(|(.., at)| at.elapsed() > UNSEEN) {
-            self.tell(ToAgent::Seen { monitor });
+        while let Some(unseen) = self.unseen.pop_front_if(|unseen| unseen.picture.sent.elapsed() > UNSEEN) {
+            self.count(unseen.monitor);
+            if self.speed.lost(unseen.picture) {
+                self.new_bitrate();
+            }
         }
         if let Some((window, _)) = self.new_window.take_if(|(_, at)| at.elapsed() >= SETTLED) {
             self.resize(window);
@@ -438,7 +486,7 @@ mod tests {
     use super::*;
 
     type Log = Rc<RefCell<Vec<String>>>;
-    struct Fake(Log, u32);
+    struct Fake(Log, u32, Option<Duration>);
 
     impl Client for Fake {
         fn page(&mut self, window: &Layout, words: &Words, _: u32) {
@@ -451,6 +499,9 @@ mod tests {
         }
         fn is_blank(&mut self) -> bool {
             false
+        }
+        fn round_trip(&self) -> Option<Duration> {
+            self.2
         }
         fn pointer(&mut self, pointer: Pointer) {
             self.0.borrow_mut().push(format!("pointer {pointer:?}"));
@@ -468,9 +519,13 @@ mod tests {
 
     /// A client that sees the desktop of user 501, except for its pictures.
     fn stage() -> (Stage<Fake>, UnboundedReceiver<(ToAgent, Vec<u8>)>, Log) {
+        stage_at(None)
+    }
+
+    fn stage_at(round_trip: Option<Duration>) -> (Stage<Fake>, UnboundedReceiver<(ToAgent, Vec<u8>)>, Log) {
         let (agent, told) = unbounded_channel();
         let log = Log::default();
-        let mut stage = Stage::new(Fake(Rc::clone(&log), 0), monitors::one(SIZE), KEYBOARD, 0, Rc::default(), Shows::default());
+        let mut stage = Stage::new(Fake(Rc::clone(&log), 0, round_trip), monitors::one(SIZE), KEYBOARD, 0, Rc::default(), Shows::default());
         stage.show_desktop(501, 7, Some(agent));
         log.borrow_mut().clear();
         (stage, told, log)
@@ -487,7 +542,7 @@ mod tests {
     const SEEN: ToAgent = ToAgent::Seen { monitor: 0 };
 
     fn show(show: u32, size: (u16, u16)) -> ToAgent {
-        ToAgent::Show { show, permit: 7, monitors: monitors::for_agent(&monitors::one(size)), keyboard: KEYBOARD, fingers: 0 }
+        ToAgent::Show { show, permit: 7, monitors: monitors::for_agent(&monitors::one(size)), keyboard: KEYBOARD, fingers: 0, bitrate: speed::START }
     }
 
     #[tokio::test(start_paused = true)]
@@ -641,6 +696,50 @@ mod tests {
         // Fingers count from the main monitor's corner.
         let finger = Finger { id: 1, x: x.into(), y: y.into(), down: false, canceled: false };
         assert_eq!(stage.touch(vec![finger]), Some(Choice::Open));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_far_away_gets_more_pictures_ahead() {
+        let (mut stage, mut agent, _) = stage_at(Some(Duration::from_millis(33 + 34)));
+        told(&mut agent);
+        stage.agent_says(501, &picture(1, true), &[1]);
+        stage.agent_says(501, &picture(1, false), &[2]);
+        assert_eq!(told(&mut agent), [SEEN, SEEN]);
+        stage.agent_says(501, &picture(1, false), &[3]);
+        stage.agent_says(501, &picture(1, false), &[4]);
+        assert_eq!(told(&mut agent), []);
+        stage.seen(1, false);
+        assert_eq!(told(&mut agent), [SEEN]);
+        // With the last ones, there is nothing left to tell twice.
+        stage.seen(4, false);
+        assert_eq!(told(&mut agent), [SEEN]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_network_gets_smaller_pictures() {
+        let (mut stage, mut agent, _) = stage();
+        let large = vec![1; 60_000];
+        stage.agent_says(501, &picture(1, true), &large);
+        advance(Duration::from_millis(20)).await;
+        stage.seen(1, false);
+        let mut bitrate = speed::START;
+        for number in 2..12 {
+            stage.agent_says(501, &picture(1, false), &large);
+            advance(Duration::from_millis(200)).await;
+            stage.seen(number, false);
+            for message in told(&mut agent) {
+                if let ToAgent::Bitrate { bitrate: new } = message {
+                    assert!(new < bitrate);
+                    bitrate = new;
+                }
+            }
+        }
+        // 60 kB in 200 ms are 2.4 Mbit/s.
+        assert!(bitrate < 3_000_000, "{bitrate}");
+        stage.window_changes(monitors::one((640, 480)));
+        advance(SETTLED).await;
+        stage.tick();
+        assert!(matches!(told(&mut agent)[..], [ToAgent::Show { bitrate: now, .. }] if now == bitrate));
     }
 
     #[tokio::test(start_paused = true)]

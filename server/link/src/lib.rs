@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 /// Both sides have to have the same.
-pub const VERSION: u32 = 12;
+pub const VERSION: u32 = 13;
 
 /// A check of a Mac with many accounts has a long answer.
 const MAX_VALUE: usize = 1024 * 1024;
@@ -78,8 +78,10 @@ pub struct Monitor {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ToAgent {
     /// Send the desktop from now on, as large as these monitors, if the manager gave the same `permit`. `show` is new
-    /// each time. `fingers` is how many the client's touch screen takes, or 0.
-    Show { show: u32, permit: u32, monitors: Vec<Monitor>, keyboard: Keyboard, fingers: u16 },
+    /// each time. `fingers` is how many the client's touch screen takes, or 0. `bitrate` is for all monitors together.
+    Show { show: u32, permit: u32, monitors: Vec<Monitor>, keyboard: Keyboard, fingers: u16, bitrate: u32 },
+    /// The network can take this much from now on.
+    Bitrate { bitrate: u32 },
     /// Send nothing more. Keys that are still down are let go.
     Hide,
     /// The client has one more of the pictures of this monitor. See [`IN_FLIGHT`].
