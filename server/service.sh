@@ -1,10 +1,11 @@
 #!/bin/bash
-# Installs the main service on this Mac, and changes who may use it. For the setup window, and for the Terminal:
+# Installs the main service on this Mac, and changes who may use it. For the Admin Console, and for the Terminal:
 #   sudo service.sh on --from <folder> [--computer file] [--names a,b] [--kdc host] [--port 3389]
 #                   [--udp on|off] [--idle 0] [--longest 0] [--keys a,b]
 #                                      installs or updates; what isn't given stays as it was. "keys" are options of the
-#                                      agent for the keyboard and the mouse, without their "--". With "udp", which
-#                                      is off at first, pictures can go over UDP, on the same port.
+#                                      agent for the keyboard and the mouse, without their "--", for people who
+#                                      haven't chosen their own in "macOS RDP". With "udp", which is off at first,
+#                                      pictures can go over UDP, on the same port.
 #                                      "idle" and "longest" are minutes after which a client is disconnected that does
 #                                      nothing, or at all: 5 or more, or 0 for never
 #   sudo service.sh join <file>        makes a computer account of the domain this Mac's, and disconnects nobody. The
@@ -25,13 +26,16 @@
 #   - the hidden account _macrdp, which runs the connection service and can do nothing else;
 #   - the password of the Mac's computer account, which only that account (and root) can read;
 #   - the manager, which runs as root, and an agent in each login session and at the login window;
-#   - the setup window with the drivers, in /Applications, because macOS takes drivers only from there.
+#   - in /Applications, the Admin Console, and "macOS RDP" for everybody's own choices. That one has the drivers, because
+#     macOS takes them only from there.
 # After an update somebody has to get to a desktop within 10 minutes. Otherwise the programs and settings from before come
-# back by themselves: nobody could repair a logon that doesn't work from afar. The setup window stays the new one.
+# back by themselves: nobody could repair a logon that doesn't work from afar. Both apps stay the new ones.
 set -euo pipefail
-# Names the jobs and signs the programs without a window. The agent has the App ID of whoever built it.
+# Names the jobs, and signs all but the agent and "macOS RDP", which have the App ID of whoever built them.
 ID=io.github.misaka-20002.macos-rdp-server
 D='/Library/Application Support/macrdp-main-service'
+CONSOLE='/Applications/macOS RDP Admin Console.app' APP='/Applications/macOS RDP.app'
+# What both were in before.
 SETUP='/Applications/macOS RDP Setup.app'
 RUN="/var/run/$ID" LOGS=/Library/Logs/macrdp-main-service
 MANAGER=$ID.manager CONNECTION=$ID.connection AGENT=$ID.agent WATCH=$ID.update-watch
@@ -167,7 +171,7 @@ off() {
     gone "system/$WATCH"
     rm -f "/Library/LaunchDaemons/$WATCH.plist"
     stop
-    rm -rf "$D" "$SETUP"
+    rm -rf "$D" "$CONSOLE" "$APP" "$SETUP"
     ! dscl . -read "/Users/$ACCOUNT" UniqueID > /dev/null 2>&1 || dscl . -delete "/Users/$ACCOUNT"
     ! dscl . -read "/Groups/$ACCOUNT" PrimaryGroupID > /dev/null 2>&1 || dscl . -delete "/Groups/$ACCOUNT"
     echo "removed; the logs are in $LOGS"
@@ -223,7 +227,8 @@ ours() {
     before="$(cat "$D/team" 2> /dev/null || true)"
     [ -z "$before" ] || [ "$team" = "$before" ] ||
         { echo "the programs are signed by the team $team, not $before as before" >&2; exit 1; }
-    for program in "manager:$MANAGER" "connection:$CONNECTION" "Session Agent.app:$2" "macOS RDP Setup.app:$2"; do
+    for program in "manager:$MANAGER" "connection:$CONNECTION" "Session Agent.app:$2" \
+        "macOS RDP Admin Console.app:$ID.admin-console" "macOS RDP.app:$2"; do
         codesign --verify --strict -R="anchor apple generic and identifier \"${program#*:}\" and certificate leaf[subject.OU] = \"$team\"" \
             "$1/${program%%:*}" || { echo "${program%%:*} was changed after it was signed" >&2; exit 1; }
     done
@@ -260,7 +265,7 @@ join() {
 
 on() {
     root
-    local port=3389 udp=off idle=0 longest=0 names='' kdc='' keys='' computer='' from='' setup options=() uid file name value app_id
+    local port=3389 udp=off idle=0 longest=0 names='' kdc='' keys='' computer='' from='' console options=() uid file name value app_id
     # The client is warned 2 minutes before.
     local minutes='^(0|[5-9]|[1-9][0-9]{1,4})$'
     # What was chosen before. Only root can write there.
@@ -268,7 +273,10 @@ on() {
         case "$name" in port) port="$value" ;; names) names="$value" ;; kdc) kdc="$value" ;; udp) udp="$value" ;;
             idle) idle="$value" ;; longest) longest="$value" ;; esac
     done < <(cat "$D/settings" 2> /dev/null || true)
-    keys="$({ plutil -extract ProgramArguments json -o - "/Library/LaunchAgents/$AGENT.plist" 2> /dev/null || true; } |
+    # At first, Ctrl+C and Win+E do what someone from Windows expects.
+    keys=map-ctrl-to-cmd,windows-shortcuts
+    file="/Library/LaunchAgents/$AGENT.plist"
+    [ ! -f "$file" ] || keys="$({ plutil -extract ProgramArguments json -o - "$file" 2> /dev/null || true; } |
         tr ',' '\n' | sed -n 's/^"--\([a-z-]*\)".*/\1/p' | paste -sd, -)"
     while [ $# -gt 1 ]; do
         case "$1" in
@@ -298,10 +306,11 @@ on() {
     ditto "$from/Session Agent.app" "$D/new/Session Agent.app"
     cp "$from/manager" "$from/connection" "$D/new/"
     cp "$HERE/service.sh" "$D/new/"
-    # The window has the programs inside.
-    setup="${from%/Contents/Resources/service}"
-    [ "$setup" != "$from" ] || setup="$from/macOS RDP Setup.app"
-    ditto "$setup" "$D/new/macOS RDP Setup.app"
+    # The console has the programs inside.
+    console="${from%/Contents/Resources/service}"
+    [ "$console" != "$from" ] || console="$from/macOS RDP Admin Console.app"
+    ditto "$console" "$D/new/macOS RDP Admin Console.app"
+    ditto "$console/Contents/Resources/service/macOS RDP.app" "$D/new/macOS RDP.app"
     chown -R root:wheel "$D/new"
     chmod -R u=rwX,go=rX "$D/new"
     chmod 755 "$D/new/service.sh"
@@ -314,15 +323,18 @@ on() {
     # Before anything stops.
     [ -z "$computer" ] || join_with "$D/new/connection" "$computer" "$kdc"
 
-    # From the window, whose signature covers it.
+    # From the console, whose signature covers it.
     rm -rf "$D/ifd-macrdp.bundle"
-    ditto "$D/new/macOS RDP Setup.app/Contents/Resources/service/ifd-macrdp.bundle" "$D/ifd-macrdp.bundle"
+    ditto "$D/new/macOS RDP Admin Console.app/Contents/Resources/service/ifd-macrdp.bundle" "$D/ifd-macrdp.bundle"
 
     # Not when it installs itself.
-    if [ "$setup" -ef "$SETUP" ]; then rm -rf "$D/new/macOS RDP Setup.app"; else
-        rm -rf "$SETUP"
-        mv "$D/new/macOS RDP Setup.app" "$SETUP"
+    if [ "$console" -ef "$CONSOLE" ]; then rm -rf "$D/new/macOS RDP Admin Console.app"; else
+        rm -rf "$CONSOLE"
+        mv "$D/new/macOS RDP Admin Console.app" "$CONSOLE"
     fi
+    rm -rf "$APP"
+    mv "$D/new/macOS RDP.app" "$APP"
+    rm -rf "$SETUP"
 
     mkdir -p "$LOGS"
     chown root:wheel "$LOGS"
@@ -444,7 +456,7 @@ check() {
     "$D/manager" check "$RUN" "$@"
 }
 
-usage() { sed -n '2,24s/^# //p' "$0" >&2; exit 2; }
+usage() { sed -n '2,25s/^# //p' "$0" >&2; exit 2; }
 
 main() {
     local command="${1:-}"

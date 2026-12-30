@@ -3,7 +3,7 @@ import SystemExtensions
 
 /// What the client's devices need inside macOS. Each is on its own: without one, the rest works.
 enum Driver: String, CaseIterable {
-    case microphone, camera, passkeys
+    case microphone, camera
 
     enum State { case on, waiting, off }
 
@@ -11,35 +11,35 @@ enum Driver: String, CaseIterable {
         switch self {
         case .microphone: L("扬声器和麦克风", "Speaker and microphone")
         case .camera: L("摄像头", "Camera")
-        case .passkeys: L("通行密钥", "Passkeys")
         }
     }
 
     /// Where the user allows it in System Settings.
-    var settings: URL {
-        URL(string: "x-apple.systempreferences:" + (self == .passkeys ? "com.apple.Passwords-Settings.extension"
-                                                        : "com.apple.LoginItems-Settings.extension"))!
-    }
+    static let settings = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension")!
 
-    /// As systemextensionsctl and pluginkit list it.
-    static func states(extensions: String, plugIns: String, app: String) -> [Driver: State] {
-        var states: [Driver: State] = [:]
+    /// As systemextensionsctl lists them.
+    static func states(_ extensions: String, app: String) -> [Driver: State] {
+        var states: [Driver: State] = [.microphone: .off, .camera: .off]
         for line in extensions.split(separator: "\n") {
-            for driver in [Driver.microphone, .camera] where line.contains("\(app).\(driver.rawValue) (") {
+            for driver in allCases where line.contains("\(app).\(driver.rawValue) (") {
                 if line.contains("[activated enabled]") {
                     states[driver] = .on
-                } else if line.contains("waiting for user"), states[driver] == nil {
+                } else if line.contains("waiting for user"), states[driver] != .on {
                     states[driver] = .waiting
                 }
             }
         }
-        // The user turns it on, and there is nothing to install.
-        states[.passkeys] = plugIns.split(separator: "\n").contains { $0.hasPrefix("+") } ? .on : .waiting
         return states
     }
 }
 
-/// Installs or removes one: `Setup --driver install|remove camera|microphone`. macOS only takes this from an app in
+/// Each person turns them on, and there is nothing to install.
+enum Passkeys {
+    /// As pluginkit lists them.
+    static func areOn(_ plugIns: String) -> Bool { plugIns.split(separator: "\n").contains { $0.hasPrefix("+") } }
+}
+
+/// Installs or removes one: `RDP --driver install|remove camera|microphone`. macOS only takes this from an app in
 /// /Applications that has the driver inside. Ends with 0 when it is done, 2 if the Mac has to restart first, and otherwise
 /// 1, having said why.
 final class DriverRequest: NSObject, OSSystemExtensionRequestDelegate {

@@ -300,8 +300,8 @@ fn permissions(known: &Known, found: &mut Vec<Finding>) {
             Level::Bad,
             l("macOS 不让服务器录制屏幕", "macOS doesn't let the server record the screen"),
             l(
-                "在“系统设置 → 隐私与安全性 → 屏幕与系统音频录制”里打开 Session Agent（也可能叫 macOS RDP Setup 或 macOS RDP Server）。",
-                "Turn on Session Agent (or macOS RDP Setup, or macOS RDP Server) in System Settings → Privacy & Security \
+                "在“系统设置 → 隐私与安全性 → 屏幕与系统音频录制”里打开 macOS RDP（也可能叫 macOS RDP Setup、macOS RDP Server 或 Session Agent）。",
+                "Turn on macOS RDP (or macOS RDP Setup, macOS RDP Server or Session Agent) in System Settings → Privacy & Security \
                  → Screen & System Audio Recording.",
             ),
         ));
@@ -311,8 +311,8 @@ fn permissions(known: &Known, found: &mut Vec<Finding>) {
             Level::Bad,
             l("macOS 不让服务器控制键盘和鼠标", "macOS doesn't let the server use the keyboard and the mouse"),
             l(
-                "在“系统设置 → 隐私与安全性”的“辅助功能”（macOS 27.3 起是“系统与 App 保护覆盖”）里打开 Session Agent（也可能叫 macOS RDP Setup 或 macOS RDP Server）。",
-                "Turn on Session Agent (or macOS RDP Setup, or macOS RDP Server) in System Settings → Privacy & Security \
+                "在“系统设置 → 隐私与安全性”的“辅助功能”（macOS 27.3 起是“系统与 App 保护覆盖”）里打开 macOS RDP（也可能叫 macOS RDP Setup、macOS RDP Server 或 Session Agent）。",
+                "Turn on macOS RDP (or macOS RDP Setup, macOS RDP Server or Session Agent) in System Settings → Privacy & Security \
                  → Accessibility, or since macOS 27.3 → System & App Protection Override.",
             ),
         ));

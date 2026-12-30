@@ -66,7 +66,7 @@ echo com.example.macos-rdp-server > app-id
 
 下一步的驱动还要给它打开一项能力：在开发者网站的 [Identifiers](https://developer.apple.com/account/resources/identifiers/list) 里新建这个 App ID，勾选 **HID Virtual Device**。其余的 Xcode 会自己登记。
 
-**3.2 服务、驱动和设置窗口**
+**3.2 服务、驱动和两个应用**
 
 ```bash
 server/trial.sh build
@@ -82,25 +82,24 @@ DRIVERS=0 server/trial.sh build
 
 ## 4. 在 Mac 上安装
 
-打开设置窗口：
+打开 Admin Console：
 
 ```bash
-open "server/target/main-service/macOS RDP Setup.app"
+open "server/target/main-service/macOS RDP Admin Console.app"
 ```
 
 **4.1 填写、加入域并安装**
 
-先填“服务”一栏：
+先填左边的“服务”：
 
 | 栏目 | 填什么 |
 |---|---|
 | 客户端用的名字 | `mac.example.com`。几个名字用逗号隔开 |
 | 端口 | `3389` |
 | 域控制器 | 平时留空，会通过 DNS 自动查找。找不到时填一台域控制器的名字 |
-| 键盘 | 想让 Ctrl+C、Ctrl+V 当作 ⌘C、⌘V 用，或使用 Win+E 等快捷键，就打开。“更多按键和滚轮”里还有 Alt+Tab 和反转滚轮。对所有人生效 |
 | 空闲多久后断开、每次最多连接 | 默认不限。到时间前 2 分钟会提醒；断开后程序继续运行 |
 
-再填“计算机账户”一栏：
+再填“域”：
 
 | 栏目 | 填什么 |
 |---|---|
@@ -116,16 +115,16 @@ Mac 会自己保管这个账户的密码，每 30 天更换一次。以后加了
 
 **4.2 权限**
 
-在“系统设置 → 隐私与安全性”里打开这个服务，两项都要。它在列表里可能叫 **Session Agent** 或 **macOS RDP Setup**，以前装过旧版的可能叫 macOS RDP Server：
+在“系统设置 → 隐私与安全性”里打开这个服务，两项都要。它在列表里叫 **macOS RDP**，以前装过旧版的可能还叫 macOS RDP Setup、macOS RDP Server 或 Session Agent：
 
 - **屏幕与系统音频录制**
 - **辅助功能**。macOS 27.0 到 27.2 叫“设备控制与数据访问”，27.3 起叫“系统与 App 保护覆盖”
 
-每台 Mac 只要给一次，对所有账户都有效。然后回到设置窗口点“重新检查”。
+每台 Mac 只要给一次，对所有账户都有效。然后回到 Admin Console 点右上角的“重新检查”。
 
 **4.3 扬声器、麦克风、摄像头和通行密钥（可选）**
 
-安装时，设置窗口会放进 `/Applications`，以后就打开 `/Applications/macOS RDP Setup.app`。在它的“设备”里分别给扬声器和麦克风、摄像头点“安装…”，再按提示到系统设置里允许。通行密钥在系统设置 → 通用 → 自动填充与密码里打开，每个账户各开一次。
+安装时，两个应用会放进 `/Applications`：**macOS RDP Admin Console** 给管理员用，**macOS RDP** 给每个人用。以后就从那里打开。在 Admin Console 的“设备”里分别给扬声器和麦克风、摄像头点“安装…”，再按提示到系统设置里允许。通行密钥在系统设置 → 通用 → 自动填充与密码里打开，每个账户各开一次。
 
 ## 5. 让人连接
 
@@ -141,15 +140,19 @@ sudo sysadminctl -addUser ann -fullName "Ann" -UID 510 -password -
 
 **5.2 对应到域账户**
 
-在设置窗口的“允许别人连接”里选 Mac 账户 `ann`，填域账户 `ann@EXAMPLE.COM`，点“添加…”。
+在 Admin Console 的“用户”里选 Mac 账户 `ann`，填域账户 `ann@EXAMPLE.COM`，点“添加…”。
 
 > 设置了 Platform SSO 的 Mac 账户会自动对应到它的域账户。其中的**管理员不用添加就能远程连接**。
 
-**5.3 登录卡（建议）**
+**5.3 快捷键（每个人自己选）**
+
+每个人在自己的桌面上打开 `/Applications/macOS RDP.app`，选哪些 Windows 快捷键有效，以及滚轮的方向。只对自己的账户生效，马上生效，不用管理员密码。开始时，Ctrl+C、Ctrl+V 等当作 ⌘C、⌘V 用，Win+E 等快捷键也打开着。
+
+**5.4 登录卡（建议）**
 
 macOS 解锁桌面时要 Mac 密码，光有域账户不够。登录卡是一张软件做的智能卡，替每个人完成这一步。
 
-在设置窗口的“检查”里，点那个账户旁边的“制作登录卡…”。窗口下方会显示一个 PIN，macOS 弹出窗口要 PIN 时输入它。第一次还会装上读卡器。这个窗口只出现在 Mac 屏幕正在显示的桌面上。
+在 Admin Console 的“用户”里，点那个账户旁边的“制作登录卡…”。窗口下方会显示一个 PIN，macOS 弹出窗口要 PIN 时输入它。第一次还会装上读卡器。这个窗口只出现在 Mac 屏幕正在显示的桌面上。
 
 登录卡的密钥存在只有 root 能读的文件夹里。能读到它的人就能登录这些 Mac 账户。
 
@@ -161,7 +164,7 @@ macOS 可能在登录界面上问是否允许录制屏幕，选“允许”。
 
 ## 6. 检查
 
-设置窗口的“检查”里应该没有红叉。也可以用终端：
+Admin Console 的“状态”和“用户”里应该没有红叉。也可以用终端：
 
 ```bash
 server/trial.sh check
@@ -205,15 +208,15 @@ sudo openssl x509 -noout -fingerprint -sha256 -in "/Library/Application Support/
 
 - **断开**：直接关掉窗口就行。桌面会马上锁上，程序继续运行。
 - **别人在用**：会看到一页说明，可以请对方让出。对方有 30 秒，不回答就算同意。对方的程序继续运行。
-- **更新**：先退出设置窗口，运行 `git pull`，按 3.2 重新编译，再像第 4 步那样打开编译出来的设置窗口，点“更新…”。所有人会断开；端口、名字、计算机账户、证书和名单都会保留。更新后要在 10 分钟内有人连进桌面，不然会自动换回原来的版本和设置；记录在 `/Library/Logs/macrdp-main-service/update.log`。
+- **更新**：先退出 Admin Console，运行 `git pull`，按 3.2 重新编译，再像第 4 步那样打开编译出来的 Admin Console，点“更新…”。所有人会断开；端口、名字、计算机账户、证书和名单都会保留。更新后要在 10 分钟内有人连进桌面，不然会自动换回原来的版本和设置；记录在 `/Library/Logs/macrdp-main-service/update.log`。
 - **重启 Mac**：文件保险箱打开时，重启后要有人在 Mac 跟前输入一次密码，之后才能远程连接。人不在时不要重启，也留意自动更新。
-- **不再让某人连接**：在设置窗口的“检查”里，点那个账户旁边的“不再允许…”。它的登录卡也会删除，Mac 账户和文件都不动。从下一次连接起生效；要让正在连接的人立刻断开，再点一次“应用设置…”。只剩一个人能连接时没有这个按钮。
+- **不再让某人连接**：在 Admin Console 的“用户”里，点那个账户旁边的“不再允许…”。它的登录卡也会删除，Mac 账户和文件都不动。从下一次连接起生效；要让正在连接的人立刻断开，再点一次“应用设置…”。只剩一个人能连接时没有这个按钮。
 
   用 Platform SSO 对应的管理员不靠名单也能连接：要停用账户，或取消它的管理员身份。
 
 ## 9. 出问题时
 
-先看设置窗口的“检查”，它会说哪里不对、怎么办。
+先看 Admin Console 的“状态”和“用户”，它会说哪里不对、怎么办。
 
 | 现象 | 可能的原因 |
 |---|---|
@@ -245,7 +248,7 @@ sudo openssl x509 -noout -fingerprint -sha256 -in "/Library/Application Support/
 sudo "/Library/Application Support/macrdp-main-service/manager" card unpair ann
 ```
 
-再在设置窗口点“移除…”（驱动也会一起移除），最后移除读卡器：
+再在 Admin Console 的“服务”里点“移除…”（驱动也会一起移除），最后移除读卡器：
 
 ```bash
 macrdp-kerberos/packaging/install-ifd-handler.sh --uninstall

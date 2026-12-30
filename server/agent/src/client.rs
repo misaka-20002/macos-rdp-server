@@ -58,17 +58,7 @@ fn contact(finger: &Finger) -> TouchContact {
 }
 
 impl Client {
-    /// `options` are those of macrdp with the same names.
-    pub fn new(options: &[String]) -> Result<Self> {
-        let on = |name: &str| options.iter().any(|option| option == name);
-        input::set_map_ctrl_to_cmd(on("--map-ctrl-to-cmd"));
-        input::set_windows_shortcuts(on("--windows-shortcuts"));
-        input::set_unminimize_on_switch(on("--unminimize-on-switch"));
-        input::set_alt_tab_switch(on("--alt-tab-switch"));
-        input::set_alt_backtick_switch(on("--alt-backtick-switch"));
-        input::set_alt_space_spotlight(on("--alt-space-spotlight"));
-        input::set_alt_q_quit(on("--alt-q-quit"));
-        input::set_reverse_scroll(on("--reverse-scroll"));
+    pub fn new() -> Result<Self> {
         input::init_focus_observer();
         input::bound_ax_calls();
         let size = SharedDesktopSize::new(1, 1);

@@ -21,6 +21,7 @@ use screencapturekit::shareable_content::{SCDisplay, SCShareableContent};
 use screencapturekit::stream::delegate_trait::ErrorHandler;
 use tracing::{info, warn};
 
+use crate::choices::Choices;
 use crate::client::Client;
 use crate::devices::Devices;
 use crate::pointer::Pointer;
@@ -270,6 +271,7 @@ pub struct ThisDesktop {
     areas: Vec<u64>,
     screen: Screen,
     client: Client,
+    choices: Choices,
     devices: Devices,
     /// Keeps the display on.
     awake: Option<Child>,
@@ -283,7 +285,8 @@ impl ThisDesktop {
             pipelines: Vec::new(),
             areas: Vec::new(),
             screen: Screen::default(),
-            client: Client::new(options)?,
+            client: Client::new()?,
+            choices: Choices::new(options, !at_login_window()),
             devices: Devices::new(at_login_window()),
             awake: None,
         })
@@ -391,6 +394,7 @@ impl Desktop for ThisDesktop {
                     let (keyboard, fingers) = (wanted.keyboard, wanted.fingers);
                     self.starting = None;
                     let shown = shown?;
+                    self.choices.look();
                     self.client.start(&shown.layout, &shown.displays, shown.size, keyboard, fingers);
                     self.shown = Some(shown);
                 }
@@ -401,6 +405,7 @@ impl Desktop for ThisDesktop {
                 }
             }
         }
+        self.choices.look();
         let shown = self.shown.as_ref().context("nothing is shown")?;
         for pipeline in &self.pipelines {
             lock(pipeline).send(Flow::lost);

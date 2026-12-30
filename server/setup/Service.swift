@@ -1,9 +1,5 @@
 import Foundation
 
-/// Chinese or English, as the Mac is set.
-func L(_ chinese: String, _ english: String) -> String { isChinese ? chinese : english }
-private let isChinese = Locale.preferredLanguages.first?.hasPrefix("zh") == true
-
 /// As the manager says it (link/src/check.rs).
 struct Finding: Decodable, Identifiable {
     struct Text: Decodable {
@@ -11,9 +7,8 @@ struct Finding: Decodable, Identifiable {
         let en: String
         var here: String { L(zh, en) }
     }
-    enum Level: String, Decodable { case good, note, bad }
 
-    let level: Level
+    let level: Sign.Level
     let what: Text
     let more: Text?
     /// The arguments of service.sh that put it right.
@@ -21,60 +16,19 @@ struct Finding: Decodable, Identifiable {
     /// The Mac account that this says can connect, if it is one. Older services don't say it.
     var person: String?
     var id: String { what.en }
+    var isAboutPerson: Bool { person != nil || ["pair", "allow", "add"].contains(fix.first) }
 }
 
 extension Finding {
-    init(_ level: Level, _ what: String, more: String? = nil, fix: [String] = []) {
-        self.init(level: level, what: Text(zh: what, en: what), more: more.map { Text(zh: $0, en: $0) }, fix: fix)
-    }
-}
-
-/// What a program printed, and whether it worked.
-private struct Done {
-    let output: String
-    let errors: String
-    let code: Int32
-    var worked: Bool { code == 0 }
-}
-
-private func run(_ program: String, _ arguments: [String], input: String? = nil) async -> Done {
-    await withCheckedContinuation { done in
-        DispatchQueue.global().async {
-            let process = Process(), output = Pipe(), errors = Pipe()
-            process.executableURL = URL(fileURLWithPath: program)
-            process.arguments = arguments
-            process.standardOutput = output
-            process.standardError = errors
-            let typed = input.map { _ in Pipe() }
-            // It fits into the pipe. Before the program runs, which may not wait for it.
-            if let input, let typed {
-                process.standardInput = typed
-                try? typed.fileHandleForWriting.write(contentsOf: Data(input.utf8))
-                try? typed.fileHandleForWriting.close()
-            }
-            do { try process.run() } catch {
-                done.resume(returning: Done(output: "", errors: error.localizedDescription, code: 1))
-                return
-            }
-            // Both are short, so neither pipe fills up while the other one is read.
-            let printed = output.fileHandleForReading.readDataToEndOfFile()
-            let complained = errors.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            done.resume(returning: Done(output: String(decoding: printed, as: UTF8.self),
-                                        errors: String(decoding: complained, as: UTF8.self),
-                                        code: process.terminationStatus))
-        }
+    init(_ level: Sign.Level, _ what: String, more: String? = nil, fix: [String] = [], person: String? = nil) {
+        self.init(level: level, what: Text(zh: what, en: what), more: more.map { Text(zh: $0, en: $0) }, fix: fix, person: person)
     }
 }
 
 @MainActor
 final class Service: ObservableObject {
-    /// What service.sh installs, and where.
-    static let folder = "/Library/Application Support/macrdp-main-service"
+    private static let folder = Installed.service
     private static let sockets = "/var/run/io.github.misaka-20002.macos-rdp-server"
-
-    /// This app, where macOS takes drivers from it.
-    static let app = "/Applications/macOS RDP Setup.app"
 
     enum State { case missing, older, current }
 
@@ -92,8 +46,6 @@ final class Service: ObservableObject {
     /// Minutes, or 0 for never.
     @Published var idle = 0
     @Published var longest = 0
-    /// Options of the agent for the keyboard, without their "--".
-    @Published var keys: Set<String> = []
     @Published private(set) var accounts: [String] = []
 
     /// Empty if the app was built without them, or isn't installed yet.
@@ -126,9 +78,6 @@ final class Service: ObservableObject {
         udp = settings["udp"] == "on"
         idle = settings["idle"].flatMap(Int.init) ?? 0
         longest = settings["longest"].flatMap(Int.init) ?? 0
-        let job = NSDictionary(contentsOfFile: "/Library/LaunchAgents/io.github.misaka-20002.macos-rdp-server.agent.plist")
-        let options = job?["ProgramArguments"] as? [String] ?? []
-        keys = Set(options.filter { $0.hasPrefix("--") }.map { String($0.dropFirst(2)) })
     }
 
     /// What service.sh wrote, one name=value a line.
@@ -140,13 +89,14 @@ final class Service: ObservableObject {
         }
     }
 
-    init(sample: [Finding], joined sampleJoined: Bool) {
+    init(sample: [Finding], state sampleState: State) {
         findings = sample
-        state = .current
+        state = sampleState
+        guard state != .missing else { return }
         (names, port, accounts) = ("mac.example.com", "3389", ["ann", "bob"])
         choice = Computer(name: "mac.example.com", realm: "EXAMPLE.COM", account: "MAC-RDP")
-        if sampleJoined { joined = choice }
-        drivers = [.microphone: .on, .camera: .off, .passkeys: .waiting]
+        joined = choice
+        drivers = [.microphone: .on, .camera: .off]
     }
 
     private func look() {
@@ -157,19 +107,20 @@ final class Service: ObservableObject {
         let same = ["manager", "connection", "service.sh", "Session Agent.app/Contents/MacOS/agent"].allSatisfy {
             files.contentsEqual(atPath: "\(Self.folder)/\($0)", andPath: "\(programs)/\($0)")
         }
-        let own = Bundle.main.bundlePath
-        let sameApp = own == Self.app || ["Contents/MacOS/Setup", "Contents/_CodeSignature/CodeResources"].allSatisfy {
-            files.contentsEqual(atPath: "\(Self.app)/\($0)", andPath: "\(own)/\($0)")
-        }
-        state = same && sameApp ? .current : .older
+        // CodeResources has everything else in the app.
+        let sameApps = [(Installed.console, Bundle.main.bundlePath, "Console"), (Installed.app, programs + "/macOS RDP.app", "RDP")]
+            .allSatisfy { there, here, program in
+                ["MacOS/" + program, "_CodeSignature/CodeResources"].allSatisfy {
+                    files.contentsEqual(atPath: "\(there)/Contents/\($0)", andPath: "\(here)/Contents/\($0)")
+                }
+            }
+        state = same && sameApps ? .current : .older
     }
 
     private func lookForDrivers() async {
-        guard let app = Bundle.main.bundleIdentifier,
-              FileManager.default.fileExists(atPath: Self.app + "/Contents/Library/SystemExtensions") else { return drivers = [:] }
-        let extensions = await run("/usr/bin/systemextensionsctl", ["list"]).output
-        let plugIns = await run("/usr/bin/pluginkit", ["-m", "-i", app + ".passkeys"]).output
-        drivers = Driver.states(extensions: extensions, plugIns: plugIns, app: app)
+        guard let app = Bundle(path: Installed.app)?.bundleIdentifier,
+              FileManager.default.fileExists(atPath: Installed.app + "/Contents/Library/SystemExtensions") else { return drivers = [:] }
+        drivers = Driver.states(await run("/usr/bin/systemextensionsctl", ["list"]).output, app: app)
     }
 
     func install(_ driver: Driver) async {
@@ -180,7 +131,7 @@ final class Service: ObservableObject {
     }
 
     private func change(_ driver: Driver, _ action: String) async -> Bool {
-        let done = await run(Self.app + "/Contents/MacOS/Setup", ["--driver", action, driver.rawValue])
+        let done = await run(Installed.app + "/Contents/MacOS/RDP", ["--driver", action, driver.rawValue])
         if done.code == 2 {
             trouble = L("这台 Mac 重新启动后才生效。", "It takes effect after this Mac restarts.")
         } else if !done.worked {
@@ -189,13 +140,13 @@ final class Service: ObservableObject {
         return done.worked || done.code == 2
     }
 
-    /// macOS also finds passkeys in the app that was just built, which goes away at the next build.
+    /// macOS may also find the passkeys in the copy of the app that each console has inside.
     private func onlyInstalledPasskeys() async {
-        guard Bundle.main.bundlePath != Self.app else { return }
-        let inside = "/Contents/PlugIns/PasskeyProvider.appex"
-        guard FileManager.default.fileExists(atPath: Self.app + inside) else { return }
-        _ = await run("/usr/bin/pluginkit", ["-r", Bundle.main.bundlePath + inside])
-        _ = await run("/usr/bin/pluginkit", ["-a", Self.app + inside])
+        guard FileManager.default.fileExists(atPath: Installed.app + Installed.passkeys) else { return }
+        for console in Set([Bundle.main.bundlePath, Installed.console]) {
+            _ = await run("/usr/bin/pluginkit", ["-r", console + "/Contents/Resources/service/macOS RDP.app" + Installed.passkeys])
+        }
+        _ = await run("/usr/bin/pluginkit", ["-a", Installed.app + Installed.passkeys])
     }
 
     func check() async {
@@ -224,8 +175,7 @@ final class Service: ObservableObject {
     func install() async {
         var arguments = ["on", "--from", programs, "--port", port.trimmed, "--names", names.trimmed, "--kdc", kdc.trimmed,
                          "--udp", udp ? "on" : "off",
-                         "--idle", String(idle), "--longest", String(longest),
-                         "--keys", keys.sorted().joined(separator: ",")]
+                         "--idle", String(idle), "--longest", String(longest)]
         // One that is installed joins without it, and nobody is disconnected.
         let account = state == .missing ? accountFile() : nil
         defer { if let account { try? FileManager.default.removeItem(at: account) } }
@@ -235,7 +185,7 @@ final class Service: ObservableObject {
             await onlyInstalledPasskeys()
             await lookForDrivers()
             // An update may have newer ones.
-            for driver in [Driver.microphone, .camera] where drivers[driver] == .on {
+            for driver in Driver.allCases where drivers[driver] == .on {
                 busy = L("正在更新驱动…", "Updating the drivers…")
                 _ = await change(driver, "install")
             }
@@ -249,7 +199,7 @@ final class Service: ObservableObject {
 
     func remove() async {
         // Without the app, nothing could take them out of macOS.
-        for driver in [Driver.microphone, .camera] where [.on, .waiting].contains(drivers[driver]) {
+        for driver in Driver.allCases where [.on, .waiting].contains(drivers[driver]) {
             busy = L("正在移除驱动…", "Removing the drivers…")
             let removed = await change(driver, "remove")
             busy = nil
@@ -422,7 +372,3 @@ final class Service: ObservableObject {
 
 /// For a shell.
 private func quoted(_ text: String) -> String { "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'" }
-
-extension String {
-    var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
-}

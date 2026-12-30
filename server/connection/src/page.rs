@@ -13,8 +13,8 @@ pub struct Text {
 
 /// Where an administrator sees the reason.
 const ADMIN: (&str, &str) = (
-    "如果一直这样，请管理员在这台 Mac 上打开“macOS RDP Setup”查看检查结果。",
-    "If it stays like this, an administrator can look at the check in macOS RDP Setup on this Mac.",
+    "如果一直这样，请管理员在这台 Mac 上打开“macOS RDP Admin Console”查看检查结果。",
+    "If it stays like this, an administrator can look at the check in macOS RDP Admin Console on this Mac.",
 );
 
 fn l(zh: impl Into<String>, en: impl Into<String>) -> Text {
@@ -110,10 +110,10 @@ pub fn words(page: Option<&Page>) -> Words {
         Page::NoRight { user } => words(
             l("您不能使用这台 Mac", "You can't use this Mac"),
             l(
-                format!("{user} 没有对应的 Mac 账户，或者没有远程登录的权限。管理员可以在这台 Mac 的“macOS RDP Setup”里加上。"),
+                format!("{user} 没有对应的 Mac 账户，或者没有远程登录的权限。管理员可以在这台 Mac 的“macOS RDP Admin Console”里加上。"),
                 format!(
                     "No Mac account belongs to {user}, or it may not log on remotely. An administrator can add it in macOS \
-                     RDP Setup on this Mac."
+                     RDP Admin Console on this Mac."
                 ),
             ),
             vec![close()],

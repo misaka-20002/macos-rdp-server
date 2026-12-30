@@ -66,7 +66,7 @@ echo com.example.macos-rdp-server > app-id
 
 The drivers of the next step also need a capability: register this App ID under [Identifiers](https://developer.apple.com/account/resources/identifiers/list) on the developer site, with **HID Virtual Device** ticked. Xcode registers the rest by itself.
 
-**3.2 The service, its drivers and the setup window**
+**3.2 The service, its drivers and the two apps**
 
 ```bash
 server/trial.sh build
@@ -82,25 +82,24 @@ Then there is no microphone, camera or passkey, fingers act as the mouse, and th
 
 ## 4. Install on the Mac
 
-Open the setup window:
+Open the Admin Console:
 
 ```bash
-open "server/target/main-service/macOS RDP Setup.app"
+open "server/target/main-service/macOS RDP Admin Console.app"
 ```
 
 **4.1 Fill it in, join the domain and install**
 
-First the part "Service":
+First "Service" on the left:
 
 | Field | What to put there |
 |---|---|
 | Names for clients | `mac.example.com`. Separate several names with commas |
 | Port | `3389` |
 | Domain controller | Usually nothing: DNS finds it. Otherwise the name of one |
-| Keyboard | Turn these on to have Ctrl+C and Ctrl+V act as ⌘C and ⌘V, and for shortcuts such as Win+E. "More keys and the wheel" also has Alt+Tab and a reversed wheel. They count for everyone |
 | Disconnect when idle for, Longest connection | No limit at first. There is a warning 2 minutes before, and programs keep running afterwards |
 
-Then the part "Computer account":
+Then "Domain":
 
 | Field | What to put there |
 |---|---|
@@ -116,16 +115,16 @@ The Mac looks after the password of this account and changes it every 30 days. A
 
 **4.2 Permissions**
 
-In System Settings → Privacy & Security, turn this service on in both of these. The list may call it **Session Agent** or **macOS RDP Setup**, or macOS RDP Server if the older version was installed before:
+In System Settings → Privacy & Security, turn this service on in both of these. The list calls it **macOS RDP**, or still macOS RDP Setup, macOS RDP Server or Session Agent if an older version was installed before:
 
 - **Screen & System Audio Recording**
 - **Accessibility**. It is called Device Control & Data Access in macOS 27.0 to 27.2, and System & App Protection Override from 27.3
 
-Once for each Mac is enough, for all accounts. Then click "Check Again" in the setup window.
+Once for each Mac is enough, for all accounts. Then click "Check Again" at the top right of the Admin Console.
 
 **4.3 Speaker, microphone, camera and passkeys (optional)**
 
-The installation puts the setup window into `/Applications`: from now on open `/Applications/macOS RDP Setup.app`. Under "Devices" in it, click "Install…" for the speaker and microphone and for the camera, and allow them in System Settings when macOS asks. Passkeys are turned on in System Settings → General → AutoFill & Passwords, once in each account.
+The installation puts two apps into `/Applications`: **macOS RDP Admin Console** for administrators, and **macOS RDP** for everyone. From now on open them there. Under "Devices" in the Admin Console, click "Install…" for the speaker and microphone and for the camera, and allow them in System Settings when macOS asks. Passkeys are turned on in System Settings → General → AutoFill & Passwords, once in each account.
 
 ## 5. Let people connect
 
@@ -141,15 +140,19 @@ sudo sysadminctl -addUser ann -fullName "Ann" -UID 510 -password -
 
 **5.2 Their domain accounts**
 
-Under "Let someone connect" in the setup window, choose the Mac account `ann`, enter the domain account `ann@EXAMPLE.COM` and click "Add…".
+Under "Users" in the Admin Console, choose the Mac account `ann`, enter the domain account `ann@EXAMPLE.COM` and click "Add…".
 
 > A Mac account with Platform SSO belongs to its domain account by itself. **Administrators among them can connect without being added.**
 
-**5.3 Login cards (recommended)**
+**5.3 Shortcuts (up to each person)**
+
+Each person opens `/Applications/macOS RDP.app` on their own desktop and chooses which Windows shortcuts work, and which way the wheel turns. It counts only for their account, at once, and needs no administrator. At first, Ctrl+C, Ctrl+V and the like act as ⌘C and ⌘V, and shortcuts such as Win+E are on.
+
+**5.4 Login cards (recommended)**
 
 macOS wants the Mac's password to unlock a desktop: a domain account isn't enough. A login card is a smart card in software that does this step for its person.
 
-Click "Make Card…" next to the account under "Check" in the setup window. A PIN shows at the bottom of the window. Type it when macOS asks for a PIN, which it only does on the desktop that is on the Mac's screen. The first time, this also installs the reader.
+Click "Make Card…" next to the account under "Users" in the Admin Console. A PIN shows at the bottom of the window. Type it when macOS asks for a PIN, which it only does on the desktop that is on the Mac's screen. The first time, this also installs the reader.
 
 The keys of the cards are in a folder that only root can read. Whoever can read them can log in to these Mac accounts.
 
@@ -161,7 +164,7 @@ macOS may ask at the login window whether the screen may be recorded. Choose "Al
 
 ## 6. Check
 
-There should be no red cross under "Check" in the setup window. In the Terminal:
+There should be no red cross under "Status" and "Users" in the Admin Console. In the Terminal:
 
 ```bash
 server/trial.sh check
@@ -205,15 +208,15 @@ sudo openssl x509 -noout -fingerprint -sha256 -in "/Library/Application Support/
 
 - **To leave**, just close the window. The desktop locks at once, and the programs go on running.
 - **If another person uses the Mac**, a page says so, and you can ask them for it. They have 30 seconds, and no answer is a yes. Their programs go on running.
-- **To update**, quit the setup window, run `git pull`, build again as in 3.2, open the setup window from the build folder as in step 4 and click "Update…". Everyone is disconnected. The port, names, computer account, certificate and list of people stay. Somebody has to get to a desktop within 10 minutes of the update, or the version and settings from before come back by themselves; see `/Library/Logs/macrdp-main-service/update.log`.
+- **To update**, quit the Admin Console, run `git pull`, build again as in 3.2, open the Admin Console from the build folder as in step 4 and click "Update…". Everyone is disconnected. The port, names, computer account, certificate and list of people stay. Somebody has to get to a desktop within 10 minutes of the update, or the version and settings from before come back by themselves; see `/Library/Logs/macrdp-main-service/update.log`.
 - **Restarting the Mac:** with FileVault on, someone has to type a password at the Mac itself before anyone can connect again. Don't restart it when nobody is there, and mind automatic updates.
-- **To stop someone from connecting**, click "Remove…" next to the account under "Check" in the setup window. Its login card goes too; the Mac account and its files stay. It counts from the next connection. To disconnect someone who is connected right now, also click "Apply…". There is no such button while only one person can connect.
+- **To stop someone from connecting**, click "Remove…" next to the account under "Users" in the Admin Console. Its login card goes too; the Mac account and its files stay. It counts from the next connection. To disconnect someone who is connected right now, also click "Apply…". There is no such button while only one person can connect.
 
   An administrator whom Platform SSO links to a domain account can connect without the list: turn the account off, or make it a standard one.
 
 ## 9. When something doesn't work
 
-Look at "Check" in the setup window first. It says what is wrong and what to do.
+Look at "Status" and "Users" in the Admin Console first. They say what is wrong and what to do.
 
 | What you see | What it may be |
 |---|---|
@@ -245,7 +248,7 @@ First take back each person's login card:
 sudo "/Library/Application Support/macrdp-main-service/manager" card unpair ann
 ```
 
-Then click "Remove…" in the setup window, which also removes the drivers, and at last remove the reader:
+Then click "Remove…" under "Service" in the Admin Console, which also removes the drivers, and at last remove the reader:
 
 ```bash
 macrdp-kerberos/packaging/install-ifd-handler.sh --uninstall

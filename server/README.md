@@ -12,7 +12,7 @@ clipboard (with files), sound, the client's drives, printers, microphone, camera
 | `manager` | Knows who uses the Mac and decides who is next: `turns.rs`, which does nothing by itself and is tested on a simulated Mac. Runs as root, without network |
 | `agent` | One in each login session and one at the login window: the desktop as H.264, keyboard, mouse, clipboard, sound, the client's drives as volumes and its printers as print queues, its microphone, camera and authenticator, the question to the person there, locking. Doesn't speak RDP. Shares macrdp's code by path and by two links in `agent/src` |
 | `link` | What they say to each other |
-| `setup` | The window for all of the Mac: installs and updates, shows the check with a button for what it can put right, joins the domain (`domain.sh`), lets people in. `service.sh` does the work |
+| `setup` | The two apps. **macOS RDP Admin Console** is for all of the Mac: installs and updates, shows the check with a button for what it can put right, joins the domain (`domain.sh`), lets people in. `service.sh` does the work. **macOS RDP** is for each person: their shortcuts and wheel, and what macOS allows. It has the App ID of the agent, so macOS shows the capture and the permissions under its name, and both have the same preferences (`agent/src/choices.rs`). The drivers are in it |
 | `clip` | Between the clipboard messages of `link` and IronRDP's clipboard channel, for the service and the agent |
 
 Clipboard, sound, drives, printers, microphone, camera and authenticator belong to the desktop that the client sees (`connection/src/devices.rs`). While it sees a page, the
@@ -25,14 +25,14 @@ team, each in the account that it belongs to.
 
 The manager also checks the whole setup (`manager/src/check.rs`): the connection service gets a ticket from the domain
 with the Mac's computer account, as a logon does, the agents say what macOS allows them, and the manager looks at the accounts and the
-Mac itself. The setup window and `trial.sh check` show it.
+Mac itself. The Admin Console and `trial.sh check` show it.
 
 `cargo test` runs on Linux too; `connection/src/tests.rs` lets two real clients take a pretended Mac from each other 10
 times. On a Mac:
 
 ```
 ./trial.sh build
-open "target/main-service/macOS RDP Setup.app"
+open "target/main-service/macOS RDP Admin Console.app"
 ```
 
 or, without the window:
@@ -43,7 +43,7 @@ sudo ./trial.sh on --computer account.json --names mac.example.com     # service
 sudo ./trial.sh off
 ```
 
-`NOTARY_PROFILE=<name> ./trial.sh package` makes a disk image of the setup window for other Macs, without the drivers
+`NOTARY_PROFILE=<name> ./trial.sh package` makes a disk image of the Admin Console for other Macs, without the drivers
 (not tried yet). It publishes nothing.
 
 An update keeps the port, the names, the computer account, the certificate and the list of users. The

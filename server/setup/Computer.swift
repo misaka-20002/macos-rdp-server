@@ -155,12 +155,14 @@ struct ComputerSection: View {
         Command(text: service.joined != nil && !wasDeleted ? computer.reset(password)
             : computer.creation(password, others: service.names))
         Text(service.state == .missing
-            ? L("2. 然后马上点下面的“安装…”。命令里的密码只用一次，服务会立刻换掉它。", "2. Then choose Install below right away. The password in the command is used once: the service replaces it.")
+            ? L("2. 然后马上点“安装…”。命令里的密码只用一次，服务会立刻换掉它。", "2. Then choose Install right away. The password in the command is used once: the service replaces it.")
             : L("2. 然后马上点“继续”。命令里的密码只用一次，服务会立刻换掉它。没有人会断开。", "2. Then choose Continue right away. The password in the command is used once: the service replaces it. Nobody is disconnected."))
         HStack {
             Spacer()
             Button(L("取消", "Cancel")) { service.prepare(nil) }
-            if service.state != .missing {
+            if service.state == .missing {
+                Button(L("安装…", "Install…")) { Task { await service.install() } }.buttonStyle(.borderedProminent)
+            } else {
                 Button(L("继续…", "Continue…")) {
                     Task {
                         await service.join()

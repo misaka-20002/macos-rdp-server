@@ -2,7 +2,8 @@
 //! decides nothing by itself, with one exception: if the manager goes away, it locks a desktop that was shown.
 //!
 //! `agent <folder> <user ID> [option ...]`: finds the manager and the connection service, which runs as that user, by
-//! their sockets in that folder. The options are those of macrdp for the keyboard and the mouse.
+//! their sockets in that folder. The options are those of macrdp for the keyboard and the mouse, for people who haven't
+//! chosen their own (choices.rs).
 
 use std::path::{Path, PathBuf};
 
@@ -49,6 +50,8 @@ mod authenticator;
 mod camera;
 #[cfg(target_os = "macos")]
 mod capture;
+#[cfg(target_os = "macos")]
+mod choices;
 #[cfg(target_os = "macos")]
 mod client;
 #[cfg(target_os = "macos")]
