@@ -21,15 +21,11 @@ pub struct Checker {
 
 impl Checker {
     pub async fn check(self) -> Domain {
-        let Self { port, mut names, domain } = self;
+        let Self { port, names, domain } = self;
         let Some(domain) = domain else {
             return Domain { port, names, realm: None, answer: Answer::Works { ahead: 0 }, computer: None };
         };
         let (config, computer) = (domain.config.borrow().clone(), domain.computer.borrow().clone());
-        let host = config.kerberos_config.client_computer_name.clone();
-        if !names.iter().any(|name| name.eq_ignore_ascii_case(&host)) {
-            names.insert(0, host);
-        }
         let (realm, answer) = match Kerberos::new_server_from_config(config.kerberos_config, config.server_properties) {
             Ok(mut kerberos) => {
                 let answer = tokio::time::timeout(TIME, ask(&mut kerberos)).await.unwrap_or(Answer::Silent);
@@ -37,7 +33,7 @@ impl Checker {
             }
             Err(error) => (None, Answer::Refused(error.to_string())),
         };
-        Domain { port, names, realm, answer, computer }
+        Domain { port, names, realm, answer, computer: Some(computer) }
     }
 }
 

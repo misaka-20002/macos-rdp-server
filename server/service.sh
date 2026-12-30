@@ -1,38 +1,29 @@
 #!/bin/bash
 # Installs the main service on this Mac, and changes who may use it. For the setup window, and for the Terminal:
-#   sudo service.sh on --from <folder> [--keytab file] [--computer file] [--names a,b] [--kdc host] [--port 3393]
-#                                      installs or updates; what isn't given stays as it was
+#   sudo service.sh on --from <folder> [--computer file] [--names a,b] [--kdc host] [--port 3389] [--keys a,b]
+#                                      installs or updates; what isn't given stays as it was. "keys" are options of the
+#                                      agent for the keyboard and the mouse, without their "--"
 #   sudo service.sh join <file>        makes a computer account of the domain this Mac's, and disconnects nobody. The
-#                                      file, which "--computer" takes too, has what the administrator chose, as JSON:
-#                                      name (mac.example.com), realm, account (without the $) and one-time password, and
-#                                      if need be kdc, the domain controller to join at.
-#                                      Beside a keytab, the account is used as soon as the name is its in the domain
+#                                      file, which "--computer" takes too, has what domain.sh or the administrator
+#                                      chose, as JSON: name (mac.example.com), realm, account (without the $) and
+#                                      one-time password, and if need be kdc, the domain controller to join at
 #   sudo service.sh add <Mac account> [user@REALM]    may log on from now on, as that domain user
 #   sudo service.sh allow <Mac account>               the same without naming the domain user
 #   sudo service.sh pair <Mac account>                makes its login card, so that nobody types the Mac's password
 #   sudo service.sh awake                             keeps the Mac from going to sleep
-#   sudo service.sh take               moves to port 3389 and puts the front door away; if nobody gets to a desktop in
-#                                      10 minutes, everything goes back by itself
-#   sudo service.sh back               back to port 3393, and the front door is on again
 #   service.sh check [--json]                         says what works, for administrators
 #   sudo service.sh off                               removes all of it but the logs
 # "on" installs, for everyone on this Mac:
 #   - the hidden account _macrdp, which runs the connection service and can do nothing else;
-#   - a copy of the keytab, or the password of the computer account, which only that account (and root) can read;
+#   - the password of the Mac's computer account, which only that account (and root) can read;
 #   - the manager, which runs as root, and an agent in each login session and at the login window.
-# The first time, the keytab and the list of users can come from the front door of macrdp-kerberos.
 set -euo pipefail
 # Names the jobs and signs the programs without a window. The agent has the App ID of whoever built it.
 ID=io.github.misaka-20002.macos-rdp-server
-FRONT_DOOR='/Library/Application Support/macOS RDP Server/front-door'
 D='/Library/Application Support/macrdp-main-service'
 RUN="/var/run/$ID" LOGS=/Library/Logs/macrdp-main-service
 MANAGER=$ID.manager CONNECTION=$ID.connection AGENT=$ID.agent
 ACCOUNT=_macrdp
-# The front door's jobs (macrdp-kerberos/packaging-kerberos/front-door.sh), and where "take" keeps them.
-DOOR="/Library/LaunchDaemons/$ID.front-door.plist"
-DOOR_AGENTS=("/Library/LaunchAgents/$ID.server.plist" "/Library/LaunchAgents/$ID.login-window.plist")
-OLD="$D/old"
 # As in macrdp-kerberos/src/rights.rs.
 GROUP=macrdp_remote_users
 
@@ -70,7 +61,6 @@ stop() {
 off() {
     root
     stop
-    ! [ -d "$OLD" ] || door_back
     rm -rf "$D"
     ! dscl . -read "/Users/$ACCOUNT" UniqueID > /dev/null 2>&1 || dscl . -delete "/Users/$ACCOUNT"
     ! dscl . -read "/Groups/$ACCOUNT" PrimaryGroupID > /dev/null 2>&1 || dscl . -delete "/Groups/$ACCOUNT"
@@ -164,31 +154,28 @@ join() {
 
 on() {
     root
-    local port=3393 names='' kdc='' keytab='' computer='' from='' keys_of="${SUDO_USER:-root}" options=() keys=() uid file settings name value app_id
+    local port=3389 names='' kdc='' keys='' computer='' from='' options=() uid file name value app_id
     # What was chosen before. Only root can write there.
     while IFS='=' read -r name value; do
         case "$name" in port) port="$value" ;; names) names="$value" ;; kdc) kdc="$value" ;; esac
     done < <(cat "$D/settings" 2> /dev/null || true)
+    keys="$({ plutil -extract ProgramArguments json -o - "/Library/LaunchAgents/$AGENT.plist" 2> /dev/null || true; } |
+        tr ',' '\n' | sed -n 's/^"--\([a-z-]*\)".*/\1/p' | paste -sd, -)"
     while [ $# -gt 1 ]; do
         case "$1" in
             --from) from="$2" ;;
-            --keytab) keytab="$2" ;;
             --computer) computer="$2" ;;
             --names) names="$2" ;;
             --kdc) kdc="$2" ;;
             --port) port="$2" ;;
-            --keys-of) keys_of="$2" ;;
+            --keys) keys="$2" ;;
             *) usage ;;
         esac
         shift 2
     done
     [ $# -eq 0 ] && [ -n "$from" ] || usage
-    [[ "$port" =~ ^[0-9]{1,5}$ && "$names$kdc" =~ ^[A-Za-z0-9.,:_/-]*$ ]] || { echo "not a port or a name" >&2; exit 1; }
-    [ "$port" != 3389 ] || [ ! -f "$DOOR" ] || { echo "the front door has port 3389: use \"take\"" >&2; exit 1; }
-    if [ -z "$keytab" ] && [ ! -f "$D/keytab" ] && [ -f "$FRONT_DOOR/keytab" ]; then keytab="$FRONT_DOOR/keytab"; fi
-    [ -n "$keytab$computer" ] || [ -f "$D/keytab" ] || [ -f "$D/private/computer" ] ||
-        { echo "neither a keytab nor a computer account" >&2; exit 1; }
-    [ -z "$keytab" ] || [ -f "$keytab" ] || { echo "no keytab: $keytab" >&2; exit 1; }
+    [[ "$port" =~ ^[0-9]{1,5}$ && "$names$kdc" =~ ^[A-Za-z0-9.,:_/-]*$ && "$keys" =~ ^[a-z,-]*$ ]] || { echo "not a port or a name" >&2; exit 1; }
+    [ -n "$computer" ] || [ -f "$D/private/computer" ] || { echo "this Mac has no computer account" >&2; exit 1; }
 
     # Everyone may read the programs, and only root may change them. They are checked where nobody else can.
     mkdir -p "$D"
@@ -208,11 +195,6 @@ on() {
     # Before anything stops.
     [ -z "$computer" ] || join_with "$D/new/connection" "$computer" "$kdc"
 
-    # The keyboard and the mouse as in the installed server of the person who runs this, if that can be found. A long
-    # name is on a line of its own.
-    settings="$({ dscl /Search -read "/Users/$keys_of" NFSHomeDirectory 2> /dev/null || true; } |
-        sed -n 's/^NFSHomeDirectory: *//; s/^ //; /^\//p' | head -1)/Library/Application Support/macOS RDP Server/arguments"
-
     stop
     uid="$(account)"
     dscl . -read "/Groups/$GROUP" > /dev/null 2>&1 || dseditgroup -o create -r "Remote Desktop Users" "$GROUP"
@@ -222,20 +204,7 @@ on() {
     # The certificate, which clients remember, stays there.
     [ -d "$D/private" ] || mkdir -m 700 "$D/private"
     chown "$uid:$uid" "$D/private"
-    rm -f "$D/private/keytab"
-    [ -z "$keytab" ] || install -m 400 -o "$uid" -g "$uid" "$keytab" "$D/keytab"
-    if [ -f "$D/keytab" ]; then
-        chown "$uid:$uid" "$D/keytab"
-        options+=(--keytab "$D/keytab")
-        # For the settings window, which can't read the keytab: whose name it is.
-        /usr/sbin/ktutil -k "$D/keytab" list 2>/dev/null | sed -n 's|.*TERMSRV/\([^@ ]*\)@.*|\1|p' | head -1 > "$D/keytab-name" || true
-        chmod 644 "$D/keytab-name"
-    fi
-    if [ ! -f "$D/users" ]; then
-        file="$FRONT_DOOR/users"
-        [ -f "$file" ] || file=/dev/null
-        (umask 077; cat "$file" > "$D/users")
-    fi
+    [ -f "$D/users" ] || (umask 077; : > "$D/users")
     printf 'port=%s\nnames=%s\nkdc=%s\n' "$port" "$names" "$kdc" > "$D/settings"
     chmod 644 "$D/settings" "$D/team"
     [ -z "$names" ] || options+=(--names "$names")
@@ -260,12 +229,10 @@ on() {
     plutil -insert UserName -string "$ACCOUNT" "$file"
     plutil -insert StandardErrorPath -string "$LOGS/connection.log" "$file"
 
-    for option in map-ctrl-to-cmd windows-shortcuts unminimize-on-switch alt-tab-switch alt-backtick-switch \
-        alt-space-spotlight alt-q-quit reverse-scroll; do
-        ! grep -qxe "--$option" "$settings" 2> /dev/null || keys+=("--$option")
-    done
+    options=()
+    for name in ${keys//,/ }; do options+=("--$name"); done
     file="/Library/LaunchAgents/$AGENT.plist"
-    job "$file" "$AGENT" "$D/Session Agent.app/Contents/MacOS/agent" "$RUN" "$uid" ${keys[@]+"${keys[@]}"}
+    job "$file" "$AGENT" "$D/Session Agent.app/Contents/MacOS/agent" "$RUN" "$uid" ${options[@]+"${options[@]}"}
     plutil -insert LimitLoadToSessionType -json '["Aqua", "LoginWindow"]' "$file"
     plutil -insert EnvironmentVariables -json "{\"MACRDP_LOGS\": \"$LOGS\"}" "$file"
 
@@ -308,98 +275,18 @@ awake() {
     pmset -c sleep 0
 }
 
-# Makes the connection service listen on another port.
-listen() {
-    local file="/Library/LaunchDaemons/$CONNECTION.plist" i
-    gone "system/$CONNECTION"
-    # In an array, "-replace" only inserts.
-    plutil -remove ProgramArguments.2 "$file"
-    plutil -insert ProgramArguments.2 -string "0.0.0.0:$1" "$file"
-    sed -i '' "s/^port=.*/port=$1/" "$D/settings"
-    launchctl bootstrap system "$file"
-    for ((i = 0; i < 40; i++)); do
-        [ -z "$(netstat -anv -p tcp | grep LISTEN | grep "\*\.$1 " | grep " connection:" || true)" ] || return 0
-        sleep 0.5
-    done
-    return 1
-}
-
-door_back() {
-    local file uid
-    for file in "$DOOR" "${DOOR_AGENTS[@]}"; do
-        [ ! -f "$OLD/${file##*/}" ] || mv "$OLD/${file##*/}" "$file"
-    done
-    for uid in $(people); do launchctl enable "user/$uid/$ID.login" || true; done
-    # It starts the server of an account when somebody connects.
-    (gone "system/$ID.front-door") || true
-    launchctl bootstrap system "$DOOR"
-    rm -rf "$OLD"
-}
-
-take() {
-    root
-    [ -f "/Library/LaunchDaemons/$CONNECTION.plist" ] || { echo "the main service isn't installed" >&2; exit 1; }
-    [ -f "$DOOR" ] && [ ! -d "$OLD" ] || { echo "there is no front door to take over from" >&2; exit 1; }
-    local file uid i server='^/Applications/macOS RDP Server.app/Contents/MacOS/macrdp --bind '
-    # Whatever fails from here on, clients must be able to connect afterwards.
-    trap 'echo "it failed; everything goes back" >&2; back' EXIT
-    mkdir -m 700 "$OLD"
-    opened > "$OLD/opened"
-    gone "system/$ID.front-door"
-    for file in "$DOOR" "${DOOR_AGENTS[@]}"; do [ ! -f "$file" ] || mv "$file" "$OLD/"; done
-    pkill -U 0 -f "^/Library/Application Support/macOS RDP Server/front-door/macrdp.app/Contents/MacOS/macrdp " || true
-    # Without the front door, the server of an account would listen on port 3389 itself.
-    for uid in $(people); do launchctl disable "user/$uid/$ID.login" || true; done
-    pkill -f "$server" || true
-    for ((i = 0; i < 60; i++)); do pgrep -qf "$server" || break; sleep 0.5; done
-    pkill -KILL -f "$server" || true
-    listen 3389 || { echo "the main service doesn't get port 3389" >&2; exit 1; }
-    trap - EXIT
-    # Not with nohup, which fails when it has no login session, as from the setup window.
-    (trap '' HUP; exec /bin/bash "$D/service.sh" watch) < /dev/null >> "$LOGS/take.log" 2>&1 &
-    echo "The main service has port 3389. Connect within 10 minutes, or it goes back by itself."
-}
-
-# How often a desktop was opened so far. The words are those of manager/src/turns.rs.
-opened() { grep -c "the desktop is in use" "$LOGS/manager.log" || true; }
-
-# Runs after "take".
-watch() {
-    root
-    local i
-    for ((i = 0; i < 120; i++)); do
-        [ -f "$OLD/opened" ] || return 0
-        if [ "$(opened)" -gt "$(cat "$OLD/opened")" ]; then
-            rm -f "$OLD/opened"
-            echo "$(date -u +%FT%TZ) somebody got to a desktop: port 3389 stays with the main service"
-            return 0
-        fi
-        sleep 5
-    done
-    echo "$(date -u +%FT%TZ) nobody got to a desktop: going back"
-    back
-}
-
-back() {
-    root
-    [ -d "$OLD" ] || { echo "the front door isn't put away" >&2; exit 1; }
-    (listen 3393) || echo "the main service doesn't listen on port 3393" >&2
-    door_back
-    echo "The front door has port 3389 again, and the main service port 3393."
-}
-
 check() {
     [ -x "$D/manager" ] || { echo "The main service isn't installed." >&2; exit 1; }
     "$D/manager" check "$RUN" "$@"
 }
 
-usage() { sed -n '2,19s/^# //p' "$0" >&2; exit 2; }
+usage() { sed -n '2,15s/^# //p' "$0" >&2; exit 2; }
 
 main() {
     local command="${1:-}"
     [ $# -eq 0 ] || shift
     case "$command" in
-        on | off | join | add | pair | awake | take | back | watch | check) "$command" "$@" ;;
+        on | off | join | add | pair | awake | check) "$command" "$@" ;;
         allow) add "${1:-}" ;;
         *) usage ;;
     esac

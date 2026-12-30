@@ -2,7 +2,7 @@
 
 An RDP server for macOS that signs people in with Kerberos, or with a password of its own. With Kerberos, the Mac is a service in Active Directory
 (`TERMSRV/<Mac's DNS name>`): the client brings a ticket from the domain controller, and the Mac checks it
-with its keytab. No password is typed or stored for the RDP logon, and `mstsc /remoteGuard` works, so
+with the key of its account. No password is typed or stored for the RDP logon, and `mstsc /remoteGuard` works, so
 Windows Hello for Business sign-ins do too.
 Without Active Directory, choose "A separate password" in the settings.
 

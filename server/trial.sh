@@ -1,8 +1,7 @@
 #!/bin/bash
-# The main service on this Mac, beside the installed server and without changing it:
+# The main service on this Mac:
 #   trial.sh build                 builds and signs target/main-service, with the setup window
 #   sudo trial.sh on [option ...]  installs what "build" made; the options are those of service.sh
-#   sudo trial.sh take | back      gives port 3389 to it, or back to the front door
 #   trial.sh check                 says whether everything is in place, for administrators
 #   sudo trial.sh off              removes all of it but the logs
 set -euo pipefail
@@ -67,6 +66,6 @@ command="${1:-}"
 case "$command" in
     build) build ;;
     on) exec ./service.sh on --from "$OUT" "$@" ;;
-    off | take | back | check) exec ./service.sh "$command" "$@" ;;
-    *) sed -n '2,7s/^# //p' "$0" >&2; exit 2 ;;
+    off | check) exec ./service.sh "$command" "$@" ;;
+    *) sed -n '2,6s/^# //p' "$0" >&2; exit 2 ;;
 esac

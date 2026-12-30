@@ -8,12 +8,12 @@ Replace the names in the examples with your own:
 
 | Example | What it is |
 |---|---|
-| `EXAMPLE.COM`, `EXAMPLE` | The domain, and its short name |
+| `EXAMPLE.COM` | The domain |
 | `mac.example.com` | The name of the Mac that clients connect to |
-| `svc-macrdp` | The service account that stands for the Mac |
+| `MAC-RDP` | The Mac's computer account in the domain |
 | `ann@EXAMPLE.COM`, `ann` | A person's domain account and Mac account |
 
-> **Work in progress.** So far this has only been in use on one Mac, with macOS 27.3.1, that was upgraded from the older server. Nobody has gone through a whole installation from nothing on a real Mac yet. For the first setup, make sure that someone can get to the Mac, or keep another way in.
+> **Work in progress.** So far this has only been in use on one Mac with macOS 27.3.1. Nobody has gone through a whole installation from nothing on a real Mac yet. For the first setup, make sure that someone can get to the Mac, or keep another way in.
 
 ## 1. What you need
 
@@ -27,8 +27,8 @@ Replace the names in the examples with your own:
 
 **The domain**
 
-- An on-premises AD domain, and the right to create accounts and set SPNs. Entra ID without AD isn't enough.
-- The Mac reaches port 88 of a domain controller. It doesn't have to join the domain.
+- An on-premises AD domain, and an account that may add computers to it. Entra ID without AD isn't enough.
+- The Mac reaches ports 88, 389 and 464 of a domain controller, and uses the DNS server of the domain. macOS itself doesn't have to join.
 - The clocks of the Mac and the domain controller differ by 5 minutes at most.
 
 **The clients**
@@ -38,58 +38,11 @@ Replace the names in the examples with your own:
 
 Without AD this service can't be used. One person alone can use the older server instead: see "A separate password" in the [README](../README.md).
 
-## 2. On the domain controller
+## 2. DNS
 
-Run these commands in PowerShell **as an administrator** on a domain controller.
+In the DNS of the domain, add an A record for `mac.example.com` with the address of the Mac, which should be a fixed one. Add one for each other name that clients use, too.
 
-**2.1 DNS**
-
-Add an A record for `mac.example.com` with the address of the Mac, which should be a fixed one.
-
-**2.2 The service account**
-
-Make an ordinary user account for this Mac only. Don't use a person's. Type any long password: the next step replaces it with a random one.
-
-```powershell
-New-ADUser -Name svc-macrdp -SamAccountName svc-macrdp -Enabled $true -PasswordNeverExpires $true -KerberosEncryptionType AES256 -AccountPassword (Read-Host -AsSecureString "Password")
-```
-
-The service only takes AES256 keys, so don't leave out `-KerberosEncryptionType AES256`.
-
-**2.3 The keytab**
-
-The keytab is the file with the key that the Mac checks clients with.
-
-```powershell
-ktpass /princ TERMSRV/mac.example.com@EXAMPLE.COM /mapuser EXAMPLE\svc-macrdp /crypto AES256-SHA1 /ptype KRB5_NT_PRINCIPAL /pass +rndPass /out macrdp.keytab
-```
-
-- Write `TERMSRV` and the domain after `@` in capitals, and the name of the Mac in small letters.
-- Answer `y` if it asks whether to reset the account's password.
-- The command gives the account a random password and adds the SPN to it. **Each time you run it again, the keytab from before stops working.** So it does when the account's password is changed.
-- Put only one name into a keytab.
-
-Check that the SPN is there:
-
-```powershell
-setspn -L svc-macrdp
-```
-
-It should list `TERMSRV/mac.example.com`.
-
-**2.4 More names (optional)**
-
-If clients also connect to another name, give it a DNS record and an SPN. The keytab stays:
-
-```powershell
-setspn -S TERMSRV/othername.example.com svc-macrdp
-```
-
-To connect to the short name (`mac`), add `TERMSRV/mac` in the same way.
-
-**2.5 Take the keytab to the Mac**
-
-> **The keytab is as good as a password.** Whoever has it can log on to this Mac as any user of the domain. Send it encrypted, not by mail or chat. After the installation, delete the copies on the domain controller, on USB sticks and in the Downloads folder.
+The domain needs nothing else: the installation makes the Mac's computer account.
 
 ## 3. Build on the Mac
 
@@ -129,7 +82,7 @@ PASSKEYS=0 macrdp-kerberos/packaging-kerberos/make-app.sh
 
 Then there is no microphone, camera or passkey, fingers act as the mouse, and the Mac's own speakers play too. Picture, keyboard, mouse, clipboard, drives, printers and sound work as well as with them.
 
-The app also contains the older server for one person. **You don't need its "Start", and shouldn't let it start at login**: it would take port 3389.
+Only its drivers are used here. It also contains an older server for one person: **don't click its "Start", and don't let it start at login**, or it takes port 3389.
 
 **3.3 The service and its setup window**
 
@@ -145,16 +98,30 @@ Open the setup window:
 open "server/target/main-service/macOS RDP Setup.app"
 ```
 
-**4.1 Fill it in and install**
+**4.1 Fill it in, join the domain and install**
+
+First the part "Service":
 
 | Field | What to put there |
 |---|---|
 | Names for clients | `mac.example.com`. Separate several names with commas |
-| Port | `3389` for a new installation. If the older front door for several people is installed, leave `3393` for now and see 4.5 |
+| Port | `3389` |
 | Domain controller | Usually nothing: DNS finds it. Otherwise the name of one |
-| Keytab | The file from step 2 |
+| Keyboard | Turn these on to have Ctrl+C and Ctrl+V act as ⌘C and ⌘V, and for shortcuts such as Win+E. They count for everyone |
 
-Click "Install…" and enter an administrator's password. If macOS asks whether to accept network connections, choose "Allow".
+Then the part "Computer account":
+
+| Field | What to put there |
+|---|---|
+| The Mac's name, Domain | `mac.example.com`, `EXAMPLE.COM` |
+| Account | A new account in the domain, with up to 15 characters, such as `MAC-RDP` |
+| Domain administrator, Password | An account that may add computers to the domain. It is used once and not kept |
+
+Click "Join and Install…" and enter the password of an administrator of the Mac. If macOS asks whether to accept network connections, choose "Allow".
+
+> To keep the domain administrator's password off the Mac, open the line below and click "Make the Command". Run the command in PowerShell as an administrator on a domain controller, and click "Install…" right after that.
+
+The Mac looks after the password of this account and changes it every 30 days. After you add more names for clients, click "Apply…" and then "Join Again…".
 
 **4.2 Permissions**
 
@@ -168,24 +135,6 @@ Once for each Mac is enough, for all accounts. Then click "Check Again" in the s
 **4.3 Speaker, microphone and camera (optional)**
 
 Open `/Applications/macOS RDP Server.app`, click "Install" for each under "Plug-ins", and allow them in System Settings when asked.
-
-**4.4 Keys as on Windows (optional)**
-
-To have Ctrl+C and Ctrl+V act as ⌘C and ⌘V, and to turn on shortcuts such as Win+E, run these two and then click "Apply…" in the setup window. A settings file that is already there stays as it is.
-
-```bash
-mkdir -p ~/"Library/Application Support/macOS RDP Server"
-```
-
-```bash
-cp -n "/Applications/macOS RDP Server.app/Contents/Resources/default-arguments" ~/"Library/Application Support/macOS RDP Server/arguments"
-```
-
-This counts for everyone. It is taken from the Mac account that clicks "Apply…".
-
-**4.5 Coming from the older front door**
-
-You only need this if `front-door.sh` was installed before. Connect on port 3393 until you are content, then click "Take Over…" under "The usual port, 3389" in the setup window, and connect again on 3389. If nobody gets to a desktop in 10 minutes, the front door comes back by itself.
 
 ## 5. Let people connect
 
@@ -269,7 +218,7 @@ sudo openssl x509 -noout -fingerprint -sha256 -in "/Library/Application Support/
 
 - **To leave**, just close the window. The desktop locks at once, and the programs go on running.
 - **If another person uses the Mac**, a page says so, and you can ask them for it. They have 30 seconds, and no answer is a yes. Their programs go on running.
-- **To update**, quit the setup window, run `git pull`, build again as in step 3 (only 3.3 if the app didn't change), open the setup window and click "Update…". Everyone is disconnected. The port, names, keytab, certificate and list of people stay.
+- **To update**, quit the setup window, run `git pull`, build again as in step 3 (only 3.3 if the app didn't change), open the setup window and click "Update…". Everyone is disconnected. The port, names, computer account, certificate and list of people stay.
 - **Restarting the Mac:** with FileVault on, someone has to type a password at the Mac itself before anyone can connect again. Don't restart it when nobody is there, and mind automatic updates.
 - **To stop someone from connecting**, take a standard account out of the group for remote users:
 
@@ -292,14 +241,13 @@ Look at "Check" in the setup window first. It says what is wrong and what to do.
 | What you see | What it may be |
 |---|---|
 | The client doesn't find the Mac | The DNS record; the Mac sleeps; it was restarted and nobody typed the FileVault password; a firewall blocks port 3389 |
-| The logon is refused, or asks for the password again and again | You used the IP address; the name has no SPN or isn't in "Names for clients"; the client doesn't reach a domain controller |
+| The logon is refused, or asks for the password again and again | You used the IP address; the name isn't in "Names for clients", or the Mac didn't join again after it was added; the client doesn't reach a domain controller; the client still has an old ticket (run `klist purge` on Windows) |
 | "No domain controller … answers" in the check | The Mac doesn't use the DNS server of the domain, or doesn't reach port 88. You can also name one under "Domain controller" |
-| "The domain … refuses this Mac's keytab" | The service account's password was changed, the account is turned off, or `ktpass` was run again. Do 2.3 again and choose the new keytab |
-| The connection service can't start, because the keytab has no AES256 key | `ktpass` ran without `/crypto AES256-SHA1` |
+| "The domain … refuses this Mac's computer account" | The account was deleted, turned off or given another password, or the Mac was restored from a backup. Click "Join Again…" |
+| The name "doesn't belong to" the computer account | Another account of the domain has the name. If it isn't used any more, click "Join Again…" and choose to take the names |
 | The clock is off by more than 5 minutes | Have it set automatically in System Settings → General → Date & Time |
 | "You can't use this Mac" | The domain account has no Mac account, or that one may not log on remotely: see 5.2 |
 | The Mac's password is needed each time | There is no login card or no reader: see 5.3 |
-| After a change between the old and the new service, mstsc says that the certificate is unexpected (0x907) | They have different certificates. Close mstsc, connect again and compare the fingerprint |
 | No picture, or no input | A permission is missing: see 4.2. A big update of macOS may want them again |
 
 The logs are in `/Library/Logs/macrdp-main-service/`, with times in UTC:
@@ -312,24 +260,23 @@ The logs are in `/Library/Logs/macrdp-main-service/`, with times in UTC:
 
 > The logs have names of accounts and hosts in them, and maybe logon tickets. Take those out before you post anything in public.
 
-## 10. Going back, and removing it
+## 10. Removing it
 
-- **Back to the older front door:** "Go Back…" in the setup window.
-- **To remove the service**, first take back each person's login card:
+First take back each person's login card:
 
-  ```bash
-  sudo "/Library/Application Support/macrdp-main-service/manager" card unpair ann
-  ```
+```bash
+sudo "/Library/Application Support/macrdp-main-service/manager" card unpair ann
+```
 
-  Then click "Remove…" in the setup window, and at last remove the reader:
+Then click "Remove…" in the setup window, and at last remove the reader:
 
-  ```bash
-  macrdp-kerberos/packaging/install-ifd-handler.sh --uninstall
-  ```
+```bash
+macrdp-kerberos/packaging/install-ifd-handler.sh --uninstall
+```
 
-  The logs stay. If the Mac isn't used any more, also turn off or delete the account `svc-macrdp` in the domain.
+The logs stay. If the Mac isn't used any more, also delete the computer account `MAC-RDP` in the domain.
 
 ## See also
 
-- [ktpass](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/ktpass), [setspn](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-server-2012-r2-and-2012/cc731241(v=ws.11)), [properties of RDP files](https://learn.microsoft.com/en-us/azure/virtual-desktop/rdp-properties)
+- [properties of RDP files](https://learn.microsoft.com/en-us/azure/virtual-desktop/rdp-properties)
 - How the service is built: [server/README.md](../server/README.md)

@@ -1,28 +1,21 @@
 import SwiftUI
-import UniformTypeIdentifiers
 
 struct SetupView: View {
     @ObservedObject var service: Service
     @State private var account = ""
     @State private var user = ""
-    @State private var choosesKeytab = false
     @State private var asksToRemove = false
-    @State private var asksToTake = false
 
     var body: some View {
         Form {
             if service.state != .missing { checks }
             if service.state != .older { ComputerSection(service: service) }
             settings
-            if service.state == .current, service.door != .none { door }
             if service.state != .missing { people }
         }
         .formStyle(.grouped)
         .disabled(service.busy != nil)
         .safeAreaInset(edge: .bottom) { progress }
-        .fileImporter(isPresented: $choosesKeytab, allowedContentTypes: [.item]) { chosen in
-            if case .success(let file) = chosen { service.keytab = file }
-        }
         .alert(L("没有成功", "It didn't work"), isPresented: Binding(get: { service.trouble != nil }, set: { _ in service.trouble = nil })) {
         } message: {
             Text(service.trouble ?? "")
@@ -30,8 +23,8 @@ struct SetupView: View {
         .confirmationDialog(L("从这台 Mac 移除远程桌面服务？", "Remove the remote desktop service from this Mac?"), isPresented: $asksToRemove) {
             Button(L("移除", "Remove"), role: .destructive) { Task { await service.remove() } }
         } message: {
-            Text(L("所有人都会断开。用户名单、证书和这里的 keytab 也会删除，日志会留下。",
-                   "Everyone is disconnected. The list of users, the certificate and its copy of the keytab go too; the logs stay."))
+            Text(L("所有人都会断开。用户名单、证书和计算机账户的密码也会删除，日志会留下。",
+                   "Everyone is disconnected. The list of users, the certificate and the password of the computer account go too; the logs stay."))
         }
     }
 
@@ -76,11 +69,11 @@ struct SetupView: View {
             TextField(L("客户端用的名字", "Names for clients"), text: $service.names, prompt: Text("mac.example.com"))
             TextField(L("端口", "Port"), text: $service.port)
             TextField(L("域控制器", "Domain controller"), text: $service.kdc, prompt: Text(L("自动查找", "Found automatically")))
-            LabeledContent("Keytab") {
-                Text(service.keytab?.lastPathComponent ?? (service.hasKeytab ? L("保持现在的", "As it is") : L("没有", "None")))
-                    .foregroundStyle(.secondary)
-                Button(L("选择…", "Choose…")) { choosesKeytab = true }
-            }
+            key("map-ctrl-to-cmd", L("Ctrl 组合键当作 ⌘ 用", "Ctrl shortcuts act as ⌘"),
+                L("例如 Ctrl+C、Ctrl+V。终端里除外。", "Such as Ctrl+C and Ctrl+V, except in terminals."))
+            key("windows-shortcuts", L("Windows 快捷键", "Windows shortcuts"),
+                L("Win 聚焦搜索，Win+E 访达，Win+Shift+S 截图，Win+空格 换输入法，Ctrl+Alt+L 锁屏。",
+                  "Win: Spotlight. Win+E: Finder. Win+Shift+S: screenshot. Win+Space: input source. Ctrl+Alt+L: lock."))
             HStack {
                 if service.state != .missing {
                     Button(L("移除…", "Remove…"), role: .destructive) { asksToRemove = true }
@@ -96,28 +89,11 @@ struct SetupView: View {
         }
     }
 
-    private var door: some View {
-        Section {
-            HStack {
-                Text(service.door == .open ? L("3389 现在由旧服务使用", "The old server has port 3389")
-                    : L("3389 现在由这个服务使用，旧服务已收起", "This service has port 3389, and the old server is put away"))
-                Spacer()
-                Button(service.door == .open ? L("接管…", "Take Over…") : L("退回旧服务…", "Go Back…")) { asksToTake = true }
-            }
-        } header: {
-            Text(L("平常的端口 3389", "The usual port, 3389"))
-        }
-        .confirmationDialog(service.door == .open ? L("让这个服务接管 3389？", "Give port 3389 to this service?")
-            : L("把 3389 交还给旧服务？", "Give port 3389 back to the old server?"), isPresented: $asksToTake) {
-            Button(service.door == .open ? L("接管", "Take Over") : L("退回", "Go Back")) {
-                let takes = service.door == .open
-                Task { await service.take(takes) }
-            }
-        } message: {
-            Text(service.door == .open
-                ? L("所有人都会断开。之后请用 3389 重新连接：10 分钟内没有人打开桌面，就会自动退回旧服务。",
-                    "Everyone is disconnected. Connect again on port 3389: if nobody gets to a desktop in 10 minutes, the old server comes back by itself.")
-                : L("所有人都会断开。这个服务会回到 3393。", "Everyone is disconnected. This service goes back to port 3393."))
+    private func key(_ option: String, _ what: String, _ more: String) -> some View {
+        Toggle(isOn: Binding(get: { service.keys.contains(option) },
+                             set: { if $0 { service.keys.insert(option) } else { service.keys.remove(option) } })) {
+            Text(what)
+            Text(more)
         }
     }
 

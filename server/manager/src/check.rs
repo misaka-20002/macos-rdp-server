@@ -118,11 +118,8 @@ fn service(known: &Known, found: &mut Vec<Finding>) {
         l(format!("客户端可以用这些名字：{names}"), format!("Clients can use these names: {names}")),
     ));
     let realm = domain.realm.as_deref().unwrap_or("?");
-    let account = domain.computer.as_ref().filter(|computer| computer.in_use);
-    let key = match account {
-        Some(Computer { account, .. }) => l(format!("计算机账户 {account}"), format!("computer account {account}")),
-        None => l("keytab", "keytab"),
-    };
+    let account = domain.computer.as_ref();
+    let named = account.map_or("?", |computer| computer.account.as_str());
     found.push(match &domain.answer {
         Answer::Works { ahead: 0 } => Finding {
             more: account.and_then(|account| account.days).map(|days| {
@@ -134,8 +131,8 @@ fn service(known: &Known, found: &mut Vec<Finding>) {
             ..finding(
                 Level::Good,
                 l(
-                    format!("域 {realm} 接受这台 Mac 的 {}", key.zh),
-                    format!("The domain {realm} accepts this Mac's {}", key.en),
+                    format!("域 {realm} 接受这台 Mac 的计算机账户 {named}"),
+                    format!("The domain {realm} accepts this Mac's computer account {named}"),
                 ),
             )
         },
@@ -166,33 +163,27 @@ fn service(known: &Known, found: &mut Vec<Finding>) {
         Answer::Refused(why) => more(
             Level::Bad,
             l(
-                format!("域 {realm} 不接受这台 Mac 的 {}", key.zh),
-                format!("The domain {realm} refuses this Mac's {}", key.en),
+                format!("域 {realm} 不接受这台 Mac 的计算机账户 {named}"),
+                format!("The domain {realm} refuses this Mac's computer account {named}"),
             ),
-            match account {
-                Some(_) => l(
-                    format!("它可能被删除、停用或重设过密码。在设置窗口里点“重新加入…”。（{why}）"),
-                    format!("It may be deleted, turned off, or have another password. Choose Join Again in the setup window. ({why})"),
-                ),
-                None => l(
-                    format!("它的服务账户改过密码、被停用或删除后，要重新生成 keytab。（{why}）"),
-                    format!("Make a new one if the password of its service account changed, or enable that account. ({why})"),
-                ),
-            },
+            l(
+                format!("它可能被删除、停用或重设过密码。在设置窗口里点“重新加入…”。（{why}）"),
+                format!("It may be deleted, turned off, or have another password. Choose Join Again in the setup window. ({why})"),
+            ),
         ),
     });
-    if let Some(Computer { account, name, trouble, in_use, .. }) = &domain.computer {
-        if !in_use {
+    if let Some(Computer { account, name, trouble, has_name, .. }) = &domain.computer {
+        // Unless the domain refuses the account itself, which says enough.
+        if !has_name && matches!(domain.answer, Answer::Works { .. }) {
             found.push(more(
-                Level::Note,
+                Level::Bad,
                 l(
-                    format!("已加入为 {account}，但域还把 {name} 交给旧账户"),
-                    format!("The Mac has joined as {account}, but {name} still belongs to the old account"),
+                    format!("域里 {name} 不属于 {account}，客户端登录不了"),
+                    format!("In the domain, {name} doesn't belong to {account}, so clients can't log on"),
                 ),
                 l(
-                    "现在用的还是 keytab。在设置窗口的“计算机账户”里把名字移交给它，大约半分钟后会自动换过来，没有人会断开。",
-                    "The keytab is used until then. Give the account the name in the setup window, under Computer \
-                     account; the change follows within half a minute, and nobody is disconnected.",
+                    "在设置窗口里重新加入，并选“名字被别的账户占用时，移交过来”。",
+                    "Join again in the setup window, and choose to take the names from the account that has them.",
                 ),
             ));
         }
@@ -466,13 +457,13 @@ mod tests {
     }
 
     #[test]
-    fn a_computer_account_is_named_as_what_clients_log_on_with() {
+    fn the_computer_account_is_checked() {
         let mut known = good();
         let mut computer = Computer {
             account: "MAC".into(),
             name: "mac.example.com".into(),
             realm: "EXAMPLE.COM".into(),
-            in_use: false,
+            has_name: false,
             days: Some(3),
             trouble: None,
         };
@@ -482,10 +473,10 @@ mod tests {
             (findings(&known)[1].what.en.clone(), not_good(&known))
         };
         let (accepts, trouble) = with(&computer);
-        assert_eq!(accepts, "The domain EXAMPLE.COM accepts this Mac's keytab");
+        assert_eq!(accepts, "The domain EXAMPLE.COM accepts this Mac's computer account MAC");
         assert_eq!(trouble.len(), 1);
 
-        computer.in_use = true;
+        computer.has_name = true;
         let (accepts, trouble) = with(&computer);
         assert_eq!(accepts, "The domain EXAMPLE.COM accepts this Mac's computer account MAC");
         assert_eq!(trouble, []);

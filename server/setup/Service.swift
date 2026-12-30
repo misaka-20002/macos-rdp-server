@@ -72,11 +72,7 @@ final class Service: ObservableObject {
 
     enum State { case missing, older, current }
 
-    /// Who has the usual port, 3389, if the front door of macrdp-kerberos is there.
-    enum Door { case none, open, away }
-
     @Published private(set) var state = State.missing
-    @Published private(set) var door = Door.none
     @Published private(set) var findings: [Finding] = []
     /// What is being done right now.
     @Published private(set) var busy: String?
@@ -85,9 +81,9 @@ final class Service: ObservableObject {
     @Published private(set) var pin: String?
     @Published var names = ""
     @Published var kdc = ""
-    @Published var port = "3393"
-    /// A new one, if one was chosen.
-    @Published var keytab: URL?
+    @Published var port = "3389"
+    /// Options of the agent for the keyboard, without their "--".
+    @Published var keys: Set<String> = []
     @Published private(set) var accounts: [String] = []
 
     /// The Mac's computer account in the domain, once it has joined.
@@ -100,13 +96,6 @@ final class Service: ObservableObject {
     @Published private(set) var joinsItself = false
     /// The domain controller that has just made the account.
     private var joinsAt: String?
-    /// There is a keytab too: the account is used only once the name is its.
-    @Published private(set) var hasKeytab = false
-    /// What ktpass made the keytab for.
-    @Published private(set) var keytabName = ""
-    /// All that clients may be using.
-    var allNames: String { [names.trimmed, keytabName].filter { !$0.isEmpty }.joined(separator: ",") }
-
     /// The programs in this app.
     private let programs = Bundle.main.resourceURL?.appendingPathComponent("service").path ?? ""
 
@@ -121,6 +110,9 @@ final class Service: ObservableObject {
         names = settings["names"] ?? names
         kdc = settings["kdc"] ?? kdc
         port = settings["port"] ?? port
+        let job = NSDictionary(contentsOfFile: "/Library/LaunchAgents/io.github.misaka-20002.macos-rdp-server.agent.plist")
+        let options = job?["ProgramArguments"] as? [String] ?? []
+        keys = Set(options.filter { $0.hasPrefix("--") }.map { String($0.dropFirst(2)) })
     }
 
     /// What service.sh wrote, one name=value a line.
@@ -135,21 +127,15 @@ final class Service: ObservableObject {
     init(sample: [Finding], joined sampleJoined: Bool) {
         findings = sample
         state = .current
-        door = .open
         (names, port, accounts) = ("mac.example.com", "3389", ["ann", "bob"])
-        (hasKeytab, keytabName) = (true, "old.example.com")
         choice = Computer(name: "mac.example.com", realm: "EXAMPLE.COM", account: "MAC-RDP")
         if sampleJoined { joined = choice }
     }
 
     private func look() {
         let files = FileManager.default
-        hasKeytab = files.fileExists(atPath: Self.folder + "/keytab")
-        keytabName = ((try? String(contentsOfFile: Self.folder + "/keytab-name", encoding: .utf8)) ?? "").trimmed
         let computer = Self.lines(of: "computer")
         joined = computer["account"].map { Computer(name: computer["name"] ?? "", realm: computer["realm"] ?? "", account: $0) }
-        door = files.fileExists(atPath: Self.folder + "/old") ? .away
-            : files.fileExists(atPath: "/Library/LaunchDaemons/io.github.misaka-20002.macos-rdp-server.front-door.plist") ? .open : .none
         guard files.fileExists(atPath: Self.folder + "/manager") else { return state = .missing }
         let same = ["manager", "connection", "service.sh", "Session Agent.app/Contents/MacOS/agent"].allSatisfy {
             files.contentsEqual(atPath: "\(Self.folder)/\($0)", andPath: "\(programs)/\($0)")
@@ -181,13 +167,12 @@ final class Service: ObservableObject {
 
     func install() async {
         var arguments = ["on", "--from", programs, "--port", port.trimmed, "--names", names.trimmed, "--kdc", kdc.trimmed,
-                         "--keys-of", NSUserName()]
-        if let keytab { arguments += ["--keytab", keytab.path] }
+                         "--keys", keys.sorted().joined(separator: ",")]
         // One that is installed joins without it, and nobody is disconnected.
         let account = state == .missing ? accountFile() : nil
         defer { if let account { try? FileManager.default.removeItem(at: account) } }
         if let account { arguments += ["--computer", account.path] }
-        if await does(L("正在安装…", "Installing…"), programs, arguments) { (keytab, oneTime) = (nil, nil) }
+        if await does(L("正在安装…", "Installing…"), programs, arguments) { oneTime = nil }
         // The parts find each other.
         busy = L("正在启动…", "Starting…")
         try? await Task.sleep(for: .seconds(4))
@@ -200,24 +185,13 @@ final class Service: ObservableObject {
         await check()
     }
 
-    /// Gives port 3389 to this service, or back to the front door.
-    func take(_ takes: Bool) async {
-        _ = await does(L("正在切换端口…", "Changing the port…"), Self.folder, [takes ? "take" : "back"])
-        read()
-        await check()
-    }
-
     /// Makes the account with the rights of `admin`, and joins with it: installs the service if there is none.
-    func join(_ computer: Computer, admin: String, password: String) async -> Bool {
+    func join(_ computer: Computer, admin: String, password: String, takes: Bool) async -> Bool {
         joinsItself = true
         defer { joinsItself = false }
         prepare(computer)
         guard let new = oneTime else { return false }
-        // The names stay with the keytab until somebody moves them.
-        let keeps = hasKeytab || keytab != nil
-        let services = keeps ? [] : ["--services", computer.services(names).joined(separator: ",")]
-        guard let said = await inDomain(["join", "--account", computer.account, "--name", computer.name] + services,
-                                        computer, admin, [password, new]) else {
+        guard let said = await inDomain(computer, takes, admin, [password, new]) else {
             oneTime = nil
             return false
         }
@@ -229,29 +203,21 @@ final class Service: ObservableObject {
             return false
         }
         if let held = said["held"] {
-            trouble = L("已加入，但这些名字还属于别的账户，客户端暂时不能用新账户登录：\n\(held.joined(separator: "\n"))",
-                        "Joined, but other accounts still have these names, so clients can't log on with the new one yet:\n\(held.joined(separator: "\n"))")
+            trouble = L("已加入，但这些名字还属于别的账户，客户端登录不了。如果那个账户不再用，就重新加入，并选“移交过来”。\n\(held.joined(separator: "\n"))",
+                        "Joined, but other accounts still have these names, so clients can't log on. If they aren't used any more, join again and choose to take the names.\n\(held.joined(separator: "\n"))")
         }
         return true
     }
 
-    /// Gives the Mac's names to the computer account, or back to the account of the keytab.
-    func giveNames(to computer: Computer, takes: Bool, admin: String, password: String) async {
-        let which = takes ? ["take", "--account", computer.account] : ["give", "--name", keytabName]
-        let services = ["--services", computer.services(allNames).joined(separator: ",")]
-        guard await inDomain(which + services, computer, admin, [password]) != nil else { return }
-        busy = L("服务正在跟上…", "The service follows…")
-        try? await Task.sleep(for: .seconds(35))
-        busy = nil
-        await check()
-    }
-
     /// Runs domain.sh as this person, not as root. Nil if it failed; otherwise what it printed.
-    private func inDomain(_ arguments: [String], _ computer: Computer, _ admin: String, _ secrets: [String]) async -> [String: [String]]? {
+    private func inDomain(_ computer: Computer, _ takes: Bool, _ admin: String, _ secrets: [String]) async -> [String: [String]]? {
         busy = L("正在和域控制器通信…", "Talking to the domain controller…")
         defer { busy = nil }
-        let more = ["--realm", computer.realm, "--admin", admin] + (kdc.trimmed.isEmpty ? [] : ["--kdc", kdc.trimmed])
-        let done = await run("/bin/bash", [programs + "/domain.sh"] + arguments + more, input: secrets.map { $0 + "\n" }.joined())
+        var arguments = ["--realm", computer.realm, "--admin", admin, "--account", computer.account, "--name", computer.name,
+                         "--services", computer.services(names).joined(separator: ",")]
+        if !kdc.trimmed.isEmpty { arguments += ["--kdc", kdc.trimmed] }
+        if takes { arguments += ["--take", "yes"] }
+        let done = await run("/bin/bash", [programs + "/domain.sh"] + arguments, input: secrets.map { $0 + "\n" }.joined())
         guard done.worked else {
             trouble = Self.explained(done.errors.trimmed)
             return nil

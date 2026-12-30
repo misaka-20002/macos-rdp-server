@@ -121,7 +121,6 @@ mod main_display;
 #[path = "../../../macrdp-kerberos/src/monitor_layout.rs"]
 mod monitor_layout;
 #[cfg(target_os = "macos")]
-mod old_server;
 #[cfg(target_os = "macos")]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/peer_signature.rs"]

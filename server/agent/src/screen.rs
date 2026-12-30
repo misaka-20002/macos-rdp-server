@@ -10,7 +10,7 @@ use core_graphics::display::CGDisplay;
 use tracing::{info, warn};
 
 use crate::virtual_display::{fit_scale, VirtualDisplay};
-use crate::{input, main_display, old_server};
+use crate::{input, main_display};
 
 /// macOS gives displays with the same product the same mode, and refuses a second one with the same serial too. So both
 /// differ from those of macrdp ("macr", "macH").
@@ -106,10 +106,6 @@ impl Screen {
                 true
             }
             none => {
-                // The login window has none.
-                if windows {
-                    old_server::end();
-                }
                 *none = Some(create(size)?);
                 true
             }

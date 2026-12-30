@@ -41,7 +41,7 @@ pub struct Domain {
     pub names: Vec<String>,
     pub realm: Option<String>,
     pub answer: Answer,
-    /// Once the Mac has joined.
+    /// None only in tests, which have no domain.
     pub computer: Option<Computer>,
 }
 
@@ -52,8 +52,8 @@ pub struct Computer {
     pub account: String,
     pub name: String,
     pub realm: String,
-    /// Clients log on with it, and not with the keytab.
-    pub in_use: bool,
+    /// The name is its in the domain. If not, clients can't log on.
+    pub has_name: bool,
     /// Since its password was changed.
     pub days: Option<u64>,
     /// What went wrong when its password was last looked after.

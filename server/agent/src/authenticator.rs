@@ -19,7 +19,7 @@ use agent::serve::Outgoing;
 
 use crate::webauthn::{socket_path, Bridge};
 
-/// The old server may still have the passkey provider's socket when the desktop is shown.
+/// Another program may still have the passkey provider's socket when the desktop is shown.
 const TRIES: u32 = 10;
 const TRY_AGAIN: Duration = Duration::from_secs(2);
 

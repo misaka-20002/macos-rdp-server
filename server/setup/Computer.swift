@@ -52,10 +52,9 @@ struct Computer: Equatable {
 
     private func secret(_ password: String) -> String { "(ConvertTo-SecureString '\(password)' -AsPlainText -Force)" }
 
-    /// Makes the account. It gets the names of `others` as well, unless they still belong to another account.
-    func creation(_ password: String, others: String, names: Bool) -> String {
-        let services = names ? " -ServicePrincipalNames \(list(others))" : ""
-        return "New-ADComputer -Name '\(account)' -SAMAccountName '\(account)$' -DNSHostName '\(name)'\(services)"
+    /// Makes the account, for the names of `others` as well.
+    func creation(_ password: String, others: String) -> String {
+        "New-ADComputer -Name '\(account)' -SAMAccountName '\(account)$' -DNSHostName '\(name)' -ServicePrincipalNames \(list(others))"
             + " -KerberosEncryptionType AES256 -Enabled $true -AccountPassword \(secret(password))"
     }
 
@@ -63,14 +62,6 @@ struct Computer: Equatable {
         "Set-ADAccountPassword -Identity '\(account)$' -Reset -NewPassword \(secret(password)); Enable-ADAccount -Identity '\(account)$'"
     }
 
-    /// What domain.sh does with "give": to the account of the keytab, which ktpass has given this name for logging on.
-    func givesNamesBack(_ others: String, keytab: String) -> String {
-        "$to = Get-ADObject -LDAPFilter '(userPrincipalName=TERMSRV/\(keytab)@\(realm.uppercased()))'; if (-not $to) { throw 'no such account' }; foreach ($spn in \(list(others))) { "
-            + "$has = Get-ADObject -LDAPFilter \"(servicePrincipalName=$spn)\"; "
-            + "if ($has.ObjectGUID -ne $to.ObjectGUID) { "
-            + "$has | ForEach-Object { \"$spn <- $($_.Name)\"; Set-ADObject $_ -Remove @{servicePrincipalName=$spn} }; "
-            + "Set-ADObject $to -Add @{servicePrincipalName=$spn} } }"
-    }
 }
 
 struct ComputerSection: View {
@@ -81,6 +72,7 @@ struct ComputerSection: View {
     /// With their password they join this Mac, and nothing keeps it.
     @State private var admin = ""
     @State private var password = ""
+    @State private var takes = false
 
     var body: some View {
         Section {
@@ -90,7 +82,6 @@ struct ComputerSection: View {
                     Spacer()
                     Button(L("重新加入…", "Join Again…")) { joinsAgain = true }
                 }
-                if service.hasKeytab, !service.keytabName.isEmpty { names(joined) }
             } else if let password = service.oneTime, !service.joinsItself {
                 command(password)
             } else {
@@ -99,8 +90,8 @@ struct ComputerSection: View {
         } header: {
             Text(L("计算机账户", "Computer account"))
         } footer: {
-            Text(L("代替 keytab：Mac 在域里有自己的账户，密码由它自己保管和更换。macOS 本身不加入域。",
-                   "In place of a keytab: the Mac has an account of its own in the domain, and looks after the password itself. macOS itself doesn't join."))
+            Text(L("Mac 在域里有自己的账户，密码由它自己保管和更换。macOS 本身不加入域。以后加了别的名字，要重新加入。",
+                   "The Mac has an account of its own in the domain, and looks after the password itself. macOS itself doesn't join. Join again after adding more names for clients."))
         }
         .onAppear { suggest() }
         .onChange(of: service.names) { suggest() }
@@ -116,14 +107,17 @@ struct ComputerSection: View {
         TextField(L("Mac 的名字", "The Mac's name"), text: $chosen.name, prompt: Text(verbatim: "mac.example.com"))
         TextField(L("域", "Domain"), text: $chosen.realm, prompt: Text(verbatim: "EXAMPLE.COM"))
         TextField(L("账户名", "Account"), text: $chosen.account, prompt: Text(verbatim: "MAC-RDP"))
-        logon
+        // Someone who may add computers to the domain, as when any computer joins.
+        TextField(L("域管理员", "Domain administrator"), text: $admin, prompt: Text(verbatim: "administrator@EXAMPLE.COM"))
+        SecureField(L("密码", "Password"), text: $password)
+        Toggle(L("名字被别的账户占用时，移交过来", "Take the names from the account that has them"), isOn: $takes)
         HStack {
             Spacer()
             if joinsAgain { Button(L("取消", "Cancel")) { joinsAgain = false } }
             Button(service.state == .missing ? L("加入并安装…", "Join and Install…") : L("加入…", "Join…")) {
                 Task {
                     let (admin, password) = logsOn()
-                    if await service.join(tidy, admin: admin, password: password) { (joinsAgain, wasDeleted) = (false, false) }
+                    if await service.join(tidy, admin: admin, password: password, takes: takes) { (joinsAgain, wasDeleted, takes) = (false, false, false) }
                 }
             }
             .buttonStyle(.borderedProminent)
@@ -149,12 +143,6 @@ struct ComputerSection: View {
         Computer(name: chosen.name.trimmed.lowercased(), realm: chosen.realm.trimmed.uppercased(), account: chosen.account.trimmed.uppercased())
     }
 
-    /// Someone who may add computers to the domain, as when any computer joins.
-    @ViewBuilder private var logon: some View {
-        TextField(L("域管理员", "Domain administrator"), text: $admin, prompt: Text(verbatim: "administrator@EXAMPLE.COM"))
-        SecureField(L("密码", "Password"), text: $password)
-    }
-
     /// The password is typed for one thing only.
     private func logsOn() -> (String, String) {
         defer { password = "" }
@@ -165,7 +153,7 @@ struct ComputerSection: View {
         let computer = service.choice
         Text(L("1. 在域控制器上，用管理员身份的 PowerShell 运行：", "1. Run this in PowerShell on a domain controller, as an administrator:"))
         Command(text: service.joined != nil && !wasDeleted ? computer.reset(password)
-            : computer.creation(password, others: service.names, names: !service.hasKeytab))
+            : computer.creation(password, others: service.names))
         Text(service.state == .missing
             ? L("2. 然后马上点下面的“安装…”。命令里的密码只用一次，服务会立刻换掉它。", "2. Then choose Install below right away. The password in the command is used once: the service replaces it.")
             : L("2. 然后马上点“继续”。命令里的密码只用一次，服务会立刻换掉它。没有人会断开。", "2. Then choose Continue right away. The password in the command is used once: the service replaces it. Nobody is disconnected."))
@@ -183,33 +171,6 @@ struct ComputerSection: View {
         }
     }
 
-    @ViewBuilder private func names(_ joined: Computer) -> some View {
-        DisclosureGroup(L("从 keytab 换过来，或退回", "Change over from the keytab, or back")) {
-            Text(L("名字归谁，客户端就用谁的密钥登录。移交后，服务在半分钟内自动跟上，已连接的人不会断开；这期间新的连接可能失败，再连一次就行。",
-                   "Clients log on with the key of whoever has the Mac's name. The service follows within half a minute and disconnects nobody; new connections may fail until then."))
-                .font(.callout).foregroundStyle(.secondary)
-            logon
-            HStack {
-                Spacer()
-                move(L("退回 keytab", "Back to the Keytab"), joined, takes: false)
-                move(L("把名字移交给 \(joined.account)", "Give the Name to \(joined.account)"), joined, takes: true).buttonStyle(.borderedProminent)
-            }
-            Text(L("**先把下面这条存到别处。** 换过来后连不上时，在域控制器上运行它，就又能用 keytab 登录，不需要碰 Mac。",
-                   "**Keep a copy of this elsewhere first.** If nobody can connect afterwards, run it on a domain controller: the keytab works again, without anyone at the Mac."))
-                .font(.callout).foregroundStyle(.secondary)
-            Command(text: joined.givesNamesBack(service.allNames, keytab: service.keytabName))
-        }
-    }
-
-    private func move(_ title: String, _ joined: Computer, takes: Bool) -> some View {
-        Button(title) {
-            Task {
-                let (admin, password) = logsOn()
-                await service.giveNames(to: joined, takes: takes, admin: admin, password: password)
-            }
-        }
-        .disabled(admin.trimmed.isEmpty || password.isEmpty)
-    }
 }
 
 /// Something to run elsewhere.

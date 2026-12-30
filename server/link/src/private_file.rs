@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 
 const LARGEST: usize = 1024 * 1024;
 
-/// Reads a small secret file, such as a keytab. `what` names it in errors.
+/// Reads a small secret file, such as the computer account's password. `what` names it in errors.
 pub fn read_private_file(path: &Path, what: &str) -> Result<Zeroizing<Vec<u8>>> {
     let mut file = File::open(path).with_context(|| format!("opening {what} {}", path.display()))?;
     let info = file.metadata()?;

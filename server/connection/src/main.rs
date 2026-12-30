@@ -1,7 +1,7 @@
 //! The connection service: it has the clients' connections from beginning to end, and speaks RDP. What a client sees
 //! comes from here (a page) or from a session agent (a desktop), and can change without the client noticing more than a
 //! new picture. The manager decides what that is. This service runs in an account of its own, which can do nothing
-//! else than read the keytab, or keep the password of the Mac's computer account.
+//! else than keep the password of the Mac's computer account.
 //!
 //! See ../docs/main-service-design.zh.md.
 
@@ -20,7 +20,6 @@ use ironrdp_server::{
     RdpServerDisplay, RdpServerDisplayUpdates, RdpServerInputHandler, ServerResult,
 };
 use link::control::Places;
-use link::read_private_file;
 use sspi::credssp::KerberosAuthorizer;
 use sspi::kerberos::ClientPrincipal;
 use sspi::KerberosServerConfig;
@@ -33,9 +32,6 @@ use tracing::{info, warn};
 #[cfg(all(feature = "verify", target_os = "macos"))]
 compile_error!("\"verify\" leaves out a check of logons, so nobody may use such a build");
 
-#[allow(dead_code)]
-#[path = "../../../macrdp-kerberos/src/allowed_user.rs"]
-mod allowed_user;
 mod authenticator;
 mod camera;
 mod clipboard;
@@ -48,9 +44,6 @@ mod printers;
 mod rdpdr;
 mod graphics;
 mod hub;
-#[allow(dead_code)]
-#[path = "../../../macrdp-kerberos/src/kerberos.rs"]
-mod kerberos;
 mod page;
 #[cfg(target_os = "macos")]
 #[allow(dead_code)]
@@ -75,11 +68,7 @@ const MOST_CLIENTS: usize = 32;
 struct Args {
     #[arg(long)]
     listen: SocketAddr,
-    /// The Mac's keytab, a file that only this account can read.
-    #[arg(long)]
-    keytab: Option<PathBuf>,
-    /// The Mac's computer account, in a folder that only this account can use. Its password is changed regularly. The
-    /// file may come later if there is a keytab.
+    /// The Mac's computer account, in a folder that only this account can use. Its password is changed regularly.
     #[arg(long)]
     computer: PathBuf,
     /// Other names that clients connect to.
@@ -194,7 +183,7 @@ impl ConnectionHandler for Watch {
 #[derive(Clone)]
 struct Domain {
     config: watch::Receiver<KerberosServerConfig>,
-    computer: watch::Receiver<Option<link::check::Computer>>,
+    computer: watch::Receiver<link::check::Computer>,
 }
 
 #[derive(Clone)]
@@ -411,10 +400,7 @@ fn with_short(names: Vec<String>) -> Vec<String> {
 }
 
 async fn start(args: Args) -> Result<()> {
-    let names = with_short(args.names);
-    let kdc = args.kdc.as_deref();
-    let keytab = args.keytab.map(|keytab| kerberos::server_config(&keytab, &names, kdc)).transpose()?;
-    let computer = computer::Keeper::open(args.computer, keytab, names, args.kdc)?;
+    let computer = computer::Keeper::open(args.computer, args.names, args.kdc)?;
     let names = computer.names();
     let (to_clients, config) = watch::channel(computer.config()?);
     let (to_check, state) = watch::channel(computer.state());
