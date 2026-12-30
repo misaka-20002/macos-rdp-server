@@ -6,7 +6,7 @@
 //! A desktop goes from [`State::Preparing`] over [`State::InUse`] to [`State::Closing`], and the next person's turn
 //! starts only after that desktop is locked or off the screen.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use link::control::{Choice, FromAgent, FromService, Page, Reason, Slow, ToAgent, ToService, Trouble};
@@ -214,6 +214,8 @@ pub struct Turns<F> {
     now: Instant,
     screen: Option<Screen>,
     agents: HashMap<u32, Agent>,
+    /// Clients that wait for [`Event::Knows`].
+    unknown: HashSet<u32>,
     /// In the order in which they came.
     clients: Vec<Client>,
     state: State,
@@ -236,6 +238,7 @@ impl<F: Facts> Turns<F> {
             now: Instant::now(),
             screen: None,
             agents: HashMap::new(),
+            unknown: HashSet::new(),
             clients: Vec::new(),
             state: State::Free,
             asking: None,
@@ -252,8 +255,14 @@ impl<F: Facts> Turns<F> {
         self.now = now;
         match event {
             Event::Service(message) => self.service_says(message),
-            Event::Knows { client, person } => self.came(client, person),
+            Event::Knows { client, person } => {
+                // It may have left in the meantime.
+                if self.unknown.remove(&client) {
+                    self.came(client, person);
+                }
+            }
             Event::ServiceGone => {
+                self.unknown.clear();
                 for client in std::mem::take(&mut self.clients) {
                     self.left(&client);
                 }
@@ -286,8 +295,9 @@ impl<F: Facts> Turns<F> {
 
     fn service_says(&mut self, message: FromService) {
         match message {
-            // `Knows` follows on `Came`.
-            FromService::Hello { .. } | FromService::Came { .. } => {}
+            FromService::Hello { .. } => {}
+            // `Knows` follows.
+            FromService::Came { client, .. } => drop(self.unknown.insert(client)),
             // Not about who uses the Mac.
             FromService::CantStart { .. } | FromService::Checked { .. } => {}
             FromService::Chose { client, choice } => self.chose(client, choice),
@@ -358,6 +368,7 @@ impl<F: Facts> Turns<F> {
 
     /// The client is gone.
     fn remove(&mut self, id: u32) {
+        self.unknown.remove(&id);
         if let Some(at) = self.clients.iter().position(|client| client.id == id) {
             let client = self.clients.remove(at);
             self.left(&client);
@@ -746,7 +757,7 @@ impl<F: Facts> Turns<F> {
         let State::Preparing(way) = &self.state else { return false };
         let (id, login, card, told) = (way.client, way.login, way.card, way.told);
         let Some(person) = self.person(id).cloned() else {
-            self.state = State::Free;
+            self.stop_preparing();
             return true;
         };
         let uid = person.uid;
@@ -782,7 +793,7 @@ impl<F: Facts> Turns<F> {
                     Some(false) => {
                         // Somebody is at the Mac itself.
                         self.wants(id, Wants::News { declined: false });
-                        self.state = State::Free;
+                        self.stop_preparing();
                         return false;
                     }
                 }

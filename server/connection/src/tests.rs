@@ -42,6 +42,8 @@ const PAGE: (u16, u16) = (1280, 800);
 const HEIGHT: u16 = 900;
 const ANN: u32 = 501;
 const BOB: u32 = 502;
+/// A client without the graphics that the server needs.
+const BLIND: &str = "blind";
 
 /// Whose desktop it is shows in its width.
 fn width(uid: u32) -> u16 {
@@ -372,8 +374,10 @@ async fn client(
         .with_drives(Some(vec![(7, name.into())]))
         .with_redirected_printer(RdpdrPrinter::new(8, name.into(), "Microsoft Print to PDF".into()));
     let gfx = GraphicsPipelineClient::new(Box::new(Watches(shown)), Some(Box::new(Gray)));
+    let channels = DrdynvcClient::new();
+    let channels = if name == BLIND { channels } else { channels.with_dynamic_channel(gfx) };
     let mut connector = ClientConnector::new(config(name), (Ipv4Addr::LOCALHOST, 0).into())
-        .with_static_channel(DrdynvcClient::new().with_dynamic_channel(gfx).with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new()))).with_dynamic_channel(Microphone(false)).with_dynamic_channel(Key(name.into())))
+        .with_static_channel(channels.with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new()))).with_dynamic_channel(Microphone(false)).with_dynamic_channel(Key(name.into())))
         .with_static_channel(channel)
         .with_static_channel(sound)
         .with_static_channel(drive);
@@ -843,6 +847,10 @@ async fn two_people_change_ten_times() -> Result<()> {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let _ = nobody.keys.send(FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x01));
         assert!(nobody.client.await.unwrap().is_err());
+        // One that can't show that page doesn't stay.
+        let blind = Someone::comes(BLIND, address);
+        let end = tokio::time::timeout(Duration::from_secs(8), blind.client).await.expect("it stays").unwrap();
+        assert!(end.unwrap_err().to_string().contains("session ended"));
         assert!(mac.lock().unwrap().open().is_empty());
     };
     let work = tokio::time::timeout(Duration::from_secs(50), work);

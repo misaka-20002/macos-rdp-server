@@ -69,9 +69,10 @@ enum Heard {
     Service(u64, UnboundedSender<ToService>),
     Agent(u64, u32, UnboundedSender<ToAgent>),
     ServiceSays(u64, FromService),
+    /// Who a client is, for the service that asked.
+    Knows(u64, u32, Result<Person, String>),
     AgentSays(u64, FromAgent),
     Gone(u64),
-    Turns(Event),
     Card(Result<Box<dyn Card + Send>>, u64),
     /// Someone wants a check.
     Check(UnboundedSender<ToSettings>),
@@ -142,7 +143,7 @@ impl<M: Mac> Manager<M> {
             }
             Heard::ServiceSays(link, message) => {
                 if self.service.as_ref().is_some_and(|(now, _)| *now == link) {
-                    self.service_says(message);
+                    self.service_says(link, message);
                 }
             }
             Heard::AgentSays(link, message) => {
@@ -165,7 +166,12 @@ impl<M: Mac> Manager<M> {
                     self.happens(Event::ServiceGone);
                 }
             }
-            Heard::Turns(event) => self.happens(event),
+            // Another connection service counts its clients from the beginning.
+            Heard::Knows(link, client, person) => {
+                if self.service.as_ref().is_some_and(|(now, _)| *now == link) {
+                    self.happens(Event::Knows { client, person });
+                }
+            }
             Heard::Check(to) => self.check(to),
             Heard::Looked(ask, accounts, system) => {
                 if let Some(check) = self.checks.iter_mut().find(|check| check.ask == ask) {
@@ -226,7 +232,7 @@ impl<M: Mac> Manager<M> {
         }
     }
 
-    fn service_says(&mut self, message: FromService) {
+    fn service_says(&mut self, link: u64, message: FromService) {
         match message {
             FromService::CantStart { reason } => {
                 warn!(reason, "the connection service can't start");
@@ -249,7 +255,7 @@ impl<M: Mac> Manager<M> {
                     warn!(client, error = format!("{error:#}"), "logged on, but may not have a session");
                 }
                 let user = format!("{}@{realm}", name.join("/"));
-                let _ = heard.send(Heard::Turns(Event::Knows { client, person: person.map_err(|_| user) }));
+                let _ = heard.send(Heard::Knows(link, client, person.map_err(|_| user)));
             });
         }
         self.happens(Event::Service(message));

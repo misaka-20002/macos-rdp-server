@@ -108,7 +108,8 @@ impl Accounts for ThisMac {
 
     fn may_log_on(&self, account: &str) -> Result<bool> {
         let (uid, _) = crate::local_socket::account(account)?.context("there is no such account")?;
-        let authority = dscl(&["-read", &format!("/Users/{account}"), "AuthenticationAuthority"])?;
+        // As getpwnam above, also in the directory of a network. Without an answer nobody logs on.
+        let authority = dscl_in("/Search", &["-read", &format!("/Users/{account}"), "AuthenticationAuthority"])?;
         Ok(!turned_off(&authority) && (macos::is_member(uid, "admin")? || macos::is_member(uid, GROUP)?))
     }
 }
@@ -122,7 +123,12 @@ pub fn is_administrator(uid: u32) -> bool {
 
 #[cfg(target_os = "macos")]
 pub fn dscl(arguments: &[&str]) -> Result<String> {
-    let output = std::process::Command::new("/usr/bin/dscl").arg(".").args(arguments).output().context("running dscl")?;
+    dscl_in(".", arguments)
+}
+
+#[cfg(target_os = "macos")]
+fn dscl_in(directory: &str, arguments: &[&str]) -> Result<String> {
+    let output = std::process::Command::new("/usr/bin/dscl").arg(directory).args(arguments).output().context("running dscl")?;
     if !output.status.success() {
         bail!("dscl {}: {}", arguments[0], output.status);
     }

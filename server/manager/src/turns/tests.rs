@@ -266,7 +266,12 @@ impl Mac {
 
     fn comes(&mut self, client: u32, uid: u32) {
         self.clients.insert(client, (uid, Shows::Nothing));
+        self.logs_on(client);
         self.says(Event::Knows { client, person: Ok(person(uid)) });
+    }
+
+    fn logs_on(&mut self, client: u32) {
+        self.says(Event::Service(FromService::Came { client, name: vec![], realm: String::new() }));
     }
 
     fn leaves(&mut self, client: u32) {
@@ -480,6 +485,35 @@ fn the_card_stays_while_the_pin_is_typed() {
     }
 }
 
+/// Who a client is takes a moment to find out.
+#[test]
+fn a_client_that_left_early_does_not_come_back() {
+    let mut mac = Mac::new();
+    mac.logs_on(1);
+    mac.says(Event::Service(FromService::Left { client: 1 }));
+    mac.logs_on(2);
+    mac.says(Event::ServiceGone);
+    mac.log.clear();
+    for client in [1, 2] {
+        mac.says(Event::Knows { client, person: Ok(person(ANN)) });
+    }
+    mac.runs(20.0);
+    assert_eq!(mac.log, []);
+    assert_eq!(mac.screen, None);
+}
+
+#[test]
+fn the_card_goes_when_somebody_logs_in_at_the_mac() {
+    let mut mac = Mac::new();
+    mac.comes(1, BOB);
+    mac.runs(1.0);
+    assert_eq!(mac.card, Some(BOB));
+    mac.happens(Later::LogIn(ANN));
+    mac.runs(3.0);
+    assert_eq!((mac.screen, mac.card), (Some(ANN), None));
+    assert_eq!(mac.page(1), Page::InUse { name: "Ann".into(), declined: false });
+}
+
 #[test]
 fn a_card_that_is_refused_twice_leaves_the_password() {
     let mut mac = Mac::new();
@@ -612,6 +646,7 @@ fn logging_out_ends_the_connection() {
 fn without_the_right_there_is_one_page() {
     let mut mac = Mac::new();
     mac.clients.insert(1, (0, Shows::Nothing));
+    mac.logs_on(1);
     mac.says(Event::Knows { client: 1, person: Err("eve@EXAMPLE.COM".to_owned()) });
     mac.chooses(1, Choice::Open);
     mac.runs(5.0);

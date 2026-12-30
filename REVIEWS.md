@@ -17,3 +17,22 @@ issues. Each was checked against the code, and all of them were there.
 | 8 | Nothing told Edge which program its passkey extension runs | No longer applies: the extension was removed, because the virtual security key serves Edge too |
 | 9 | The start scripts ignored `APP_DIR` and `BUNDLE_ID` | Fixed: they use the app that they are in |
 | 10 | A restart also stopped the browser's helper and plug-in installations | Fixed: only the server is stopped |
+
+## 2026-12-30: cloud review of the main service
+
+Covers the security code of `server/` and what it shares with `macrdp-kerberos`, as far as it was new, up to `96f4e5d`.
+Not covered: clipboard, drives, printers, the capture and the check. It reported 10 issues. Each was checked against the
+code, and all of them were there.
+
+| # | Issue | Result |
+|---|---|---|
+| 1 | A client that left while its account was looked up came back without a connection, and its desktop could be unlocked at the Mac | Fixed: only clients that still wait are let in, and only for the connection service that asked. Test added |
+| 2 | The login card stayed in the reader when somebody else logged in at the Mac | Fixed. Test added |
+| 3 | A person without processes counted as logged in | Fixed: "none" and "can't tell" are told apart |
+| 4 | A client that can't show pictures kept its place and couldn't be sent away | Fixed: it has to leave after 20 seconds, or when the manager says so. Test added |
+| 5 | An update by an administrator without a local account left the service off | Fixed: the home folder is looked up before the service stops, and may be missing |
+| 6 | The certificate ended after a year | Fixed: it lasts two years and is renewed, with the same key, at a start in its last 120 days. Test added |
+| 7 | Accounts of a network directory were always refused | Fixed as far as the rights go. Not tried with such an account |
+| 8 | Private files were cut off after 64 KiB | Fixed: up to 1 MiB, and an error beyond. Test added |
+| 9 | The check failed on Macs with many accounts | Fixed: answers can have 1 MiB |
+| 10 | An account made after the installation had no log of its agent | Fixed: "add" makes it, and others log in their own `~/Library/Logs/macrdp-agent.log` |

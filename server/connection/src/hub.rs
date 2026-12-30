@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
+use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode, RdpSpecificCode};
 use ironrdp_server::{ErrorInfoDisconnectHandle, KeyboardEvent, MouseEvent};
 use link::control::{self, Choice, FromService, Page, Reason, ToService};
 use link::{FromAgent, Keyboard};
@@ -22,6 +22,9 @@ use crate::stage::{Shows, Stage};
 
 /// How long the login card may take before the client sees what happens. mstsc gives up after 30 seconds.
 const WAITS: Duration = Duration::from_secs(15);
+
+/// How long a client may take until it can show pictures. Without H.264 it never can.
+const GRAPHICS_TIME: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 20 });
 
 /// The Kerberos name of a client, and its realm, once it has logged on.
 pub type Who = Arc<Mutex<Option<(Vec<String>, String)>>>;
@@ -71,12 +74,26 @@ struct Client {
     /// While its desktop is made ready.
     waits: Option<(Instant, oneshot::Sender<()>)>,
     view: Option<View>,
+    /// Since when it can be told to leave. Before that, the server would forget it.
+    in_session: Option<Instant>,
+    /// It was told.
+    ended: bool,
     end: ErrorInfoDisconnectHandle,
     keyboard: Keyboard,
     fingers: u16,
     devices: Rc<RefCell<Devices>>,
     /// Once it can show pictures, and until it is told to leave.
     stage: Option<Stage<Graphics>>,
+}
+
+impl Client {
+    fn leave(&mut self, why: ErrorInfo) {
+        if let Some(mut stage) = self.stage.take() {
+            stage.leave_desktop();
+        }
+        self.ended = true;
+        let _ = self.end.disconnect(why);
+    }
 }
 
 pub struct Hub {
@@ -125,6 +142,11 @@ impl Hub {
         for (id, client) in &mut self.clients {
             if client.waits.take_if(|(since, _)| since.elapsed() > WAITS).is_some() {
                 info!(client = *id, "the desktop takes long: the client sees a page");
+            }
+            let blind = client.stage.is_none() && !client.ended;
+            if blind && client.in_session.is_some_and(|since| since.elapsed() > GRAPHICS_TIME) {
+                warn!(client = *id, "the client can't show pictures, and has to leave");
+                client.leave(ErrorInfo::RdpSpecificCode(RdpSpecificCode::GraphicsSubsystemFailed));
             }
             let late = client.stage.as_mut().and_then(Stage::tick);
             if let (Some(permit), Some(manager)) = (late, &self.manager) {
@@ -226,18 +248,18 @@ impl Hub {
 
     /// Shows the client what it should see. One that can't show anything yet comes back to this when it can.
     fn shows(&mut self, id: u32) {
-        let Some(client) = self.clients.get_mut(&id) else { return };
+        let Some(client) = self.clients.get_mut(&id).filter(|client| !client.ended) else { return };
+        if let (Some(View::End(reason)), Some(_)) = (&client.view, client.in_session) {
+            let why = code(*reason);
+            return client.leave(why);
+        }
         let Some(stage) = &mut client.stage else { return };
         match client.view.clone() {
             _ if self.manager.is_none() => stage.show_page(None),
             None => stage.show_page(Some(Page::Opening)),
             Some(View::Page(page)) => stage.show_page(Some(page)),
             Some(View::Desktop { uid, permit }) => stage.show_desktop(uid, permit, self.agents.get(&uid).cloned()),
-            Some(View::End(reason)) => {
-                stage.leave_desktop();
-                client.stage = None;
-                let _ = client.end.disconnect(code(reason));
-            }
+            Some(View::End(_)) => {}
         }
     }
 
@@ -257,6 +279,8 @@ impl Hub {
                 logged_on: false,
                 waits: None,
                 view: None,
+                in_session: None,
+                ended: false,
                 end,
                 keyboard: Keyboard::default(),
                 fingers: 0,
@@ -275,8 +299,11 @@ impl Hub {
             }
             FromClient::Keyboard(keyboard) => {
                 client.keyboard = keyboard;
+                client.in_session.get_or_insert_with(Instant::now);
+                self.shows(id);
                 None
             }
+            FromClient::Ready(_) if client.ended => None,
             FromClient::Ready(graphics) => {
                 let (size, shows) = (graphics.client_size(), self.shows.clone());
                 let stage = Stage::new(graphics, size, client.keyboard, client.fingers, Rc::clone(&client.devices), shows);

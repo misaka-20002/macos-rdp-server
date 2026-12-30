@@ -32,6 +32,12 @@ GROUP=macrdp_remote_users
 
 root() { [ "$(id -u)" = 0 ] || { echo "run this with sudo" >&2; exit 1; }; }
 
+# The log of the agent of user $1, which can't make files there.
+agent_log() {
+    touch "$LOGS/agent-$1.log"
+    chown "$1" "$LOGS/agent-$1.log"
+}
+
 # The user IDs of the people of this Mac.
 people() { dscl . -list /Users UniqueID | awk '$2 >= 500 { print $2 }'; }
 
@@ -160,6 +166,11 @@ on() {
     chmod 755 "$D/new/service.sh"
     ours "$D/new"
 
+    # The keyboard and the mouse as in the installed server of the person who runs this, if that can be found. A long
+    # name is on a line of its own.
+    settings="$({ dscl /Search -read "/Users/$keys_of" NFSHomeDirectory 2> /dev/null || true; } |
+        sed -n 's/^NFSHomeDirectory: *//; s/^ //; /^\//p' | head -1)/Library/Application Support/macOS RDP Server/arguments"
+
     stop
     uid="$(account)"
     dscl . -read "/Groups/$GROUP" > /dev/null 2>&1 || dseditgroup -o create -r "Remote Desktop Users" "$GROUP"
@@ -185,10 +196,7 @@ on() {
     mkdir -p "$LOGS"
     chown root:wheel "$LOGS"
     chmod 755 "$LOGS"
-    for person in 0 $(people); do
-        touch "$LOGS/agent-$person.log"
-        chown "$person" "$LOGS/agent-$person.log"
-    done
+    for person in 0 $(people); do agent_log "$person"; done
     # launchd opens it as the job's account, which can't make files there.
     touch "$LOGS/connection.log"
     chown "$uid" "$LOGS/connection.log"
@@ -204,8 +212,6 @@ on() {
     plutil -insert UserName -string "$ACCOUNT" "$file"
     plutil -insert StandardErrorPath -string "$LOGS/connection.log" "$file"
 
-    # The keyboard and the mouse as in the installed server of the person who runs this.
-    settings="$(dscl . -read "/Users/$keys_of" NFSHomeDirectory | awk '{ print $2 }')/Library/Application Support/macOS RDP Server/arguments"
     for option in map-ctrl-to-cmd windows-shortcuts unminimize-on-switch alt-tab-switch alt-backtick-switch \
         alt-space-spotlight alt-q-quit reverse-scroll; do
         ! grep -qxe "--$option" "$settings" 2> /dev/null || keys+=("--$option")
@@ -240,6 +246,7 @@ add() {
         mv -f "$D/users.new" "$D/users"
     fi
     dseditgroup -o edit -a "$account" -t user "$GROUP"
+    ! [ -d "$LOGS" ] || agent_log "$(id -u "$account")"
 }
 
 pair() {

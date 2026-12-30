@@ -230,13 +230,19 @@ mod for_macrdp {
 }
 
 /// Launchd can't give each person's agent a log of its own. It is made at the installation, in the folder MACRDP_LOGS.
+/// An account that is newer has it in its own logs.
 fn log_to_file() {
     use std::os::fd::AsRawFd as _;
 
     let Some(folder) = std::env::var_os("MACRDP_LOGS") else { return };
     // SAFETY: it can't fail.
     let name = format!("agent-{}.log", unsafe { libc::geteuid() });
-    if let Ok(file) = std::fs::OpenOptions::new().append(true).open(Path::new(&folder).join(name)) {
+    let own = || {
+        let folder = PathBuf::from(std::env::var_os("HOME")?).join("Library/Logs");
+        std::fs::OpenOptions::new().append(true).create(true).open(folder.join("macrdp-agent.log")).ok()
+    };
+    let file = std::fs::OpenOptions::new().append(true).open(Path::new(&folder).join(name)).ok().or_else(own);
+    if let Some(file) = file {
         // SAFETY: both are open.
         unsafe { libc::dup2(file.as_raw_fd(), libc::STDERR_FILENO) };
     }

@@ -69,11 +69,16 @@ pub fn has_desktop(uid: u32) -> bool {
     /// From sys/proc_info.h: the processes of an effective user ID.
     const PROC_UID_ONLY: u32 = 4;
     let mut pids = vec![0 as libc::pid_t; 4096];
-    // SAFETY: writes at most the given number of bytes.
+    // It returns 0 for an error and for no processes alike.
+    // SAFETY: writes at most the given number of bytes, and `errno` belongs to this thread.
     let bytes = unsafe {
+        *libc::__error() = 0;
         libc::proc_listpids(PROC_UID_ONLY, uid, pids.as_mut_ptr().cast(), std::mem::size_of_val(&pids[..]) as i32)
     };
-    let Ok(bytes @ 1..) = usize::try_from(bytes) else { return true };
+    let bytes = match usize::try_from(bytes) {
+        Ok(bytes @ 1..) => bytes,
+        _ => return std::io::Error::last_os_error().raw_os_error() != Some(0),
+    };
     pids.truncate(bytes / size_of::<libc::pid_t>());
     pids.iter().any(|pid| {
         let mut name = [0u8; 64];

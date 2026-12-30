@@ -22,7 +22,8 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 /// Both sides have to have the same.
 pub const VERSION: u32 = 8;
 
-const MAX_VALUE: usize = 64 * 1024;
+/// A check of a Mac with many accounts has a long answer.
+const MAX_VALUE: usize = 1024 * 1024;
 /// A copied picture of a large screen is not compressed.
 pub const MAX_BYTES: usize = 256 * 1024 * 1024;
 
