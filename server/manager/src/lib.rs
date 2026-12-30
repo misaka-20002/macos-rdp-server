@@ -23,10 +23,11 @@ pub const CHECK_TIME: Duration = Duration::from_secs(20);
 
 /// The login card in its reader. Dropping it takes it out.
 pub trait Card {
+    /// A new one each time. What the last one opened is closed.
     fn pin(&self) -> Pin;
     /// Whether macOS has read who it belongs to.
     fn was_read(&self) -> bool;
-    /// Whether macOS gave it the right PIN.
+    /// Whether macOS gave it the PIN that is right now.
     fn was_opened(&self) -> bool;
     /// How many wrong PINs macOS gave it.
     fn refusals(&self) -> u8;
@@ -298,6 +299,12 @@ impl<M: Mac> Manager<M> {
                     let _ = heard.send(Heard::Card(card, number));
                 });
             }
+            Order::CloseCard => {
+                if let Some(card) = &self.card {
+                    info!("the login card stays in, with another PIN");
+                    drop(card.pin());
+                }
+            }
             Order::TakeCardOut => {
                 self.cards += 1;
                 self.card = None;
@@ -330,7 +337,7 @@ impl<M: Mac> Manager<M> {
         if refusals > std::mem::replace(&mut self.refusals, refusals) {
             self.happens(Event::CardRefused);
         }
-        if opened && !std::mem::replace(&mut self.was_opened, true) {
+        if !std::mem::replace(&mut self.was_opened, opened) && opened {
             self.happens(Event::CardOpened);
         }
     }

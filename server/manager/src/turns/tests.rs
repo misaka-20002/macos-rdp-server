@@ -221,6 +221,7 @@ impl Mac {
                 self.after(1000, Later::Says(Event::CardOpened));
                 self.after(1500, Later::Prompt(None));
             }
+            Order::CloseCard => assert!(!self.typing && self.card.is_some(), "the PIN is still needed"),
             Order::TakeCardOut => {
                 assert!(!self.typing, "macOS takes the PIN for a password");
                 assert!(self.card.take().is_some(), "no card");
@@ -343,12 +344,12 @@ fn a_ticket_opens_the_own_desktop() {
     assert_eq!(mac.page(1), Page::Opening);
     mac.runs(8.0);
     assert_eq!(mac.desktop(1), Some(ANN));
-    // The card goes out by itself.
+    // The card of an administrator stays in, and goes with the client.
     mac.runs(6.0);
-    assert_eq!(mac.card, None);
+    assert_eq!((mac.card, mac.log.last()), (Some(ANN), Some(&Order::CloseCard)));
     mac.leaves(1);
     mac.runs(1.0);
-    assert!(mac.locked[&ANN] && mac.screen == Some(ANN));
+    assert!(mac.locked[&ANN] && mac.screen == Some(ANN) && mac.card.is_none());
     // Back at the same desktop, unlocked by the card.
     mac.comes(2, ANN);
     mac.runs(8.0);
@@ -748,13 +749,44 @@ fn asked() -> Mac {
 fn a_yes_answers_macos_with_the_card() {
     let mut mac = asked();
     mac.runs(5.0);
-    assert_eq!(mac.card, None, "nobody said yes yet");
+    assert!(!mac.log.iter().any(|order| matches!(order, Order::Confirm { .. })), "nobody said yes yet");
+    mac.log.clear();
     mac.chooses(1, Choice::Allow(7));
-    assert_eq!((mac.page(1), mac.card), (Page::Confirming { prompt: 7 }, Some(ANN)));
-    mac.runs(6.0);
+    assert_eq!(mac.page(1), Page::Confirming { prompt: 7 });
+    mac.runs(2.0);
     assert_eq!((mac.desktop(1), mac.prompt), (Some(ANN), None));
     mac.runs(2.0);
+    assert!(mac.log.contains(&Order::CloseCard) && !mac.log.contains(&Order::TakeCardOut));
+    // The next one goes the same way.
+    mac.happens(Later::Prompt(Some(8)));
+    mac.chooses(1, Choice::Allow(8));
+    mac.runs(2.0);
+    assert_eq!((mac.prompt, mac.card), (None, Some(ANN)));
+}
+
+#[test]
+fn the_card_is_out_while_the_desktop_is_locked() {
+    let mut mac = Mac::new();
+    mac.comes(1, ANN);
+    mac.runs(15.0);
+    mac.happens(Later::Locked(ANN, true));
+    mac.runs(0.2);
     assert_eq!(mac.card, None);
+    mac.happens(Later::Locked(ANN, false));
+    mac.runs(0.2);
+    assert_eq!(mac.card, Some(ANN));
+}
+
+#[test]
+fn a_pin_that_the_person_typed_takes_the_card_out_for_a_while() {
+    let mut mac = Mac::new();
+    mac.comes(1, ANN);
+    mac.runs(15.0);
+    mac.says(Event::CardRefused);
+    mac.runs(50.0);
+    assert_eq!(mac.card, None);
+    mac.runs(15.0);
+    assert_eq!(mac.card, Some(ANN));
 }
 
 #[test]
@@ -762,7 +794,7 @@ fn a_no_cancels_the_prompt() {
     let mut mac = asked();
     mac.chooses(1, Choice::Deny(7));
     mac.runs(1.0);
-    assert_eq!((mac.desktop(1), mac.prompt, mac.card), (Some(ANN), None, None));
+    assert_eq!((mac.desktop(1), mac.prompt, mac.card), (Some(ANN), None, Some(ANN)));
 }
 
 #[test]
@@ -771,22 +803,29 @@ fn a_yes_is_only_for_the_prompt_that_was_read() {
     mac.happens(Later::Prompt(Some(8)));
     mac.chooses(1, Choice::Allow(7));
     mac.runs(5.0);
-    assert_eq!((mac.page(1), mac.card), (Page::Confirm { prompt: 8, what: "Prompt 8".into() }, None));
+    assert_eq!(mac.page(1), Page::Confirm { prompt: 8, what: "Prompt 8".into() });
     // Another client has no say.
     mac.comes(2, BOB);
     mac.chooses(2, Choice::Allow(8));
     mac.runs(1.0);
-    assert_eq!(mac.card, None);
+    assert!(!mac.log.iter().any(|order| matches!(order, Order::Confirm { .. })));
 }
 
 #[test]
 fn a_prompt_that_changes_after_the_yes_gets_no_pin() {
-    let mut mac = asked();
+    let mut mac = Mac::new();
+    mac.comes(1, ANN);
+    mac.runs(15.0);
+    // The card was just out.
+    mac.happens(Later::Locked(ANN, true));
+    mac.runs(1.0);
+    mac.happens(Later::Locked(ANN, false));
+    mac.happens(Later::Prompt(Some(7)));
     mac.chooses(1, Choice::Allow(7));
     mac.runs(1.0);
     mac.happens(Later::Prompt(Some(8)));
     mac.runs(5.0);
-    assert_eq!((mac.page(1), mac.card), (Page::Confirm { prompt: 8, what: "Prompt 8".into() }, None));
+    assert_eq!(mac.page(1), Page::Confirm { prompt: 8, what: "Prompt 8".into() });
     assert!(!mac.log.iter().any(|order| matches!(order, Order::Confirm { .. })));
 }
 
@@ -794,10 +833,12 @@ fn a_prompt_that_changes_after_the_yes_gets_no_pin() {
 fn what_the_card_can_t_answer_is_left_on_the_desktop() {
     for refused in [true, false] {
         let mut mac = asked();
-        if refused {
-            mac.refuses = 1;
-        } else {
-            mac.known.borrow_mut().cards.clear();
+        mac.refuses = u32::from(refused);
+        if !refused {
+            // The card is on its way in again.
+            mac.happens(Later::Locked(ANN, true));
+            mac.runs(1.0);
+            mac.happens(Later::Locked(ANN, false));
         }
         mac.chooses(1, Choice::Allow(7));
         if !refused {

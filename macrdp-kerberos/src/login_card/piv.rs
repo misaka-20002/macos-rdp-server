@@ -201,7 +201,7 @@ pub struct Card {
     verified: bool,
     /// The certificate for logging in was read since the card was made.
     pub was_read: bool,
-    /// The right PIN was given since then.
+    /// The right PIN was given, and is still the right one.
     pub was_opened: bool,
     selected: bool,
     /// The parts of a chained command that have come.
@@ -210,17 +210,21 @@ pub struct Card {
     rest: Vec<u8>,
 }
 
+fn padded(pin: &str) -> Result<Zeroizing<[u8; 8]>> {
+    ensure!((6..=8).contains(&pin.len()) && pin.bytes().all(|b| b.is_ascii_digit()), "not a PIN");
+    let mut padded = Zeroizing::new([0xFF; 8]);
+    padded[..pin.len()].copy_from_slice(pin.as_bytes());
+    Ok(padded)
+}
+
 impl Card {
     /// `name` is what macOS shows for the card. The PIN has six to eight digits.
     pub fn new(secrets: Secrets, name: &str, pin: &str) -> Result<Self> {
-        ensure!((6..=8).contains(&pin.len()) && pin.bytes().all(|b| b.is_ascii_digit()), "not a PIN");
-        let mut padded = Zeroizing::new([0xFF; 8]);
-        padded[..pin.len()].copy_from_slice(pin.as_bytes());
         Ok(Self {
             login_certificate: certificate(&secrets.login, name, &secrets.id, true)?,
             keychain_certificate: certificate(&secrets.keychain, name, &secrets.id, false)?,
             secrets,
-            pin: padded,
+            pin: padded(pin)?,
             tries: TRIES,
             verified: false,
             was_read: false,
@@ -229,6 +233,13 @@ impl Card {
             chained: Zeroizing::default(),
             rest: Vec::new(),
         })
+    }
+
+    /// Another PIN counts from now on, and what the last one opened is closed.
+    pub fn change_pin(&mut self, pin: &str) -> Result<()> {
+        self.pin = padded(pin)?;
+        (self.tries, self.verified, self.was_opened) = (TRIES, false, false);
+        Ok(())
     }
 
     /// How many wrong PINs there were since the last right one.
@@ -455,6 +466,12 @@ mod tests {
         let (0x82, signature, []) = read_tlv(inner).unwrap() else { panic!("{answer:x?}") };
         let signature = Signature::from_der(signature).unwrap();
         p256::ecdsa::VerifyingKey::from(&public).verify_prehash(&[5; 32], &signature).unwrap();
+        // Another PIN closes the card without taking it out.
+        card.change_pin("87654321").unwrap();
+        assert!(!card.was_opened);
+        assert_eq!(card.command(&sign), [0x69, 0x82]);
+        assert_eq!(card.command(PIN), [0x63, 0xC2]);
+        assert_eq!(card.command(b"\x00\x20\x00\x80\x0887654321"), [0x90, 0]);
         card.reset();
         card.command(b"\x00\xA4\x04\x00\x05\xA0\x00\x00\x03\x08\x00");
         assert_eq!(card.command(&sign), [0x69, 0x82]);

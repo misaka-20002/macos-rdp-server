@@ -54,8 +54,10 @@ const PIN_TRIES: u8 = 2;
 
 /// How long the agent may take to type the PIN into a prompt, which first has to ask for it.
 const CONFIRM_TIME: Duration = Duration::from_secs(12);
-/// How long the card stays after a prompt was answered.
+/// How long the card stays open after a prompt was answered.
 const CONFIRMED_TIME: Duration = Duration::from_secs(1);
+/// How long the card stays out for a person who wants to type a password, which macOS doesn't ask for while it is in.
+const REST_TIME: Duration = Duration::from_secs(60);
 /// More of what a prompt says doesn't fit on the page. Chinese characters count twice.
 const WHAT_LENGTH: usize = 200;
 
@@ -105,6 +107,8 @@ pub enum Order {
     TypePin { uid: u32 },
     /// The same, into this prompt.
     Confirm { uid: u32, prompt: u32 },
+    /// It stays in, but what its PIN opened is closed, and that PIN isn't good any more.
+    CloseCard,
     TakeCardOut,
     StartAgent { uid: u32 },
     /// For a login that never got to its desktop, which macOS can't lock.
@@ -159,6 +163,8 @@ enum Confirm {
     Inserting,
     Read,
     Typed,
+    /// It was a no.
+    Denied,
     /// It is on the desktop, for the person.
     Left,
 }
@@ -222,6 +228,8 @@ enum State {
         opened: bool,
         /// The screen shows something else.
         away: Option<Instant>,
+        /// The card stays in while the desktop is open: macOS asks for its PIN only in a prompt that finds it there.
+        keeps_card: bool,
         confirming: Option<Confirming>,
     },
     Closing {
@@ -255,9 +263,13 @@ pub struct Turns<F> {
     asking: Option<Asking>,
     /// A login that nobody waits for any more may open a desktop until then: that of this user, or of anyone.
     stray: Option<(Option<u32>, Instant)>,
-    /// The card is in the reader, until then if the time is known.
-    card_in: bool,
+    /// Whose card is in the reader.
+    card_in: Option<u32>,
+    card_read: bool,
+    /// Then it goes out, or is closed if it stays.
     card_out: Option<Instant>,
+    /// Until then no card stays in.
+    card_rests: Option<Instant>,
     /// A PIN is being typed until then.
     typing: Option<Instant>,
     last_number: u32,
@@ -276,8 +288,10 @@ impl<F: Facts> Turns<F> {
             state: State::Free,
             asking: None,
             stray: None,
-            card_in: false,
+            card_in: None,
+            card_read: false,
             card_out: None,
+            card_rests: None,
             typing: None,
             last_number: 0,
             orders: Vec::new(),
@@ -309,6 +323,7 @@ impl<F: Facts> Turns<F> {
                 }
             }
             Event::CardRead => {
+                self.card_read = true;
                 self.card(|card| (card == Card::Inserting).then_some(Card::Read));
                 self.confirm_goes(Confirm::Inserting, Confirm::Read);
             }
@@ -319,10 +334,19 @@ impl<F: Facts> Turns<F> {
             Event::CardRefused => {
                 self.typing = None;
                 self.card_refused();
+                let confirming = match &self.state {
+                    State::InUse { confirming, .. } => confirming.as_ref().map(|confirming| confirming.at),
+                    _ => None,
+                };
+                if confirming != Some(Confirm::Typed) {
+                    // The person typed it, who doesn't know the PIN.
+                    self.rest_card();
+                }
                 self.confirm_goes(Confirm::Typed, Confirm::Left);
             }
             Event::CardFailed => {
                 self.card(|_| Some(Card::Done));
+                self.rest_card();
                 self.confirm_goes(Confirm::Inserting, Confirm::Left);
             }
             Event::Tick => {}
@@ -524,9 +548,12 @@ impl<F: Facts> Turns<F> {
         let at = confirming.at;
         match choice {
             Choice::Allow(_) => self.confirm_goes(Confirm::Asked, Confirm::Allowed),
-            Choice::Myself(_) => self.confirm_goes(at, Confirm::Left),
-            _ if at == Confirm::Asked => {
+            Choice::Myself(_) => {
+                self.rest_card();
                 self.confirm_goes(at, Confirm::Left);
+            }
+            _ if at == Confirm::Asked => {
+                self.confirm_goes(at, Confirm::Denied);
                 if let Some(uid) = self.uid_of(id) {
                     self.tell(uid, ToAgent::Dismiss { prompt });
                 }
@@ -560,34 +587,63 @@ impl<F: Facts> Turns<F> {
             Confirm::Asked if self.asking.as_ref().is_some_and(|asking| asking.uid == uid) => {
                 self.confirm_goes(at, Confirm::Left);
             }
-            Confirm::Allowed => {
-                self.take_card_out();
-                let State::InUse { client, .. } = self.state else { return };
-                let Some(person) = self.person(client).cloned().filter(|_| !self.card_in) else { return };
-                self.card_in = true;
-                self.orders.push(Order::InsertCard(person));
-                self.confirm_goes(at, Confirm::Inserting);
-            }
+            Confirm::Allowed => match self.card_in {
+                Some(now) if now == uid && self.card_read => self.type_into_prompt(uid, prompt, at),
+                Some(now) if now == uid => self.confirm_goes(at, Confirm::Inserting),
+                Some(_) => self.take_card_out(),
+                None => {
+                    let State::InUse { client, .. } = self.state else { return };
+                    let Some(person) = self.person(client).cloned() else { return };
+                    self.insert_card(person);
+                    self.confirm_goes(at, Confirm::Inserting);
+                }
+            },
             Confirm::Inserting if waited > CARD_TIME => self.confirm_goes(at, Confirm::Left),
-            Confirm::Read if waited >= FIELD_TIME => {
-                self.orders.push(Order::Confirm { uid, prompt });
-                self.typing = Some(self.now + CONFIRM_TIME);
-                self.confirm_goes(at, Confirm::Typed);
-            }
+            Confirm::Read if waited >= FIELD_TIME => self.type_into_prompt(uid, prompt, at),
             Confirm::Typed if waited > CONFIRM_TIME => self.confirm_goes(at, Confirm::Left),
             _ => {}
         }
+    }
+
+    fn type_into_prompt(&mut self, uid: u32, prompt: u32, at: Confirm) {
+        self.orders.push(Order::Confirm { uid, prompt });
+        self.typing = Some(self.now + CONFIRM_TIME);
+        self.confirm_goes(at, Confirm::Typed);
     }
 
     /// Whether the card in the reader still has something to do. A client that leaves doesn't take it along.
     fn needs_card(&self) -> bool {
         match &self.state {
             State::Preparing(_) => true,
-            State::InUse { confirming: Some(confirming), .. } => {
-                matches!(confirming.at, Confirm::Inserting | Confirm::Read | Confirm::Typed)
+            State::InUse { confirming: Some(Confirming { at, .. }), .. }
+                if matches!(at, Confirm::Inserting | Confirm::Read | Confirm::Typed) =>
+            {
+                true
             }
-            _ => false,
+            _ => self.stays().is_some() && self.stays() == self.card_in,
         }
+    }
+
+    /// Whose card stays in the reader now. It isn't there at the lock screen, which would ask for its PIN.
+    fn stays(&self) -> Option<u32> {
+        let State::InUse { client, keeps_card: true, confirming, .. } = &self.state else { return None };
+        if confirming.as_ref().is_some_and(|confirming| confirming.at == Confirm::Left)
+            || self.card_rests.is_some_and(|until| self.now < until)
+        {
+            return None;
+        }
+        self.uid_of(*client).filter(|uid| self.locked(*uid) == Some(false))
+    }
+
+    fn rest_card(&mut self) {
+        if matches!(self.state, State::InUse { .. }) {
+            self.card_rests = Some(self.now + REST_TIME);
+        }
+    }
+
+    fn insert_card(&mut self, person: Person) {
+        (self.card_in, self.card_read) = (Some(person.uid), false);
+        self.orders.push(Order::InsertCard(person));
     }
 
     // Asking.
@@ -726,8 +782,10 @@ impl<F: Facts> Turns<F> {
         self.orders.push(Order::Service(ToService::Desktop { client: id, uid, permit }));
         self.shows_desktop(id);
         info!(client = id, uid, permit, "the desktop is in use");
-        self.state = State::InUse { client: id, permit, since: self.now, opened: false, away: None, confirming: None };
-        if self.card_in {
+        let keeps_card = self.facts.may_confirm(uid);
+        self.state =
+            State::InUse { client: id, permit, since: self.now, opened: false, away: None, keeps_card, confirming: None };
+        if self.card_in.is_some() {
             self.card_out.get_or_insert(self.now + KEYCHAIN_TIME);
         }
     }
@@ -745,8 +803,11 @@ impl<F: Facts> Turns<F> {
 
     /// Does what can be done now.
     fn go_on(&mut self) {
-        if self.card_out.is_some_and(|at| self.now >= at) || self.card_out.is_none() && !self.needs_card() {
-            self.take_card_out();
+        match self.card_out {
+            Some(at) if self.now < at => {}
+            Some(_) if self.stays().is_some() && self.stays() == self.card_in => self.close_card(),
+            None if self.needs_card() => {}
+            _ => self.take_card_out(),
         }
         if let Some(asking) = &self.asking {
             let there = self.occupant(None).is_some_and(|person| person.uid == asking.uid);
@@ -830,6 +891,11 @@ impl<F: Facts> Turns<F> {
             return true;
         }
         self.step_confirm(uid);
+        if self.card_in.is_none() && self.stays() == Some(uid) {
+            if let Some(person) = self.person(client).cloned() {
+                self.insert_card(person);
+            }
+        }
         // Somebody wants the Mac, and nobody has to be asked.
         let waits = |other: &&Client| other.id != client && other.person.is_ok() && other.wants == Wants::Desktop;
         if !self.clients.iter().any(|other| waits(&other)) {
@@ -1033,12 +1099,11 @@ impl<F: Facts> Turns<F> {
         let next = match card {
             Card::Untried if self.facts.has_card(person.uid) => {
                 self.take_card_out();
-                if self.card_in {
+                if self.card_in.is_some() {
                     // It has to stay a moment for the client before.
                     return true;
                 }
-                self.card_in = true;
-                self.orders.push(Order::InsertCard(person.clone()));
+                self.insert_card(person.clone());
                 Card::Inserting
             }
             Card::Untried => Card::Done,
@@ -1130,7 +1195,7 @@ impl<F: Facts> Turns<F> {
                 let Confirming { prompt, at, .. } = confirming.as_ref()?;
                 match at {
                     Confirm::Asked => Page::Confirm { prompt: prompt.number, what: prompt.what.clone() },
-                    Confirm::Left => return None,
+                    Confirm::Denied | Confirm::Left => return None,
                     _ => Page::Confirming { prompt: prompt.number },
                 }
             }
@@ -1205,13 +1270,20 @@ impl<F: Facts> Turns<F> {
         self.orders.push(Order::Service(ToService::End { client, reason }));
     }
 
+    fn close_card(&mut self) {
+        self.card_out = self.typing.filter(|until| self.now < *until);
+        if self.card_out.is_none() {
+            self.orders.push(Order::CloseCard);
+        }
+    }
+
     fn take_card_out(&mut self) {
-        if let (true, Some(until)) = (self.card_in, self.typing.filter(|until| self.now < *until)) {
+        if let (Some(_), Some(until)) = (self.card_in, self.typing.filter(|until| self.now < *until)) {
             self.card_out = Some(until);
             return;
         }
         self.card_out = None;
-        if std::mem::take(&mut self.card_in) {
+        if self.card_in.take().is_some() {
             self.orders.push(Order::TakeCardOut);
         }
     }
