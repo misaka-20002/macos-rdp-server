@@ -1,7 +1,11 @@
 #!/bin/bash
 # Installs the main service on this Mac, and changes who may use it. For the setup window, and for the Terminal:
-#   sudo service.sh on --from <folder> [--keytab file] [--names a,b] [--kdc host] [--port 3393]
+#   sudo service.sh on --from <folder> [--keytab file] [--computer file] [--names a,b] [--kdc host] [--port 3393]
 #                                      installs or updates; what isn't given stays as it was
+#   sudo service.sh join <file>        makes a computer account of the domain this Mac's, and disconnects nobody. The
+#                                      file, which "--computer" takes too, has what the administrator chose, as JSON:
+#                                      name (mac.example.com), realm, account (without the $) and one-time password.
+#                                      Beside a keytab, the account is used as soon as the name is its in the domain
 #   sudo service.sh add <Mac account> [user@REALM]    may log on from now on, as that domain user
 #   sudo service.sh allow <Mac account>               the same without naming the domain user
 #   sudo service.sh pair <Mac account>                makes its login card, so that nobody types the Mac's password
@@ -13,7 +17,7 @@
 #   sudo service.sh off                               removes all of it but the logs
 # "on" installs, for everyone on this Mac:
 #   - the hidden account _macrdp, which runs the connection service and can do nothing else;
-#   - a copy of the keytab, which only that account (and root) can read;
+#   - a copy of the keytab, or the password of the computer account, which only that account (and root) can read;
 #   - the manager, which runs as root, and an agent in each login session and at the login window.
 # The first time, the keytab and the list of users can come from the front door of macrdp-kerberos.
 set -euo pipefail
@@ -129,9 +133,35 @@ ours() {
     echo "$team" > "$D/team"
 }
 
+# The connection service $1 checks the computer account in the file $2 with the domain, and takes it over.
+join_with() {
+    local uid what
+    [ -f "$2" ] || { echo "no such file: $2" >&2; exit 1; }
+    uid="$(account)"
+    [ -d "$D/private" ] || mkdir -m 700 "$D/private"
+    chown "$uid:$uid" "$D/private"
+    install -m 400 -o "$uid" -g "$uid" "$2" "$D/private/from"
+    # Not as root: it speaks with the network.
+    if ! (cd / && sudo -u "$ACCOUNT" "$1" join --from "$D/private/from" --computer "$D/private/computer" ${3:+--kdc "$3"}); then
+        rm -f "$D/private/from"
+        exit 1
+    fi
+    # For the settings window. The password isn't in it.
+    for what in name realm account; do echo "$what=$(plutil -extract "$what" raw "$D/private/from")"; done > "$D/computer"
+    chmod 644 "$D/computer"
+    rm -f "$D/private/from"
+}
+
+join() {
+    root
+    [ $# -eq 1 ] || usage
+    [ -x "$D/connection" ] || { echo "the main service isn't installed" >&2; exit 1; }
+    join_with "$D/connection" "$1" "$(sed -n 's/^kdc=//p' "$D/settings")"
+}
+
 on() {
     root
-    local port=3393 names='' kdc='' keytab='' from='' keys_of="${SUDO_USER:-root}" options=() keys=() uid file settings name value app_id
+    local port=3393 names='' kdc='' keytab='' computer='' from='' keys_of="${SUDO_USER:-root}" options=() keys=() uid file settings name value app_id
     # What was chosen before. Only root can write there.
     while IFS='=' read -r name value; do
         case "$name" in port) port="$value" ;; names) names="$value" ;; kdc) kdc="$value" ;; esac
@@ -140,6 +170,7 @@ on() {
         case "$1" in
             --from) from="$2" ;;
             --keytab) keytab="$2" ;;
+            --computer) computer="$2" ;;
             --names) names="$2" ;;
             --kdc) kdc="$2" ;;
             --port) port="$2" ;;
@@ -151,7 +182,9 @@ on() {
     [ $# -eq 0 ] && [ -n "$from" ] || usage
     [[ "$port" =~ ^[0-9]{1,5}$ && "$names$kdc" =~ ^[A-Za-z0-9.,:_/-]*$ ]] || { echo "not a port or a name" >&2; exit 1; }
     [ "$port" != 3389 ] || [ ! -f "$DOOR" ] || { echo "the front door has port 3389: use \"take\"" >&2; exit 1; }
-    if [ -z "$keytab" ] && [ ! -f "$D/keytab" ]; then keytab="$FRONT_DOOR/keytab"; fi
+    if [ -z "$keytab" ] && [ ! -f "$D/keytab" ] && [ -f "$FRONT_DOOR/keytab" ]; then keytab="$FRONT_DOOR/keytab"; fi
+    [ -n "$keytab$computer" ] || [ -f "$D/keytab" ] || [ -f "$D/private/computer" ] ||
+        { echo "neither a keytab nor a computer account" >&2; exit 1; }
     [ -z "$keytab" ] || [ -f "$keytab" ] || { echo "no keytab: $keytab" >&2; exit 1; }
 
     # Everyone may read the programs, and only root may change them. They are checked where nobody else can.
@@ -169,6 +202,8 @@ on() {
     app_id="$(plutil -extract CFBundleIdentifier raw "$D/new/Session Agent.app/Contents/Info.plist")"
     [[ "$app_id" =~ ^[A-Za-z0-9.-]+$ ]] || { echo "not an App ID: $app_id" >&2; exit 1; }
     ours "$D/new" "$app_id"
+    # Before anything stops.
+    [ -z "$computer" ] || join_with "$D/new/connection" "$computer" "$kdc"
 
     # The keyboard and the mouse as in the installed server of the person who runs this, if that can be found. A long
     # name is on a line of its own.
@@ -186,7 +221,10 @@ on() {
     chown "$uid:$uid" "$D/private"
     rm -f "$D/private/keytab"
     [ -z "$keytab" ] || install -m 400 -o "$uid" -g "$uid" "$keytab" "$D/keytab"
-    chown "$uid:$uid" "$D/keytab"
+    if [ -f "$D/keytab" ]; then
+        chown "$uid:$uid" "$D/keytab"
+        options+=(--keytab "$D/keytab")
+    fi
     if [ ! -f "$D/users" ]; then
         file="$FRONT_DOOR/users"
         [ -f "$file" ] || file=/dev/null
@@ -211,7 +249,7 @@ on() {
     plutil -insert StandardErrorPath -string "$LOGS/manager.log" "$file"
 
     file="/Library/LaunchDaemons/$CONNECTION.plist"
-    job "$file" "$CONNECTION" "$D/connection" --listen "0.0.0.0:$port" --keytab "$D/keytab" \
+    job "$file" "$CONNECTION" "$D/connection" --listen "0.0.0.0:$port" --computer "$D/private/computer" \
         --cert-dir "$D/private/cert" --run "$RUN" --agent-identifier "$app_id" ${options[@]+"${options[@]}"}
     plutil -insert UserName -string "$ACCOUNT" "$file"
     plutil -insert StandardErrorPath -string "$LOGS/connection.log" "$file"
@@ -349,13 +387,13 @@ check() {
     "$D/manager" check "$RUN" "$@"
 }
 
-usage() { sed -n '2,14s/^# //p' "$0" >&2; exit 2; }
+usage() { sed -n '2,18s/^# //p' "$0" >&2; exit 2; }
 
 main() {
     local command="${1:-}"
     [ $# -eq 0 ] || shift
     case "$command" in
-        on | off | add | pair | awake | take | back | watch | check) "$command" "$@" ;;
+        on | off | join | add | pair | awake | take | back | watch | check) "$command" "$@" ;;
         allow) add "${1:-}" ;;
         *) usage ;;
     esac

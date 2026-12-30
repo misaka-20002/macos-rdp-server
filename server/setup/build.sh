@@ -7,7 +7,7 @@ cd "$(dirname "$0")"
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
 mkdir -p "$1/Contents/MacOS" "$1/Contents/Resources"
 xcrun swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos14.0" -parse-as-library \
-    App.swift Service.swift SetupView.swift -o "$1/Contents/MacOS/Setup"
+    App.swift Computer.swift Service.swift SetupView.swift -o "$1/Contents/MacOS/Setup"
 cat > "$1/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

@@ -10,7 +10,7 @@ enum Main {
 
     static func main() {
         let arguments = CommandLine.arguments
-        if arguments.count > 2, arguments[1] == "--render" { exit(render(to: arguments[2])) }
+        if arguments.count > 2, arguments[1] == "--render" { exit(render(to: arguments[2], joined: arguments.contains("--joined"))) }
         let app = NSApplication.shared
         app.delegate = delegate
         app.setActivationPolicy(.regular)
@@ -18,7 +18,7 @@ enum Main {
     }
 
     /// Draws the window with sample values into a PNG file, for looking at its layout.
-    static func render(to path: String) -> Int32 {
+    static func render(to path: String, joined: Bool) -> Int32 {
         _ = NSApplication.shared
         let service = Service(sample: [
             Finding(.good, "Waiting for clients on port 3389", more: "Clients can use these names: mac.example.com"),
@@ -26,9 +26,9 @@ enum Main {
             Finding(.good, "ann (ann@EXAMPLE.COM) can connect"),
             Finding(.note, "bob (bob@EXAMPLE.COM) can connect, but has to type the Mac's password each time",
                     more: "A login card for the account does it for them.", fix: ["pair", "bob"]),
-        ])
+        ], joined: joined)
         let host = NSHostingView(rootView: SetupView(service: service))
-        host.frame = NSRect(x: 0, y: 0, width: 560, height: 900)
+        host.frame = NSRect(x: 0, y: 0, width: 560, height: 1500)
         let window = NSWindow(contentRect: host.frame, styleMask: .borderless, backing: .buffered, defer: false)
         window.appearance = NSAppearance(named: .aqua)
         window.contentView = host

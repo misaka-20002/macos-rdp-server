@@ -1,6 +1,10 @@
 //! The Mac's computer account in Active Directory, in place of a service account and its keytab. macOS itself isn't
 //! in the domain. As on Windows, only this side knows the password and changes it regularly.
 //!
+//! There may be a keytab as well. A name belongs to one account of the domain at a time, so the domain is asked again and
+//! again which one that is, and that one is used. Whoever moves the name from one to the other, or back, does it in the
+//! domain only, and nobody is disconnected.
+//!
 //! See ../docs/computer-account-design.zh.md.
 
 use std::fs::{self, File, OpenOptions};
@@ -12,6 +16,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, ensure, Context as _, Result};
 use ironrdp_tokio::reqwest::ReqwestNetworkClient;
+use link::check::Computer;
 use link::read_private_file;
 use picky_krb::crypto::CipherSuite;
 use serde::{Deserialize, Serialize};
@@ -19,10 +24,13 @@ use sspi::builders::ChangePasswordBuilder;
 use sspi::generator::{Generator, GeneratorState, NetworkRequest};
 use sspi::kerberos::ServerProperties;
 use sspi::{
-    AuthIdentity, CredentialsBuffers, ErrorKind, KdcResolution, Kerberos, KerberosConfig, KerberosServerConfig, Sspi,
-    Username,
+    AuthIdentity, BufferType, ClientRequestFlags, CredentialsBuffers, DataRepresentation, ErrorKind, KdcResolution,
+    Kerberos, KerberosConfig, KerberosServerConfig, SecurityBuffer, SecurityStatus, ServerRequestFlags, Sspi,
+    SspiImpl as _, Username,
 };
 use tokio::sync::watch;
+use tracing::instrument::WithSubscriber as _;
+use tracing::subscriber::NoSubscriber;
 use tracing::{info, warn};
 use zeroize::Zeroizing;
 
@@ -38,6 +46,8 @@ const PASSWORD_AGE: u64 = 30 * DAY;
 const OLD_TICKETS: u64 = DAY;
 /// How often to look at the clock: a timer stands still while the Mac sleeps.
 const LOOK: Duration = Duration::from_secs(60);
+/// The same beside a keytab: nobody can log on from when the name changes hands until this is noticed.
+const LOOK_AT_NAME: Duration = Duration::from_secs(15);
 /// For an answer to one message.
 const ANSWER: Duration = Duration::from_secs(20);
 
@@ -67,6 +77,9 @@ struct Account {
     /// None while the password is the one-time one that the administrator typed.
     #[serde(default)]
     changed: Option<u64>,
+    /// The name was this account's when the domain was last asked. Only of interest beside a keytab.
+    #[serde(default)]
+    has_name: bool,
 }
 
 impl Account {
@@ -163,6 +176,8 @@ trait Domain {
     /// Returns the salt of the account's keys.
     async fn log_on(&mut self, account: &Account, password: &Password) -> Result<String, Trouble>;
     async fn change(&mut self, account: &Account, new: &Password) -> Result<(), Trouble>;
+    /// Refused unless clients that ask for the account's name get to the account.
+    async fn has_name(&mut self, account: &Account) -> Result<(), Trouble>;
 }
 
 struct Controllers {
@@ -214,6 +229,51 @@ impl Domain for Controllers {
             Kerberos::new_client_from_config(self.config(account)).map_err(|error| Trouble::of(&error))?;
         let asks = Sspi::change_password(&mut kerberos, change).map_err(|error| Trouble::of(&error))?;
         answer(asks).await
+    }
+
+    /// The account logs on to its own service, user to user, as mstsc does with the account of a person.
+    async fn has_name(&mut self, account: &Account) -> Result<(), Trouble> {
+        let of = |error: sspi::Error| Trouble::of(&error);
+        let properties = properties(account, &account.password, Arc::default()).map_err(Trouble::here)?;
+        let mut mine = properties.user.clone();
+        let mut credentials = mine.clone();
+        let mut client = Kerberos::new_client_from_config(self.config(account)).map_err(of)?;
+        let mut service = Kerberos::new_server_from_config(self.config(account), properties).map_err(of)?;
+        let target = format!("{SERVICE}/{}", account.name);
+        let mut to_client = Vec::new();
+        for _ in 0..6 {
+            let mut input = [SecurityBuffer::new(to_client, BufferType::Token)];
+            let mut output = [SecurityBuffer::new(Vec::new(), BufferType::Token)];
+            let mut step = client
+                .initialize_security_context()
+                .with_credentials_handle(&mut credentials)
+                .with_context_requirements(ClientRequestFlags::MUTUAL_AUTH | ClientRequestFlags::USE_SESSION_KEY)
+                .with_target_data_representation(DataRepresentation::Native)
+                .with_target_name(&target)
+                .with_input(&mut input)
+                .with_output(&mut output);
+            let client_is = answer(client.initialize_security_context_impl(&mut step).map_err(of)?).await?.status;
+            let [token] = output;
+            if token.buffer.is_empty() {
+                return if client_is == SecurityStatus::Ok { Ok(()) } else { break };
+            }
+            let mut input = [token];
+            let mut output = [SecurityBuffer::new(Vec::new(), BufferType::Token)];
+            let step = service
+                .accept_security_context()
+                .with_credentials_handle(&mut mine)
+                .with_context_requirements(ServerRequestFlags::MUTUAL_AUTH | ServerRequestFlags::USE_SESSION_KEY)
+                .with_target_data_representation(DataRepresentation::Native)
+                .with_input(&mut input)
+                .with_output(&mut output);
+            let service_is = answer(service.accept_security_context_impl(step).map_err(of)?).await?.status;
+            let [token] = output;
+            to_client = token.buffer;
+            if client_is == SecurityStatus::Ok && service_is == SecurityStatus::Ok && to_client.is_empty() {
+                return Ok(());
+            }
+        }
+        Err(Trouble::Refused("the logon doesn't end".to_owned()))
     }
 }
 
@@ -313,33 +373,104 @@ async fn keep(
     }
 }
 
+/// Only one of the running service and a join may change the file. None if the other one does.
+fn lock(path: &Path, wait: bool) -> Result<Option<File>> {
+    let file = OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(path.with_extension("lock"))?;
+    if wait {
+        file.lock()?;
+    } else if file.try_lock().is_err() {
+        return Ok(None);
+    }
+    Ok(Some(file))
+}
+
+/// Takes the account over from the administrator: `from` has its names and the one-time password. The running service
+/// finds it at `path` within a minute. Returns whether the Mac's name is the account's already.
+pub async fn join(from: &Path, path: &Path, kdc: Option<&str>) -> Result<bool> {
+    join_with(from, path, &mut Controllers::new(kdc)?, now()).await
+}
+
+async fn join_with(from: &Path, path: &Path, domain: &mut impl Domain, now: u64) -> Result<bool> {
+    let mut account = Account::load(from)?;
+    account.realm.make_ascii_uppercase();
+    let _lock = lock(path, true)?;
+    // It isn't the service's before it works. If the last try was interrupted, the domain may have the next password.
+    let joining = path.with_extension("joining");
+    match Account::load(&joining) {
+        Ok(last) if (&last.account, &last.realm, &last.password) == (&account.account, &account.realm, &account.password) => {
+            account.next = last.next;
+        }
+        _ => {}
+    }
+    account.save(&joining)?;
+    keep(&mut account, &joining, domain, now).await.1.map_err(|trouble| anyhow!("{trouble}"))?;
+    account.has_name = domain.has_name(&account).with_subscriber(NoSubscriber::default()).await.is_ok();
+    account.save(path)?;
+    fs::remove_file(&joining)?;
+    Ok(account.has_name)
+}
+
+/// Refusals in a row until the name counts as another account's: the domain may have a bad moment.
+const REFUSALS: u32 = 2;
+
 /// Keeps the account, and tells the service what clients can log on with.
 pub struct Keeper {
     path: PathBuf,
-    account: Account,
+    /// None as long as the Mac hasn't joined.
+    account: Option<Account>,
+    keytab: Option<KerberosServerConfig>,
+    names: Vec<String>,
+    kdc: Option<String>,
+    /// Of the account's keys, once the domain has said it.
+    salt: Option<String>,
+    /// When there is something to do for the password.
+    again: u64,
+    refusals: u32,
+    trouble: Option<String>,
     /// One for all configurations, or a ticket could be used again after a change.
     seen: SeenTickets,
 }
 
 impl Keeper {
-    pub fn open(path: PathBuf) -> Result<Self> {
-        Ok(Self { account: Account::load(&path)?, path, seen: Arc::default() })
+    /// `names` are what clients connect to besides the account's own.
+    pub fn open(path: PathBuf, keytab: Option<KerberosServerConfig>, names: Vec<String>, kdc: Option<String>) -> Result<Self> {
+        let account = if path.exists() { Some(Account::load(&path)?) } else { None };
+        ensure!(account.is_some() || keytab.is_some(), "neither a keytab nor a computer account");
+        let (salt, trouble, seen) = (None, None, Arc::default());
+        Ok(Self { path, account, keytab, names, kdc, salt, again: 0, refusals: 0, trouble, seen })
     }
 
-    pub fn name(&self) -> &str {
-        &self.account.name
+    pub fn name(&self) -> Option<&str> {
+        self.account.as_ref().map(|account| account.name.as_str())
     }
 
-    /// For the time until the domain has answered. mstsc needs no more.
-    pub fn config(&self, names: &[String], kdc: Option<&str>) -> Result<KerberosServerConfig> {
-        self.config_with(names, kdc, None)
+    /// The account, if clients log on with it and not with the keytab.
+    fn in_use(&self) -> Option<&Account> {
+        self.account.as_ref().filter(|account| account.has_name || self.keytab.is_none())
     }
 
-    /// With `salt` also for clients that bring a ticket made with the account's password.
-    fn config_with(&self, names: &[String], kdc: Option<&str>, salt: Option<&str>) -> Result<KerberosServerConfig> {
-        let Self { account, seen, .. } = self;
+    /// For the check of the setup.
+    pub fn state(&self) -> Option<Computer> {
+        let account = self.account.as_ref()?;
+        Some(Computer {
+            account: account.account.clone(),
+            name: account.name.clone(),
+            realm: account.realm.clone(),
+            in_use: self.in_use().is_some(),
+            days: account.changed.map(|changed| now().saturating_sub(changed) / DAY),
+            trouble: self.trouble.clone(),
+        })
+    }
+
+    /// Before the domain has answered, only mstsc can log on with the account: it needs no more than the password.
+    pub fn config(&self) -> Result<KerberosServerConfig> {
+        let account = match (self.in_use(), &self.keytab) {
+            (Some(account), _) => account,
+            (None, Some(keytab)) => return Ok(keytab.clone()),
+            (None, None) => return Err(anyhow!("no computer account")),
+        };
         let mut keys = Vec::new();
-        if let Some(salt) = salt {
+        if let Some(salt) = &self.salt {
             let previous = account.previous.as_ref().map(|previous| &previous.password);
             for password in std::iter::once(&account.password).chain(previous) {
                 let key = CipherSuite::Aes256CtsHmacSha196
@@ -349,20 +480,19 @@ impl Keeper {
                 keys.push(Zeroizing::new(key));
             }
         }
-        let mut properties = properties(account, &account.password, Arc::clone(seen))?;
-        let mut all = vec![account.name.as_str()];
-        all.extend(names.iter().map(String::as_str).filter(|name| !name.eq_ignore_ascii_case(&account.name)));
-        for name in all {
-            ensure!(is_host(name), "--names: \"{name}\" is not a host name");
+        let mut properties = properties(account, &account.password, Arc::clone(&self.seen))?;
+        let names = std::iter::once(&account.name).chain(&self.names).cloned().collect();
+        for name in crate::with_short(names) {
+            ensure!(is_host(&name), "--names: \"{name}\" is not a host name");
             if keys.is_empty() {
                 // The name is served all the same, with the key of the ticket that is requested for each client.
-                properties.add_service_key(&[SERVICE, name], random_password()?.as_bytes()[..32].to_vec().into())?;
+                properties.add_service_key(&[SERVICE, &name], random_password()?.as_bytes()[..32].to_vec().into())?;
             }
             for key in &keys {
-                properties.add_service_key(&[SERVICE, name], key.to_vec().into())?;
+                properties.add_service_key(&[SERVICE, &name], key.to_vec().into())?;
             }
         }
-        let kdc = kdc.map(kdc_url).transpose()?;
+        let kdc = self.kdc.as_deref().map(kdc_url).transpose()?;
         Ok(KerberosServerConfig {
             kerberos_config: KerberosConfig::new(KdcResolution::KdcUrl(kdc), account.name.clone()),
             server_properties: properties,
@@ -370,45 +500,90 @@ impl Keeper {
     }
 
     /// Doesn't end.
-    pub async fn run(mut self, names: Vec<String>, kdc: Option<String>, to_clients: watch::Sender<KerberosServerConfig>) {
-        let mut domain = match Controllers::new(kdc.as_deref()) {
+    pub async fn run(mut self, configs: watch::Sender<KerberosServerConfig>, states: watch::Sender<Option<Computer>>) {
+        let mut domain = match Controllers::new(self.kdc.as_deref()) {
             Ok(domain) => domain,
             // The first configuration had it too.
             Err(error) => return warn!("{error:#}"),
         };
         loop {
-            let (salt, end) = keep(&mut self.account, &self.path, &mut domain, now()).await;
-            if let Some(salt) = salt {
-                match self.config_with(&names, kdc.as_deref(), Some(&salt)) {
-                    Ok(config) => drop(to_clients.send(config)),
-                    Err(error) => warn!("computer account: {error:#}"),
-                }
+            self.look(&mut domain, now()).await;
+            match self.config() {
+                Ok(config) => drop(configs.send(config)),
+                Err(error) => warn!("computer account: {error:#}"),
             }
-            if let Err(trouble) = &end {
+            let _ = states.send(self.state());
+            let looks_at_name = self.keytab.is_some() && self.account.is_some();
+            tokio::time::sleep(if looks_at_name { LOOK_AT_NAME } else { LOOK }).await;
+        }
+    }
+
+    async fn look(&mut self, domain: &mut impl Domain, now: u64) {
+        // The next time, if there is a join right now.
+        let lock = lock(&self.path, false).unwrap_or_else(|error| {
+            warn!("computer account: {error:#}");
+            None
+        });
+        if lock.is_none() {
+            return;
+        }
+        if let Err(error) = self.read() {
+            warn!("computer account: {error:#}");
+        }
+        let Some(account) = &mut self.account else { return };
+        if now >= self.again {
+            let (salt, end) = keep(account, &self.path, domain, now).await;
+            self.salt = salt.or(self.salt.take());
+            self.again = again(account, end.as_ref().err(), now);
+            self.trouble = end.err().map(|trouble| trouble.to_string());
+            if let Some(trouble) = &self.trouble {
                 warn!("computer account: {trouble}");
             }
-            let again = self.again(end.as_ref().err(), now());
-            loop {
-                tokio::time::sleep(LOOK).await;
-                if now() >= again {
-                    break;
-                }
+        }
+        if self.keytab.is_none() || self.salt.is_none() {
+            return;
+        }
+        // The library calls it an error if the name is another account's.
+        let has_name = match domain.has_name(account).with_subscriber(NoSubscriber::default()).await {
+            Ok(()) => true,
+            Err(Trouble::Refused(_)) if self.refusals + 1 >= REFUSALS => false,
+            Err(Trouble::Refused(_)) => {
+                self.refusals += 1;
+                return;
+            }
+            // Nobody can log on now with either of them.
+            Err(_) => return,
+        };
+        self.refusals = 0;
+        if has_name != account.has_name {
+            info!(name = account.name, has_name, "the domain gave the name away: clients log on with the other key");
+            account.has_name = has_name;
+            if let Err(error) = account.save(&self.path) {
+                warn!("computer account: {error:#}");
             }
         }
     }
 
-    /// When there is something to do next.
-    fn again(&self, trouble: Option<&Trouble>, now: u64) -> u64 {
-        let account = &self.account;
-        match trouble {
-            // Someone is waiting for it.
-            Some(_) if account.changed.is_none() => now,
-            Some(Trouble::Refused(_)) => now + HOUR,
-            Some(_) => now + 10 * 60,
-            None => {
-                let due = account.changed.unwrap_or(now) + PASSWORD_AGE;
-                account.previous.as_ref().map_or(due, |previous| due.min(previous.until))
-            }
+    /// The Mac may have joined since, or joined again.
+    fn read(&mut self) -> Result<()> {
+        let account = if self.path.exists() { Some(Account::load(&self.path)?) } else { None };
+        let password = |account: &Option<Account>| account.as_ref().map(|account| account.password.clone());
+        if password(&account) != password(&self.account) {
+            (self.salt, self.again, self.refusals) = (None, 0, 0);
+        }
+        self.account = account;
+        Ok(())
+    }
+}
+
+/// When there is something to do next.
+fn again(account: &Account, trouble: Option<&Trouble>, now: u64) -> u64 {
+    match trouble {
+        Some(Trouble::Refused(_)) => now + HOUR,
+        Some(_) => now + 10 * 60,
+        None => {
+            let due = account.changed.unwrap_or(now) + PASSWORD_AGE;
+            account.previous.as_ref().map_or(due, |previous| due.min(previous.until))
         }
     }
 }

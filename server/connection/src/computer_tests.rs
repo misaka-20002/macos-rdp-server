@@ -23,11 +23,13 @@ struct FakeDomain {
     password: Rc<Cell<String>>,
     fault: Fault,
     changes: usize,
+    /// What it says when asked for the name.
+    has_name: bool,
 }
 
 impl FakeDomain {
     fn new(password: &str) -> Self {
-        Self { password: Rc::new(Cell::new(password.to_owned())), fault: Fault::Nothing, changes: 0 }
+        Self { password: Rc::new(Cell::new(password.to_owned())), fault: Fault::Nothing, changes: 0, has_name: false }
     }
 
     fn password(&self) -> String {
@@ -60,6 +62,11 @@ impl Domain for FakeDomain {
         self.changes += 1;
         tokio::task::yield_now().await;
         if self.fault == Fault::AnswerLost { Err(Trouble::Silent("lost".into())) } else { Ok(()) }
+    }
+
+    async fn has_name(&mut self, account: &Account) -> Result<(), Trouble> {
+        self.log_on(account, &account.password).await?;
+        if self.has_name { Ok(()) } else { Err(Trouble::Refused("not yours".into())) }
     }
 }
 
@@ -99,6 +106,7 @@ fn joining() -> Account {
         next: None,
         previous: None,
         changed: None,
+        has_name: false,
     }
 }
 
@@ -248,51 +256,150 @@ fn only_its_owner_can_read_the_file() {
     assert_eq!(fs::metadata(disk.path()).unwrap().permissions().mode() & 0o777, 0o600);
 }
 
+const SALT: &str = "EXAMPLE.COMhostmac.example.com";
+
+fn keytab() -> KerberosServerConfig {
+    let other = Account { account: "svc-mac".into(), ..joining() };
+    KerberosServerConfig {
+        kerberos_config: KerberosConfig::new(KdcResolution::KdcUrl(None), "keytab".into()),
+        server_properties: properties(&other, &other.password, Arc::default()).unwrap(),
+    }
+}
+
+/// Whether a client would log on with the keytab.
+fn uses_keytab(keeper: &Keeper) -> bool {
+    let uses = keeper.config().unwrap().kerberos_config.client_computer_name == "keytab";
+    assert_eq!(uses, !keeper.state().is_some_and(|state| state.in_use));
+    uses
+}
+
 #[test]
 fn tickets_for_the_previous_password_are_still_good() {
     let disk = Disk::new("tickets");
     let mut account = joining();
     account.adopt(Zeroizing::new("new".into()), START);
     account.save(&disk.path()).unwrap();
-    let keeper = Keeper::open(disk.path()).unwrap();
-    let names = ["mac.example.com".to_owned(), "mac".to_owned()];
-
-    let config = keeper.config_with(&names, None, Some("EXAMPLE.COMhostmac.example.com")).unwrap();
+    let mut keeper = Keeper::open(disk.path(), None, vec![], None).unwrap();
+    keeper.salt = Some(SALT.into());
 
     // Two names, each with two keys.
-    assert_eq!(config.server_properties.additional_service_keys.len(), 4);
-    assert!(keeper.config(&["not a name".into()], None).is_err());
+    assert_eq!(keeper.config().unwrap().server_properties.additional_service_keys.len(), 4);
+    keeper.names = vec!["not a name".into()];
+    assert!(keeper.config().is_err());
 }
 
-/// Takes the account's file, and changes the password twice; and and the domain controller:
+#[tokio::test]
+async fn whoever_has_the_name_in_the_domain_is_used() {
+    let disk = Disk::new("name");
+    let mut domain = FakeDomain::new("one-time");
+    let mut keeper = Keeper::open(disk.path(), Some(keytab()), vec![], None).unwrap();
+    assert!(uses_keytab(&keeper));
+    keeper.look(&mut domain, START).await;
+    keeper.look(&mut domain, START + 60).await;
+    assert!(uses_keytab(&keeper));
+
+    domain.has_name = true;
+    keeper.look(&mut domain, START + 120).await;
+    assert!(!uses_keytab(&keeper));
+    // Also after a restart while the domain is silent.
+    assert!(!uses_keytab(&Keeper::open(disk.path(), Some(keytab()), vec![], None).unwrap()));
+    domain.fault = Fault::Silent;
+    keeper.look(&mut domain, START + 180).await;
+    keeper.look(&mut domain, START + 240).await;
+    assert!(!uses_keytab(&keeper));
+
+    // The administrator takes the name back.
+    (domain.fault, domain.has_name) = (Fault::Nothing, false);
+    keeper.look(&mut domain, START + 300).await;
+    assert!(!uses_keytab(&keeper), "one refusal can be a mistake");
+    keeper.look(&mut domain, START + 360).await;
+    assert!(uses_keytab(&keeper));
+    assert_eq!(domain.changes, 1);
+}
+
+#[tokio::test]
+async fn a_mac_can_join_while_the_service_runs() {
+    let disk = Disk::new("join");
+    let (from, mut domain) = (disk.0.join("from"), FakeDomain::new("one-time"));
+    fs::rename(disk.path(), &from).unwrap();
+    assert!(Keeper::open(disk.path(), None, vec![], None).is_err());
+    let mut keeper = Keeper::open(disk.path(), Some(keytab()), vec![], None).unwrap();
+    keeper.look(&mut domain, START).await;
+    assert!(keeper.state().is_none() && uses_keytab(&keeper));
+
+    // The command hasn't run in the domain yet.
+    domain.password.set("something else".into());
+    assert!(join_with(&from, &disk.path(), &mut domain, START).await.is_err());
+    assert!(!disk.path().exists());
+
+    domain.password.set("one-time".into());
+    domain.has_name = true;
+    assert!(join_with(&from, &disk.path(), &mut domain, START).await.unwrap());
+    assert_eq!(disk.account().password.as_str(), domain.password());
+    keeper.look(&mut domain, START + 60).await;
+    assert!(!uses_keytab(&keeper));
+    assert_eq!(domain.changes, 1);
+}
+
+#[tokio::test]
+async fn a_join_that_was_interrupted_goes_on() {
+    let disk = Disk::new("join-again");
+    let (from, mut domain) = (disk.0.join("from"), FakeDomain::new("one-time"));
+    fs::rename(disk.path(), &from).unwrap();
+    // The domain took the new password, and then the power went.
+    let next = Zeroizing::new("next".to_owned());
+    Account { next: Some(next), ..joining() }.save(&disk.0.join("computer.joining")).unwrap();
+    domain.password.set("next".into());
+
+    join_with(&from, &disk.path(), &mut domain, START).await.unwrap();
+
+    assert_eq!(disk.account().password.as_str(), "next");
+}
+
+#[tokio::test]
+async fn the_service_leaves_the_file_alone_during_a_join() {
+    let disk = Disk::new("lock");
+    let mut domain = FakeDomain::new("one-time");
+    let mut keeper = Keeper::open(disk.path(), None, vec![], None).unwrap();
+    let join = lock(&disk.path(), true).unwrap();
+    keeper.look(&mut domain, START).await;
+    assert_eq!(domain.changes, 0);
+    drop(join);
+    keeper.look(&mut domain, START).await;
+    assert_eq!(domain.changes, 1);
+}
+
+/// Takes the account's file, and changes the password twice; and the domain controller:
 /// `COMPUTER_ACCOUNT=… COMPUTER_KDC=… cargo test -p connection a_real_domain -- --ignored`
 #[tokio::test]
 #[ignore = "needs a domain with a computer account"]
 async fn a_real_domain_takes_the_account_and_its_tickets() {
     let kdc = std::env::var("COMPUTER_KDC").unwrap();
-    let mut keeper = Keeper::open(std::env::var_os("COMPUTER_ACCOUNT").unwrap().into()).unwrap();
-    let names = [keeper.name().to_owned()];
+    let path = PathBuf::from(std::env::var_os("COMPUTER_ACCOUNT").unwrap());
+    let mut keeper = Keeper::open(path, None, vec![], Some(kdc.clone())).unwrap();
+    let name = keeper.name().unwrap().to_owned();
     let mut domain = Controllers::new(Some(&kdc)).unwrap();
+    let mut changes = async |keeper: &mut Keeper| {
+        let account = keeper.account.as_mut().unwrap();
+        account.changed = None;
+        account.save(&keeper.path).unwrap();
+        keeper.again = 0;
+        keeper.look(&mut domain, now()).await;
+        assert_eq!(keeper.trouble, None);
+    };
 
     // Before anything is known but the password.
-    let config = keeper.config(&names, Some(&kdc)).unwrap();
-    log_on(&keeper, &config, Client::new(&keeper, &kdc), true, None).await;
+    log_on(&keeper, Client::new(&keeper, &kdc), true, None).await;
 
-    keeper.account.changed = None;
-    let (salt, end) = keep(&mut keeper.account, &keeper.path, &mut domain, now()).await;
-    end.unwrap();
-    let config = keeper.config_with(&names, Some(&kdc), Some(&salt.unwrap())).unwrap();
-    log_on(&keeper, &config, Client::new(&keeper, &kdc), true, None).await;
-    log_on(&keeper, &config, Client::new(&keeper, &kdc), false, None).await;
+    changes(&mut keeper).await;
+    log_on(&keeper, Client::new(&keeper, &kdc), true, None).await;
+    log_on(&keeper, Client::new(&keeper, &kdc), false, None).await;
 
     // This client has its ticket before the password changes.
     let mut client = Client::new(&keeper, &kdc);
-    let (token, _) = client.step(&names[0], Vec::new(), false).await;
-    keeper.account.changed = None;
-    let (salt, end) = keep(&mut keeper.account, &keeper.path, &mut domain, now()).await;
-    end.unwrap();
-    let config = keeper.config_with(&names, Some(&kdc), Some(&salt.unwrap())).unwrap();
-    log_on(&keeper, &config, client, false, Some(token)).await;
+    let (token, _) = client.step(&name, Vec::new(), false).await;
+    changes(&mut keeper).await;
+    log_on(&keeper, client, false, Some(token)).await;
 }
 
 /// The account itself: any would do.
@@ -304,7 +411,8 @@ struct Client {
 impl Client {
     fn new(keeper: &Keeper, kdc: &str) -> Self {
         let config = KerberosConfig::new(KdcResolution::KdcUrl(Some(kdc_url(kdc).unwrap())), "client".into());
-        let credentials = properties(&keeper.account, &keeper.account.password, Arc::default()).unwrap().user;
+        let account = keeper.account.as_ref().unwrap();
+        let credentials = properties(account, &account.password, Arc::default()).unwrap().user;
         Self { kerberos: Kerberos::new_client_from_config(config).unwrap(), credentials }
     }
 
@@ -332,15 +440,16 @@ impl Client {
     }
 }
 
-async fn log_on(keeper: &Keeper, config: &KerberosServerConfig, mut client: Client, user_to_user: bool, token: Option<Vec<u8>>) {
+async fn log_on(keeper: &Keeper, mut client: Client, user_to_user: bool, token: Option<Vec<u8>>) {
     use sspi::{BufferType::Token, SecurityBuffer, SecurityStatus, ServerRequestFlags as Flags, SspiImpl as _};
 
-    let config = config.clone();
+    let config = keeper.config().unwrap();
+    let (name, user) = (keeper.name().unwrap(), keeper.account.as_ref().unwrap().user());
     let mut credentials = config.server_properties.user.clone();
     let mut service = Kerberos::new_server_from_config(config.kerberos_config, config.server_properties).unwrap();
     let mut to_service = match token {
         Some(token) => token,
-        None => client.step(keeper.name(), Vec::new(), user_to_user).await.0,
+        None => client.step(name, Vec::new(), user_to_user).await.0,
     };
     for _ in 0..4 {
         let mut input = [SecurityBuffer::new(std::mem::take(&mut to_service), Token)];
@@ -359,13 +468,13 @@ async fn log_on(keeper: &Keeper, config: &KerberosServerConfig, mut client: Clie
         let client_status = if token.buffer.is_empty() {
             SecurityStatus::Ok
         } else {
-            let (token, status) = client.step(keeper.name(), token.buffer, user_to_user).await;
+            let (token, status) = client.step(name, token.buffer, user_to_user).await;
             to_service = token;
             if to_service.is_empty() { status } else { SecurityStatus::ContinueNeeded }
         };
         if status == SecurityStatus::Ok && client_status == SecurityStatus::Ok {
             let who = service.client_principal().unwrap();
-            assert_eq!(who.components(), [keeper.account.user()]);
+            assert_eq!(who.components(), [user]);
             return;
         }
         if to_service.is_empty() {

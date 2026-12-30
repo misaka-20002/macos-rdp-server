@@ -41,9 +41,26 @@ pub struct Domain {
     pub names: Vec<String>,
     pub realm: Option<String>,
     pub answer: Answer,
+    /// Once the Mac has joined.
+    pub computer: Option<Computer>,
 }
 
-/// What came of asking a domain controller for a ticket with the keytab, as a logon does.
+/// The Mac's computer account in the domain.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Computer {
+    /// Without the $.
+    pub account: String,
+    pub name: String,
+    pub realm: String,
+    /// Clients log on with it, and not with the keytab.
+    pub in_use: bool,
+    /// Since its password was changed.
+    pub days: Option<u64>,
+    /// What went wrong when its password was last looked after.
+    pub trouble: Option<String>,
+}
+
+/// What came of asking a domain controller for a ticket with the Mac's key, as a logon does.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Answer {
     /// Its clock is `ahead` seconds ahead of this Mac's, or 0 if that is close enough.

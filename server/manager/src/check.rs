@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::{bail, ensure, Result};
-use link::check::{l, Answer, Domain, Finding, Level, Text};
+use link::check::{l, Answer, Computer, Domain, Finding, Level, Text};
 use link::control::{FromSettings, Places, ToSettings, VERSION};
 use tokio::net::UnixStream;
 
@@ -118,11 +118,27 @@ fn service(known: &Known, found: &mut Vec<Finding>) {
         l(format!("客户端可以用这些名字：{names}"), format!("Clients can use these names: {names}")),
     ));
     let realm = domain.realm.as_deref().unwrap_or("?");
+    let account = domain.computer.as_ref().filter(|computer| computer.in_use);
+    let key = match account {
+        Some(Computer { account, .. }) => l(format!("计算机账户 {account}"), format!("computer account {account}")),
+        None => l("keytab", "keytab"),
+    };
     found.push(match &domain.answer {
-        Answer::Works { ahead: 0 } => finding(
-            Level::Good,
-            l(format!("域 {realm} 接受这台 Mac 的 keytab"), format!("The domain {realm} accepts this Mac's keytab")),
-        ),
+        Answer::Works { ahead: 0 } => Finding {
+            more: account.and_then(|account| account.days).map(|days| {
+                l(
+                    format!("密码是 {days} 天前自动更换的，每 30 天换一次。"),
+                    format!("Its password was changed {days} days ago. That happens by itself every 30 days."),
+                )
+            }),
+            ..finding(
+                Level::Good,
+                l(
+                    format!("域 {realm} 接受这台 Mac 的 {}", key.zh),
+                    format!("The domain {realm} accepts this Mac's {}", key.en),
+                ),
+            )
+        },
         Answer::Works { ahead } => {
             let minutes = ahead.unsigned_abs().div_ceil(60);
             let (zh, en) = if *ahead > 0 { ("慢", "behind") } else { ("快", "ahead of") };
@@ -149,13 +165,42 @@ fn service(known: &Known, found: &mut Vec<Finding>) {
         ),
         Answer::Refused(why) => more(
             Level::Bad,
-            l(format!("域 {realm} 不接受这台 Mac 的 keytab"), format!("The domain {realm} refuses this Mac's keytab")),
             l(
-                format!("它的服务账户改过密码、被停用或删除后，要重新生成 keytab。（{why}）"),
-                format!("Make a new one if the password of its service account changed, or enable that account. ({why})"),
+                format!("域 {realm} 不接受这台 Mac 的 {}", key.zh),
+                format!("The domain {realm} refuses this Mac's {}", key.en),
             ),
+            match account {
+                Some(_) => l(
+                    format!("它可能被删除、停用或重设过密码。在设置窗口里点“重新加入…”。（{why}）"),
+                    format!("It may be deleted, turned off, or have another password. Choose Join Again in the setup window. ({why})"),
+                ),
+                None => l(
+                    format!("它的服务账户改过密码、被停用或删除后，要重新生成 keytab。（{why}）"),
+                    format!("Make a new one if the password of its service account changed, or enable that account. ({why})"),
+                ),
+            },
         ),
     });
+    if let Some(Computer { account, name, trouble, in_use, .. }) = &domain.computer {
+        if !in_use {
+            found.push(more(
+                Level::Note,
+                l(
+                    format!("已加入为 {account}，但域还把 {name} 交给旧账户"),
+                    format!("The Mac has joined as {account}, but {name} still belongs to the old account"),
+                ),
+                l(
+                    "现在用的还是 keytab。在域控制器上运行设置窗口里移交名字的命令，大约半分钟后会自动换过来，没有人会断开。",
+                    "The keytab is used until then. Run the command that the setup window has for it on the domain \
+                     controller; the change follows within half a minute, and nobody is disconnected.",
+                ),
+            ));
+        }
+        if let Some(why) = trouble {
+            let what = l(format!("计算机账户 {account} 的密码更换不了"), format!("The password of {account} can't be changed"));
+            found.push(more(Level::Note, what, l(format!("现在的密码继续用。（{why}）"), format!("The last one stays. ({why})"))));
+        }
+    }
 }
 
 fn people(known: &Known, found: &mut Vec<Finding>) {
@@ -376,7 +421,7 @@ mod tests {
         let names = vec!["mac.example.com".to_owned()];
         let answer = Answer::Works { ahead: 0 };
         Known {
-            service: Some(Service::Says(Domain { port: 3389, names, realm: Some("EXAMPLE.COM".into()), answer })),
+            service: Some(Service::Says(Domain { port: 3389, names, realm: Some("EXAMPLE.COM".into()), answer, computer: None })),
             cant_start: None,
             accounts: Ok(vec![account("ann", &["ann@EXAMPLE.COM"], true, true), account("guest", &[], false, false)]),
             system: System { sleeps_after: Some(0), card_reader: true, ..System::default() },
@@ -418,6 +463,35 @@ mod tests {
             (Level::Note, "The Mac goes to sleep after 10 minutes"),
         ];
         assert_eq!(not_good(&known), expected.map(|(level, what)| (level, what.to_owned())));
+    }
+
+    #[test]
+    fn a_computer_account_is_named_as_what_clients_log_on_with() {
+        let mut known = good();
+        let mut computer = Computer {
+            account: "MAC".into(),
+            name: "mac.example.com".into(),
+            realm: "EXAMPLE.COM".into(),
+            in_use: false,
+            days: Some(3),
+            trouble: None,
+        };
+        let mut with = |computer: &Computer| {
+            let Some(Service::Says(domain)) = &mut known.service else { panic!() };
+            domain.computer = Some(computer.clone());
+            (findings(&known)[1].what.en.clone(), not_good(&known))
+        };
+        let (accepts, trouble) = with(&computer);
+        assert_eq!(accepts, "The domain EXAMPLE.COM accepts this Mac's keytab");
+        assert_eq!(trouble.len(), 1);
+
+        computer.in_use = true;
+        let (accepts, trouble) = with(&computer);
+        assert_eq!(accepts, "The domain EXAMPLE.COM accepts this Mac's computer account MAC");
+        assert_eq!(trouble, []);
+
+        computer.trouble = Some("no".into());
+        assert_eq!(with(&computer).1, [(Level::Note, "The password of MAC can't be changed".to_owned())]);
     }
 
     #[test]

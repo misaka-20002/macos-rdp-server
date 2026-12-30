@@ -1,6 +1,9 @@
 #!/bin/bash
 # The connection service on Linux with a real client and a domain of its own. For SKILL.md beside this.
-#   try.sh start              builds and starts everything: a Samba domain, the service on port 3394, a fake Mac
+#   try.sh start [keytab]     builds and starts everything: a Samba domain, the service on port 3394, a fake Mac. The
+#                             Mac has a computer account, or the keytab of a service account
+#   try.sh join               after "start keytab": makes the computer account and joins with it
+#   try.sh name new|old       gives the Mac's name to the computer account, or back to the service account
 #   try.sh connect <user> [seconds] [options of xfreerdp3]
 #                             logs on as alice or bob, takes a picture after 5 seconds, then presses Esc
 #   try.sh restart            the service again, with the password that it has kept
@@ -15,9 +18,29 @@ tool() { "$SAMBA_PYTHON" /usr/bin/samba-tool "$@" -H "$W/dc/private/sam.ldb" -s 
 background() { local name="$1"; shift; setsid "$@" > "$W/$name.log" 2>&1 & echo $! >> "$W/pids"; }
 
 service() {
+    local key=()
+    [ ! -f "$W/private/keytab" ] || key=(--keytab "$W/private/keytab")
     background service target/debug/connection --listen 127.0.0.1:3394 --computer "$W/private/computer" \
-        --kdc 127.0.0.1 --cert-dir "$W/certs" --run "$W/run" --agent-identifier none
+        ${key[@]+"${key[@]}"} --kdc 127.0.0.1 --cert-dir "$W/certs" --run "$W/run" --agent-identifier none
     tail -1 "$W/pids" > "$W/service.pid"
+}
+
+new_account() {
+    tool computer create MAC-TRIAL
+    tool user setpassword 'MAC-TRIAL$' --newpassword='One-time-trial-1'
+    (umask 077; echo "{\"name\":\"$NAME\",\"realm\":\"EXAMPLE.COM\",\"account\":\"MAC-TRIAL\",\"password\":\"One-time-trial-1\"}" > "$W/private/from")
+}
+
+join() {
+    [ -f "$W/private/from" ] || new_account
+    target/debug/connection join --from "$W/private/from" --computer "$W/private/computer" --kdc 127.0.0.1
+}
+
+name() {
+    local to='MAC-TRIAL$' from=svc-mac
+    [ "$1" = new ] || { to=svc-mac from='MAC-TRIAL$'; }
+    tool spn delete "TERMSRV/$NAME" "$from" || true
+    tool spn add "TERMSRV/$NAME" "$to"
 }
 
 restart() {
@@ -40,19 +63,38 @@ start() {
         --dns-backend=SAMBA_INTERNAL --adminpass='Only-a-trial-1' --host-name=dc --host-ip=127.0.0.1 \
         --targetdir="$W/dc" --option="interfaces=lo" --option="bind interfaces only=yes" > "$W/tool.log" 2>&1
     sed -i 's/^\[global\]/[global]\n\tserver services = kdc, ldap/' "$W/dc/etc/smb.conf"
-    tool computer create MAC-TRIAL --service-principal-name="TERMSRV/$NAME"
-    tool user setpassword 'MAC-TRIAL$' --newpassword='One-time-trial-1'
+    if [ "${1:-}" = keytab ]; then
+        tool user create svc-mac 'Service-trial-1'
+        name old
+        "$SAMBA_PYTHON" - "$W" "$NAME" <<'PY'
+import sys, ldb
+from samba.samdb import SamDB
+from samba.auth import system_session
+from samba.param import LoadParm
+w, name = sys.argv[1:]
+lp = LoadParm(); lp.load(w + "/dc/etc/smb.conf")
+db = SamDB(url=w + "/dc/private/sam.ldb", session_info=system_session(), lp=lp)
+dn = db.search(expression="(sAMAccountName=svc-mac)", attrs=[])[0].dn
+# What ktpass does.
+db.modify_ldif(f"dn: {dn}\nchangetype: modify\nreplace: userPrincipalName\nuserPrincipalName: TERMSRV/{name}@EXAMPLE.COM\n-\nreplace: msDS-SupportedEncryptionTypes\nmsDS-SupportedEncryptionTypes: 16\n")
+PY
+        "$SAMBA_PYTHON" /usr/bin/samba-tool domain exportkeytab "$W/private/keytab" --principal="TERMSRV/$NAME" -s "$W/dc/etc/smb.conf" >> "$W/tool.log" 2>&1
+        chmod 600 "$W/private/keytab"
+    else
+        new_account
+        tool spn add "TERMSRV/$NAME" 'MAC-TRIAL$'
+    fi
     tool user create alice 'Alice-trial-1'
     tool user create bob 'Bob-trial-1'
     background dc samba -i -M standard -s "$W/dc/etc/smb.conf"
-    (umask 077; echo "{\"name\":\"$NAME\",\"realm\":\"EXAMPLE.COM\",\"account\":\"MAC-TRIAL\",\"password\":\"One-time-trial-1\"}" > "$W/private/computer")
     printf '[libdefaults]\n default_realm = EXAMPLE.COM\n dns_lookup_kdc = false\n rdns = false\n[realms]\n EXAMPLE.COM = {\n  kdc = 127.0.0.1\n }\n' > "$W/krb5.conf"
     grep -q "$NAME" /etc/hosts || echo "127.0.0.1 $NAME" >> /etc/hosts
     for _ in $(seq 50); do (exec 3<>/dev/tcp/127.0.0.1/88) 2>/dev/null && break; sleep 0.2; done
     background mac target/debug/examples/fake_mac "$W/run"
+    [ "${1:-}" = keytab ] || join
     service
     background screen Xvfb :94 -screen 0 1280x800x24
-    for _ in $(seq 50); do grep -q "changed the password" "$W/service.log" && break; sleep 0.2; done
+    for _ in $(seq 50); do grep -q "ready" "$W/service.log" && break; sleep 0.2; done
     grep -h "ready\|changed the password\|WARN" "$W/service.log" || true
 }
 
@@ -84,8 +126,10 @@ stop() {
 }
 
 case "${1:-}" in
-    start | stop | restart) "$1" ;;
+    start) start "${2:-}" ;;
+    name) name "${2:?new or old}" ;;
+    stop | restart | join) "$1" ;;
     connect) shift; connect "$@" ;;
     log) cat "$W/service.log" ;;
-    *) sed -n '2,9p' "$0"; exit 1 ;;
+    *) sed -n '2,12p' "$0"; exit 1 ;;
 esac

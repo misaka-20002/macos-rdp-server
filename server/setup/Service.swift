@@ -83,6 +83,15 @@ final class Service: ObservableObject {
     @Published var keytab: URL?
     @Published private(set) var accounts: [String] = []
 
+    /// The Mac's computer account in the domain, once it has joined.
+    @Published private(set) var joined: Computer?
+    /// The same while it is being chosen.
+    @Published var choice = Computer()
+    /// The password that the administrator's command gives the account. The service replaces it at once.
+    @Published private(set) var oneTime: String?
+    /// There is a keytab too: the account is used only once the name is its.
+    @Published private(set) var hasKeytab = false
+
     /// The programs in this app.
     private let programs = Bundle.main.resourceURL?.appendingPathComponent("service").path ?? ""
 
@@ -93,27 +102,36 @@ final class Service: ObservableObject {
 
     /// What was chosen at the last installation.
     private func read() {
-        for line in (try? String(contentsOfFile: Self.folder + "/settings", encoding: .utf8))?.split(separator: "\n") ?? [] {
+        let settings = Self.lines(of: "settings")
+        names = settings["names"] ?? names
+        kdc = settings["kdc"] ?? kdc
+        port = settings["port"] ?? port
+    }
+
+    /// What service.sh wrote, one name=value a line.
+    private static func lines(of file: String) -> [String: String] {
+        let text = (try? String(contentsOfFile: "\(folder)/\(file)", encoding: .utf8)) ?? ""
+        return text.split(separator: "\n").reduce(into: [:]) { all, line in
             let parts = line.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
-            guard parts.count == 2 else { continue }
-            switch parts[0] {
-            case "names": names = parts[1]
-            case "kdc": kdc = parts[1]
-            case "port": port = parts[1]
-            default: break
-            }
+            if parts.count == 2 { all[parts[0]] = parts[1] }
         }
     }
 
-    init(sample: [Finding]) {
+    init(sample: [Finding], joined sampleJoined: Bool) {
         findings = sample
         state = .current
         door = .open
         (names, port, accounts) = ("mac.example.com", "3389", ["ann", "bob"])
+        hasKeytab = true
+        choice = Computer(name: "mac.example.com", realm: "EXAMPLE.COM", account: "MAC-RDP")
+        if sampleJoined { joined = choice } else { oneTime = "sample" }
     }
 
     private func look() {
         let files = FileManager.default
+        hasKeytab = files.fileExists(atPath: Self.folder + "/keytab")
+        let computer = Self.lines(of: "computer")
+        joined = computer["account"].map { Computer(name: computer["name"] ?? "", realm: computer["realm"] ?? "", account: $0) }
         door = files.fileExists(atPath: Self.folder + "/old") ? .away
             : files.fileExists(atPath: "/Library/LaunchDaemons/io.github.misaka-20002.macos-rdp-server.front-door.plist") ? .open : .none
         guard files.fileExists(atPath: Self.folder + "/manager") else { return state = .missing }
@@ -149,7 +167,11 @@ final class Service: ObservableObject {
         var arguments = ["on", "--from", programs, "--port", port.trimmed, "--names", names.trimmed, "--kdc", kdc.trimmed,
                          "--keys-of", NSUserName()]
         if let keytab { arguments += ["--keytab", keytab.path] }
-        if await does(L("正在安装…", "Installing…"), programs, arguments) { keytab = nil }
+        // One that is installed joins without it, and nobody is disconnected.
+        let account = state == .missing ? accountFile() : nil
+        defer { if let account { try? FileManager.default.removeItem(at: account) } }
+        if let account { arguments += ["--computer", account.path] }
+        if await does(L("正在安装…", "Installing…"), programs, arguments) { (keytab, oneTime) = (nil, nil) }
         // The parts find each other.
         busy = L("正在启动…", "Starting…")
         try? await Task.sleep(for: .seconds(4))
@@ -167,6 +189,37 @@ final class Service: ObservableObject {
         _ = await does(L("正在切换端口…", "Changing the port…"), Self.folder, [takes ? "take" : "back"])
         read()
         await check()
+    }
+
+    /// Makes the one-time password that the command for the domain controller has. Nil takes it back.
+    func prepare(_ computer: Computer?) {
+        guard let computer else { return oneTime = nil }
+        if let wrong = computer.wrong { return trouble = wrong }
+        choice = computer
+        oneTime = randomPassword()
+    }
+
+    func join() async {
+        guard let file = accountFile() else { return }
+        defer { try? FileManager.default.removeItem(at: file) }
+        guard await does(L("正在加入域…", "Joining the domain…"), Self.folder, ["join", file.path]) else { return }
+        oneTime = nil
+        // The running service has to notice.
+        busy = L("正在启用…", "Turning it on…")
+        try? await Task.sleep(for: .seconds(20))
+        busy = nil
+        await check()
+    }
+
+    /// What service.sh reads. Only this person and root can.
+    private func accountFile() -> URL? {
+        guard let oneTime else { return nil }
+        let account = ["name": choice.name, "realm": choice.realm, "account": choice.account, "password": oneTime]
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        guard let json = try? JSONSerialization.data(withJSONObject: account),
+              FileManager.default.createFile(atPath: file.path, contents: json, attributes: [.posixPermissions: 0o600])
+        else { return nil }
+        return file
     }
 
     func add(_ account: String, _ user: String) async {
@@ -212,8 +265,22 @@ final class Service: ObservableObject {
         let prompt = L("macOS RDP Server 要修改这台 Mac 的远程桌面服务。", "macOS RDP Server wants to change this Mac's remote desktop service.")
         let done = await run("/usr/bin/osascript", ["-e", script, command, prompt])
         // -128 is Cancel.
-        if !done.worked, !done.errors.contains("(-128)") { trouble = done.errors.trimmed }
+        if !done.worked, !done.errors.contains("(-128)") { trouble = Self.explained(done.errors.trimmed) }
         return done.worked
+    }
+
+    private static func explained(_ errors: String) -> String {
+        // As connection/src/computer.rs says it.
+        if errors.contains("the domain refuses") {
+            return L("域里没有这个账户，或者密码不对。先在域控制器上运行那条命令；刚运行过的话，等几分钟再试。",
+                     "The domain doesn't have the account, or not with this password. Run the command on the domain controller first; if you just did, try again in a few minutes.")
+                + "\n\n" + errors
+        }
+        if errors.contains("no domain controller answers") {
+            return L("找不到域控制器。检查域的名字、网络和这台 Mac 的 DNS 服务器。",
+                     "No domain controller answers. Check the domain's name, the network, and the DNS server of this Mac.") + "\n\n" + errors
+        }
+        return errors
     }
 }
 

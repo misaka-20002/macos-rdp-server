@@ -76,12 +76,12 @@ struct Args {
     #[arg(long)]
     listen: SocketAddr,
     /// The Mac's keytab, a file that only this account can read.
-    #[arg(long, required_unless_present = "computer", conflicts_with = "computer")]
-    keytab: Option<PathBuf>,
-    /// In place of a keytab: the Mac's computer account, in a folder that only this account can use. Its password is
-    /// changed regularly.
     #[arg(long)]
-    computer: Option<PathBuf>,
+    keytab: Option<PathBuf>,
+    /// The Mac's computer account, in a folder that only this account can use. Its password is changed regularly. The
+    /// file may come later if there is a keytab.
+    #[arg(long)]
+    computer: PathBuf,
     /// Other names that clients connect to.
     #[arg(long, value_delimiter = ',')]
     names: Vec<String>,
@@ -190,10 +190,16 @@ impl ConnectionHandler for Watch {
     }
 }
 
+/// What clients log on with. It can change; what is there when a client connects counts for it.
+#[derive(Clone)]
+struct Domain {
+    config: watch::Receiver<KerberosServerConfig>,
+    computer: watch::Receiver<Option<link::check::Computer>>,
+}
+
 #[derive(Clone)]
 enum Security {
-    /// The last can change. What is there when a client connects counts for it.
-    Kerberos(TlsAcceptor, Vec<u8>, watch::Receiver<KerberosServerConfig>),
+    Kerberos(TlsAcceptor, Vec<u8>, Domain),
     #[cfg(test)]
     None(TlsAcceptor),
 }
@@ -215,7 +221,9 @@ fn server(address: SocketAddr, security: Security, who: &Who, ready: Arc<Notify>
     let size = Arc::new(Mutex::new((1024, 768)));
     let builder = RdpServer::builder().with_addr(address);
     let (builder, auth) = match security {
-        Security::Kerberos(tls, public_key, config) => (builder.with_hybrid(tls, public_key), Some(auth(config.borrow().clone(), who))),
+        Security::Kerberos(tls, public_key, domain) => {
+            (builder.with_hybrid(tls, public_key), Some(auth(domain.config.borrow().clone(), who)))
+        }
         #[cfg(test)]
         Security::None(tls) => (builder.with_tls(tls), None),
     };
@@ -300,12 +308,12 @@ async fn run(clients: TcpListener, names: Vec<String>, security: Security, place
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     let agents = peers::listen(&places.desktops())?;
-    let config = match &security {
-        Security::Kerberos(_, _, config) => Some(config.clone()),
+    let domain = match &security {
+        Security::Kerberos(_, _, domain) => Some(domain.clone()),
         #[cfg(test)]
         Security::None(_) => None,
     };
-    let checker = domain::Checker { port: clients.local_addr()?.port(), names, config };
+    let checker = domain::Checker { port: clients.local_addr()?.port(), names, domain };
     tokio::task::spawn_local(Hub::new(checker).run(received));
     tokio::task::spawn_local(peers::agents(agents, check, events.clone()));
     tokio::task::spawn_local(peers::manager(places.service(), manager, events.clone()));
@@ -350,6 +358,19 @@ fn check_agents(_: &str) -> Result<peers::Check> {
     Ok(Box::new(|_| None))
 }
 
+/// `connection join`: checks a computer account that an administrator has just made, and makes it this Mac's.
+#[derive(Parser)]
+#[command(bin_name = "connection join")]
+struct Join {
+    /// What the administrator chose, with the one-time password.
+    #[arg(long)]
+    from: PathBuf,
+    #[arg(long)]
+    computer: PathBuf,
+    #[arg(long)]
+    kdc: Option<String>,
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -357,6 +378,12 @@ async fn main() -> Result<()> {
         .with_ansi(false)
         .with_writer(std::io::stderr)
         .init();
+    if std::env::args_os().nth(1).is_some_and(|first| first == "join") {
+        let Join { from, computer, kdc } = Join::parse_from(std::env::args_os().skip(1));
+        let has_name = computer::join(&from, &computer, kdc.as_deref()).await?;
+        println!("joined; the name is {}", if has_name { "the account's" } else { "still another account's, or nobody's" });
+        return Ok(());
+    }
     let args = Args::parse();
     let places = Places::new(&args.run);
     let end = start(args).await;
@@ -384,27 +411,21 @@ fn with_short(names: Vec<String>) -> Vec<String> {
 }
 
 async fn start(args: Args) -> Result<()> {
-    let mut names = args.names;
-    let computer = args.computer.map(computer::Keeper::open).transpose()?;
-    if let Some(computer) = &computer {
-        names.insert(0, computer.name().to_owned());
-    }
-    let names = with_short(names);
+    let names = with_short(args.names);
     let kdc = args.kdc.as_deref();
-    let (to_clients, config) = watch::channel(match (&computer, &args.keytab) {
-        (Some(computer), _) => computer.config(&names, kdc)?,
-        (None, Some(keytab)) => kerberos::server_config(keytab, &names, kdc)?,
-        (None, None) => anyhow::bail!("neither --keytab nor --computer"),
-    });
+    let keytab = args.keytab.map(|keytab| kerberos::server_config(&keytab, &names, kdc)).transpose()?;
+    let computer = computer::Keeper::open(args.computer, keytab, names.clone(), args.kdc)?;
+    let names = with_short(computer.name().map(str::to_owned).into_iter().chain(names).collect());
+    let (to_clients, config) = watch::channel(computer.config()?);
+    let (to_check, state) = watch::channel(computer.state());
     let name = names.first().map_or("macos-rdp-server", String::as_str);
     let (tls, public_key) = tls::acceptor(&args.cert_dir, name)?;
     let check = check_agents(&args.agent_identifier)?;
     let clients = TcpListener::bind(args.listen).await.with_context(|| args.listen.to_string())?;
     info!(listen = %args.listen, "ready");
     let local = tokio::task::LocalSet::new();
-    if let Some(computer) = computer {
-        local.spawn_local(computer.run(names.clone(), args.kdc, to_clients));
-    }
-    let service = run(clients, names, Security::Kerberos(tls, public_key, config), Places::new(&args.run), ROOT, check);
+    local.spawn_local(computer.run(to_clients, to_check));
+    let security = Security::Kerberos(tls, public_key, Domain { config, computer: state });
+    let service = run(clients, names, security, Places::new(&args.run), ROOT, check);
     local.run_until(service).await
 }

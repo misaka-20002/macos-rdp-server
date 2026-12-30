@@ -12,6 +12,7 @@ struct SetupView: View {
     var body: some View {
         Form {
             if service.state != .missing { checks }
+            if service.state != .older { ComputerSection(service: service) }
             settings
             if service.state == .current, service.door != .none { door }
             if service.state != .missing { people }
@@ -76,7 +77,7 @@ struct SetupView: View {
             TextField(L("端口", "Port"), text: $service.port)
             TextField(L("域控制器", "Domain controller"), text: $service.kdc, prompt: Text(L("自动查找", "Found automatically")))
             LabeledContent("Keytab") {
-                Text(service.keytab?.lastPathComponent ?? (service.state == .missing ? L("还没选", "None yet") : L("保持现在的", "As it is")))
+                Text(service.keytab?.lastPathComponent ?? (service.hasKeytab ? L("保持现在的", "As it is") : L("没有", "None")))
                     .foregroundStyle(.secondary)
                 Button(L("选择…", "Choose…")) { choosesKeytab = true }
             }
