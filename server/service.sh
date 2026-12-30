@@ -300,7 +300,8 @@ take() {
     pkill -KILL -f "$server" || true
     listen 3389 || { echo "the main service doesn't get port 3389" >&2; exit 1; }
     trap - EXIT
-    nohup /bin/bash "$D/service.sh" watch < /dev/null >> "$LOGS/take.log" 2>&1 &
+    # Not with nohup, which fails when it has no login session, as from the setup window.
+    (trap '' HUP; exec /bin/bash "$D/service.sh" watch) < /dev/null >> "$LOGS/take.log" 2>&1 &
     echo "The main service has port 3389. Connect within 10 minutes, or it goes back by itself."
 }
 

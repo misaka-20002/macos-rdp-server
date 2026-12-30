@@ -60,6 +60,8 @@ struct Mac {
     /// The agents that run, and their permits.
     agents: BTreeMap<u32, Option<u32>>,
     card: Option<u32>,
+    /// The PIN is on its way.
+    typing: bool,
     clients: BTreeMap<u32, (u32, Shows)>,
     ended: Vec<(u32, Reason)>,
     /// What a person answers. None is silence.
@@ -86,6 +88,7 @@ impl Mac {
             locked: BTreeMap::from([(ANN, true), (BOB, true)]),
             agents: BTreeMap::new(),
             card: None,
+            typing: false,
             clients: BTreeMap::new(),
             ended: Vec::new(),
             answer: Some(true),
@@ -155,6 +158,7 @@ impl Mac {
     }
 
     fn says(&mut self, event: Event) {
+        self.typing &= !matches!(event, Event::CardOpened | Event::CardRefused);
         for order in self.turns.handle(self.now, event) {
             self.does(order);
         }
@@ -183,6 +187,7 @@ impl Mac {
             }
             Order::TypePin { uid } => {
                 let card = self.card.expect("a card");
+                self.typing = true;
                 assert!(uid == LOGIN_WINDOW && self.screen.is_none() || uid == card && self.locked[&uid]);
                 if self.refuses > 0 {
                     self.refuses -= 1;
@@ -191,7 +196,10 @@ impl Mac {
                 self.after(1000, Later::Says(Event::CardOpened));
                 self.after(1500, if uid == LOGIN_WINDOW { Later::LogIn(card) } else { Later::Locked(card, false) });
             }
-            Order::TakeCardOut => assert!(self.card.take().is_some(), "no card"),
+            Order::TakeCardOut => {
+                assert!(!self.typing, "macOS takes the PIN for a password");
+                assert!(self.card.take().is_some(), "no card");
+            }
             Order::StartAgent { uid } => self.after(1000, Later::AgentStarts(uid)),
             Order::EndSession { uid } => {
                 self.known.borrow_mut().desktops.remove(&uid);
@@ -448,6 +456,28 @@ fn the_login_window_opens_no_other_account_for_a_client() {
     assert_eq!(mac.page(1), Page::Failed(Trouble::WrongAccount));
     mac.runs(2.0);
     assert!(mac.locked[&ANN]);
+}
+
+/// As mstsc does when its window was still open: it connects by itself, leaves at once, and a new one comes.
+#[test]
+fn the_card_stays_while_the_pin_is_typed() {
+    for millis in [100, 900, 3000] {
+        let mut mac = Mac::new();
+        mac.comes(1, ANN);
+        mac.runs(15.0);
+        mac.leaves(1);
+        mac.runs(60.0);
+        mac.log.clear();
+        mac.comes(2, ANN);
+        while !mac.log.iter().any(|order| matches!(order, Order::TypePin { .. })) {
+            mac.runs(0.1);
+        }
+        mac.leaves(2);
+        mac.runs(millis as f32 / 1000.0);
+        mac.comes(3, ANN);
+        mac.runs(20.0);
+        assert_eq!(mac.desktop(3), Some(ANN), "{millis}");
+    }
 }
 
 #[test]

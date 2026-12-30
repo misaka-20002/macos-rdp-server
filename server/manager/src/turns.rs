@@ -43,6 +43,8 @@ const CARD_TIME: Duration = Duration::from_secs(20);
 const FIELD_TIME: Duration = Duration::from_millis(1500);
 /// How long the PIN may take to be typed and used.
 const PIN_TIME: Duration = Duration::from_secs(9);
+/// How long the card stays for a PIN that is on its way. Without the card, macOS would take the PIN for a wrong password.
+const TYPE_TIME: Duration = Duration::from_secs(5);
 /// How long the desktop may take to open after the card did its part.
 const OPEN_TIME: Duration = Duration::from_secs(8);
 /// How long the card stays after that, for the keychain.
@@ -221,6 +223,8 @@ pub struct Turns<F> {
     /// The card is in the reader, until then if the time is known.
     card_in: bool,
     card_out: Option<Instant>,
+    /// A PIN is being typed until then.
+    typing: Option<Instant>,
     last_number: u32,
     orders: Vec<Order>,
 }
@@ -238,6 +242,7 @@ impl<F: Facts> Turns<F> {
             stray: None,
             card_in: false,
             card_out: None,
+            typing: None,
             last_number: 0,
             orders: Vec::new(),
         }
@@ -262,8 +267,14 @@ impl<F: Facts> Turns<F> {
                 }
             }
             Event::CardRead => self.card(|card| (card == Card::Inserting).then_some(Card::Read)),
-            Event::CardOpened => self.card(|card| (card != Card::Done).then_some(Card::Opened)),
-            Event::CardRefused => self.card_refused(),
+            Event::CardOpened => {
+                self.typing = None;
+                self.card(|card| (card != Card::Done).then_some(Card::Opened));
+            }
+            Event::CardRefused => {
+                self.typing = None;
+                self.card_refused();
+            }
             Event::CardFailed => self.card(|_| Some(Card::Done)),
             Event::Tick => {}
         }
@@ -858,6 +869,10 @@ impl<F: Facts> Turns<F> {
         let next = match card {
             Card::Untried if self.facts.has_card(person.uid) => {
                 self.take_card_out();
+                if self.card_in {
+                    // It has to stay a moment for the client before.
+                    return true;
+                }
                 self.card_in = true;
                 self.orders.push(Order::InsertCard(person.clone()));
                 Card::Inserting
@@ -866,6 +881,7 @@ impl<F: Facts> Turns<F> {
             Card::Inserting if waited > CARD_TIME => Card::Done,
             Card::Read if waited >= FIELD_TIME => {
                 self.orders.push(Order::TypePin { uid: at });
+                self.typing = Some(self.now + TYPE_TIME);
                 Card::Typed(1)
             }
             Card::Typed(tries) if waited >= PIN_TIME + FIELD_TIME => {
@@ -873,6 +889,7 @@ impl<F: Facts> Turns<F> {
                     Card::Done
                 } else {
                     self.orders.push(Order::TypePin { uid: at });
+                    self.typing = Some(self.now + TYPE_TIME);
                     Card::Typed(tries + 1)
                 }
             }
@@ -1005,6 +1022,10 @@ impl<F: Facts> Turns<F> {
     }
 
     fn take_card_out(&mut self) {
+        if let (true, Some(until)) = (self.card_in, self.typing.filter(|until| self.now < *until)) {
+            self.card_out = Some(until);
+            return;
+        }
         self.card_out = None;
         if std::mem::take(&mut self.card_in) {
             self.orders.push(Order::TakeCardOut);

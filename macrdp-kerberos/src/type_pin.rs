@@ -47,8 +47,11 @@ pub fn type_pin(pin: &str) -> bool {
         }
         sleep(Duration::from_millis(25));
     };
-    // Without a client, nothing else has.
+    // A lock screen that nobody used for 30 seconds rests: it takes keys, but not the Return, until macOS hears of a
+    // user. That goes for displays that aren't asleep yet too.
+    crate::virtual_display::wake_display();
     crate::virtual_display::wake_displays_and_wait(Duration::from_secs(3));
+    sleep(Duration::from_millis(600));
     TYPING.store(true, Ordering::Relaxed);
     let _typing = Typing;
     for flags in [CGEventFlags::CGEventFlagShift, CGEventFlags::empty()] {
