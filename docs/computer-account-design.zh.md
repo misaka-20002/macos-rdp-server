@@ -1,6 +1,6 @@
 # 计算机账户方案
 
-状态：方案。第 0 步的试验程序（`server/connection/examples/computer_account.rs`）在 Samba 的测试域和真实的 Windows 域里都全部通过：登录、马上换两次密码、“用户对用户”登录。第 1 步也写好了（`server/connection/src/computer.rs`，用 `--computer <文件>` 代替 `--keytab`），用假的域控制器和 Samba 的测试域试过；安装脚本和设置窗口还不会用它。确定后再译成英文。
+状态：方案。第 0 步的试验程序（`server/connection/examples/computer_account.rs`）在 Samba 的测试域和真实的 Windows 域里都全部通过：登录、马上换两次密码、“用户对用户”登录。第 1 步也写好了（`server/connection/src/computer.rs`，用 `--computer <文件>` 代替 `--keytab`），用假的域控制器和 Samba 的测试域试过。第 2 步也通过了：在真实的 Windows 域里，mstsc（`/remoteGuard`）用这个账户登录并看到说明页；连着的时候更换密码不断线，这一点是在测试域里用 FreeRDP 试的。安装脚本和设置窗口还不会用它。确定后再译成英文。
 
 目标：不再需要在 AD 里手工建服务账户、运行 `ktpass`、传 keytab。Mac 在 AD 里是一台普通的计算机，和 Windows 主机一样；密钥只在 Mac 上，自己定期更换。
 
@@ -125,7 +125,7 @@ Linux 上的 Samba（`net ads join`）、[adcli](https://gitlab.freedesktop.org/
 |---|---|---|
 | **0. 试验** | 一个小命令行程序：加入、换密码、用新密码登录。用一个新的测试账户和新名字，不碰现在的服务和 SPN | 在真实的域里三步都成功 |
 | **1. 状态和更换** | `computer.rs` 和 `sspi-kerberos` 的改动 | 用假的域控制器测试：在每一步断掉，重启后都还能登录 |
-| **2. 真连接** | 另起一个只到登录为止的试验程序（3394，测试名字），正式服务照常运行 | mstsc 登录成功并看到一页说明；连着的时候更换密码不断线 |
+| **2. 真连接** | 另起一个只到登录为止的连接服务（3394，测试名字，没有主管），正式服务照常运行 | mstsc 登录成功并看到一页说明；连着的时候更换密码不断线 |
 | **3. 设置窗口** | 加入、检查、重新加入、10 分钟自动退回 | 从 keytab 换过来，再退回去 |
 | **4. 说明** | 更新配置指南 | 按指南从头做一遍 |
 
