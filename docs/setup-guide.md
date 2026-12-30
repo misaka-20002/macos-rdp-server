@@ -21,7 +21,7 @@ Replace the names in the examples with your own:
 
 - macOS 14 or later. Touch with several fingers needs macOS 27.
 - All of Xcode, not only its command line tools, and [Rust](https://rustup.rs).
-- An Apple developer certificate in the keychain (Developer ID Application or Apple Development). Make one in Xcode → Settings → Accounts.
+- For the drivers (speaker, microphone, camera, passkeys, touch screen): a paid Apple Developer account and its certificate in the keychain, made in Xcode → Settings → Accounts. Without one, you sign with a certificate that you make yourself in 3.2.
 - An administrator account, and a Mac account of their own for everyone who shares the Mac.
 - Mains power, and a network cable if possible.
 
@@ -72,7 +72,17 @@ The drivers of the next step also need a capability: register this App ID under 
 server/trial.sh build
 ```
 
-The drivers for the speaker, microphone, camera, passkeys and touch screen need a paid Apple Developer account. Without one, or if signing makes the build fail, build without them:
+The drivers for the speaker, microphone, camera, passkeys and touch screen need a paid Apple Developer account. If signing them makes the build fail, build without them, as below.
+
+**Without an Apple developer certificate**, make one of your own first. It is only for this Mac and has no name of a person on it. This way is new, and nobody has gone through it on a real Mac yet:
+
+```bash
+server/trial.sh certificate
+```
+
+When macOS asks whether `codesign` may use the key, type your login password and choose "Always Allow". Keep the certificate ("macOS RDP self-signed" in Keychain Access): only what it signed can update what it signed. Whoever can use its key can make programs that the service takes for its own.
+
+Build without the drivers:
 
 ```bash
 DRIVERS=0 server/trial.sh build

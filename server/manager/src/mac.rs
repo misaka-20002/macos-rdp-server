@@ -47,7 +47,7 @@ pub async fn run(args: Args) -> Result<()> {
         ensure!(info.is_dir() && info.uid() == owner && info.mode() & 0o022 == 0, "{} is open to others", folder.display());
     }
     let signed = |identifier: &str| {
-        Provider::of_this_team(identifier).context("this program isn't signed by a developer team")
+        Provider::of_this_signer(identifier).context("this program isn't signed with a certificate")
     };
     let mac = ThisMac {
         service_uid: args.service_uid,

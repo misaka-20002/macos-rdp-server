@@ -21,7 +21,7 @@
 
 - macOS 14 或更新。触摸屏的多指操作要 macOS 27。
 - 完整的 Xcode（只有命令行工具不够）和 [Rust](https://rustup.rs)。
-- 钥匙串里有 Apple 开发者证书（Developer ID Application 或 Apple Development），在 Xcode → Settings → Accounts 里建立。
+- 要用驱动（扬声器、麦克风、摄像头、通行密钥、触摸屏）的话：付费的 Apple 开发者账户，以及钥匙串里它的证书，在 Xcode → Settings → Accounts 里建立。没有的话，用 3.2 里自己做的证书签名。
 - 一个管理员账户。共用的每个人还要有自己的 Mac 账户。
 - 接电源，最好用网线。
 
@@ -72,7 +72,17 @@ echo com.example.macos-rdp-server > app-id
 server/trial.sh build
 ```
 
-扬声器、麦克风、摄像头、通行密钥和触摸屏的驱动要付费的 Apple 开发者账户。没有的话，或者因为签名编译失败时，不带它们编译：
+扬声器、麦克风、摄像头、通行密钥和触摸屏的驱动要付费的 Apple 开发者账户。因为签名编译失败时，按下面的办法不带它们编译。
+
+**没有 Apple 开发者证书时**，先自己做一张。它只用于这台 Mac，上面没有人名。这个办法是新的，还没有在真机上走过：
+
+```bash
+server/trial.sh certificate
+```
+
+macOS 问 `codesign` 能不能使用钥匙时，输入登录密码并选“始终允许”。这张证书（“钥匙串访问”里的“macOS RDP self-signed”）要留着：用它签名装上的，只有用它签名的版本才能更新。谁能用它的私钥，谁就能做出被服务当成自己人的程序。
+
+不带驱动编译：
 
 ```bash
 DRIVERS=0 server/trial.sh build

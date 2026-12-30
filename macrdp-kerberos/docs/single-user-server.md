@@ -51,9 +51,8 @@ without installing it.
 
 `packaging-kerberos/release.sh` makes the disk image for other people's Macs, signed with a Developer ID certificate and
 notarized by Apple, with its checksum and a Homebrew cask. It is built with `PASSKEYS=0`: the virtual security key, touch
-screen and microphone only have Apple's development entitlements, so they don't run on other Macs. Pushing a tag
-`v<version>` does the same on GitHub and makes a draft release; `.github/workflows/release.yml` lists the secrets that
-this needs. For `brew install`, put the cask in a repository named `homebrew-<name>`. The settings app looks for a newer
+screen and microphone only have Apple's development entitlements, so they don't run on other Macs. Nothing
+does this on GitHub any more: its releases are for the server for several people. For `brew install`, put the cask in a repository named `homebrew-<name>`. The settings app looks for a newer
 release when asked and opens its page; it doesn't install anything.
 
 ## Use

@@ -8,8 +8,9 @@
 
 use std::os::fd::AsRawFd as _;
 
+use core_foundation::array::CFArray;
 use core_foundation::base::{CFType, TCFType as _};
-use core_foundation::data::CFData;
+use core_foundation::data::{CFData, CFDataRef};
 use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
 use core_foundation::string::{CFString, CFStringRef};
 
@@ -20,6 +21,8 @@ extern "C" {
     static kSecGuestAttributeAudit: CFStringRef;
     static kSecCodeInfoIdentifier: CFStringRef;
     static kSecCodeInfoTeamIdentifier: CFStringRef;
+    static kSecCodeInfoCertificates: CFStringRef;
+    fn SecCertificateCopyData(certificate: SecRef) -> CFDataRef;
     fn SecCodeCopySelf(flags: u32, code: *mut SecRef) -> i32;
     fn SecCodeCopyGuestWithAttributes(
         host: SecRef,
@@ -30,6 +33,10 @@ extern "C" {
     fn SecCodeCopySigningInformation(code: SecRef, flags: u32, info: *mut CFDictionaryRef) -> i32;
     fn SecRequirementCreateWithString(text: CFStringRef, flags: u32, requirement: *mut SecRef) -> i32;
     fn SecCodeCheckValidity(code: SecRef, flags: u32, requirement: SecRef) -> i32;
+}
+
+extern "C" {
+    fn CC_SHA1(data: *const std::ffi::c_void, len: u32, digest: *mut u8) -> *mut u8;
 }
 
 const SIGNING_INFORMATION: u32 = 1 << 1; // kSecCSSigningInformation
@@ -69,10 +76,27 @@ fn satisfies(token: &[u32; 8], requirement: &str) -> bool {
     }
 }
 
-/// The identifier and the team in this program's signature.
+/// What `certificate` is called in a code requirement.
+fn sha1(certificate: &CFType) -> Option<String> {
+    let mut digest = [0u8; 20];
+    // SAFETY: the certificates in a signature are SecCertificates, a Copy function's object is ours, and the buffer has
+    // the size of a SHA-1 digest.
+    unsafe {
+        let data = SecCertificateCopyData(certificate.as_CFTypeRef());
+        if data.is_null() {
+            return None;
+        }
+        let data = CFData::wrap_under_create_rule(data);
+        CC_SHA1(data.bytes().as_ptr().cast(), u32::try_from(data.bytes().len()).ok()?, digest.as_mut_ptr());
+    }
+    Some(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// The identifier in this program's signature, and what a program signed by the same people satisfies: the developer team
+/// that Apple gave a certificate, or else the certificate itself, which people can make on their own.
 fn this_program() -> Option<(String, String)> {
     // SAFETY: valid objects in, out pointers that live through each call, and constants of the framework.
-    let (info, identifier, team) = unsafe {
+    let (info, identifier, team, certificates) = unsafe {
         let code = owned(|out| SecCodeCopySelf(0, out))?;
         let info =
             owned(|out| SecCodeCopySigningInformation(code.as_CFTypeRef(), SIGNING_INFORMATION, out.cast()))?;
@@ -80,32 +104,39 @@ fn this_program() -> Option<(String, String)> {
             CFDictionary::<CFString, CFType>::wrap_under_get_rule(info.as_CFTypeRef().cast()),
             CFString::wrap_under_get_rule(kSecCodeInfoIdentifier),
             CFString::wrap_under_get_rule(kSecCodeInfoTeamIdentifier),
+            CFString::wrap_under_get_rule(kSecCodeInfoCertificates),
         )
     };
     let text = |key| Some(info.find(key)?.downcast::<CFString>()?.to_string());
-    Some((text(&identifier)?, text(&team)?))
+    let signer = if let Some(team) = text(&team) {
+        format!(r#"anchor apple generic and certificate leaf[subject.OU] = "{team}""#)
+    } else {
+        let certificates = info.find(&certificates)?.downcast::<CFArray>()?;
+        // SAFETY: an array of objects, which holds on to them. The first is the one that signed.
+        let leaf = unsafe { CFType::wrap_under_get_rule(*certificates.get(0)?) };
+        format!(r#"certificate leaf = H"{}""#, sha1(&leaf)?)
+    };
+    Some((text(&identifier)?, signer))
 }
 
 /// How the app's passkey provider is signed.
 pub struct Provider(String);
 
 impl Provider {
-    /// `None` for a build without a team's signature, which nothing can be compared with.
+    /// `None` for a build that no certificate signed, which nothing can be compared with.
     pub fn of_this_app() -> Option<Self> {
-        let (identifier, team) = this_program()?;
-        Some(Self::of_team(&team, &format!("{identifier}.passkeys")))
+        let (identifier, signer) = this_program()?;
+        Some(Self::new(&signer, &format!("{identifier}.passkeys")))
     }
 
-    /// The program `identifier` of the team that signed this one.
+    /// The program `identifier`, signed by the same people as this one.
     #[allow(dead_code)]
-    pub fn of_this_team(identifier: &str) -> Option<Self> {
-        Some(Self::of_team(&this_program()?.1, identifier))
+    pub fn of_this_signer(identifier: &str) -> Option<Self> {
+        Some(Self::new(&this_program()?.1, identifier))
     }
 
-    fn of_team(team: &str, identifier: &str) -> Self {
-        Self(format!(
-            r#"anchor apple generic and certificate leaf[subject.OU] = "{team}" and identifier "{identifier}""#
-        ))
+    fn new(signer: &str, identifier: &str) -> Self {
+        Self(format!(r#"{signer} and identifier "{identifier}""#))
     }
 
     pub fn is_peer(&self, socket: &tokio::net::UnixStream) -> bool {

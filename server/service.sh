@@ -219,20 +219,37 @@ job() {
     chmod 644 "$file"
 }
 
-team() { { codesign -dv "$1" 2>&1 || true; } | sed -n 's/^TeamIdentifier=//p'; }
+# Who signed the program $1: the ID of a developer team, or else the SHA-1 of the certificate, as of one that people made
+# on their own.
+signer() {
+    local team folder
+    team="$({ codesign -dv "$1" 2>&1 || true; } | sed -n 's/^TeamIdentifier=//p')"
+    if [[ "$team" =~ ^[A-Z0-9]{10}$ ]]; then echo "$team"; return; fi
+    folder="$(mktemp -d)"
+    if codesign -d --extract-certificates="$folder/c" "$1" 2> /dev/null && [ -s "$folder/c0" ]; then
+        shasum -a 1 "$folder/c0" | cut -d ' ' -f 1
+    fi
+    rm -rf "$folder"
+}
 
-# The programs in folder $1, whose agent has the App ID $2, are ours, unchanged, and of the same developer team as those
+# The code requirement for what $1, as "signer" prints it, signed.
+by() {
+    if [ "${#1}" = 10 ]; then echo "anchor apple generic and certificate leaf[subject.OU] = \"$1\""
+    else echo "certificate leaf = H\"$1\""; fi
+}
+
+# The programs in folder $1, whose agent has the App ID $2, are ours, unchanged, and signed by the same people as those
 # before.
 ours() {
     local team before program
-    team="$(team "$1/manager")"
-    [[ "$team" =~ ^[A-Z0-9]{10}$ ]] || { echo "the programs aren't signed by a developer team" >&2; exit 1; }
+    team="$(signer "$1/manager")"
+    [[ "$team" =~ ^([A-Z0-9]{10}|[0-9a-f]{40})$ ]] || { echo "the programs aren't signed with a certificate" >&2; exit 1; }
     before="$(cat "$D/team" 2> /dev/null || true)"
     [ -z "$before" ] || [ "$team" = "$before" ] ||
-        { echo "the programs are signed by the team $team, not $before as before" >&2; exit 1; }
+        { echo "the programs are signed by $team, not by $before as before" >&2; exit 1; }
     for program in "manager:$MANAGER" "connection:$CONNECTION" "Session Agent.app:$2" \
         "macOS RDP Admin Console.app:$ID.admin-console" "macOS RDP.app:$2"; do
-        codesign --verify --strict -R="anchor apple generic and identifier \"${program#*:}\" and certificate leaf[subject.OU] = \"$team\"" \
+        codesign --verify --strict -R="$(by "$team") and identifier \"${program#*:}\"" \
             "$1/${program%%:*}" || { echo "${program%%:*} was changed after it was signed" >&2; exit 1; }
     done
     echo "$team" > "$D/team"

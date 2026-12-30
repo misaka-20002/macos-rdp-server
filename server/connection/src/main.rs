@@ -393,7 +393,7 @@ async fn run(
 /// Agents run as people, or as root at the login window.
 #[cfg(target_os = "macos")]
 fn check_agents(identifier: &str) -> Result<peers::Check> {
-    let agent = peer_signature::Provider::of_this_team(identifier).context("this program isn't signed by a developer team")?;
+    let agent = peer_signature::Provider::of_this_signer(identifier).context("this program isn't signed with a certificate")?;
     Ok(Box::new(move |peer| {
         let uid = peer.peer_cred().ok()?.uid();
         ((uid == 0 || uid >= 500) && agent.is_peer(peer)).then_some(uid)

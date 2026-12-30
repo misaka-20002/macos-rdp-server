@@ -21,8 +21,8 @@ client's clipboard holds nothing of the Mac. The login window has none of them. 
 "Remote Audio" speaker, or else is captured from macOS. One of them failing leaves the rest as it was.
 
 An agent sends pictures only while the manager's permit and the connection service's wish have the same number. It locks
-its desktop by itself if the manager goes away. The manager and the service take only programs of the same developer
-team, each in the account that it belongs to.
+its desktop by itself if the manager goes away. The manager and the service take only programs signed by the same
+developer team, or with the same certificate if people made it on their own, each in the account that it belongs to.
 
 The manager also checks the whole setup (`manager/src/check.rs`): the connection service gets a ticket from the domain
 with the Mac's computer account, as a logon does, the agents say what macOS allows them, and the manager looks at the accounts and the
@@ -43,6 +43,10 @@ sudo ./trial.sh on --computer account.json --names mac.example.com     # service
 ./trial.sh check         # for administrators: says what works, and what to do about the rest
 sudo ./trial.sh off
 ```
+
+Releases have no programs, only `get.sh`: it gets the source of the release, makes a certificate if there is no Apple one,
+builds and opens the Admin Console. A pushed tag `v<version in Cargo.toml>` makes a draft of one
+(`.github/workflows/release.yml`).
 
 `NOTARY_PROFILE=<name> ./trial.sh package` makes a disk image of the Admin Console for other Macs, without the drivers
 (not tried yet). It publishes nothing.

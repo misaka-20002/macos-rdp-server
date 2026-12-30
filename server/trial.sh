@@ -4,6 +4,9 @@
 #                                  touch screen, speaker, microphone, camera and passkeys, which need Xcode and a paid
 #                                  developer account. With VIRTUAL_HID=1 as well, there is a touch screen without one,
 #                                  but macOS only runs that with System Integrity Protection off (not tested)
+#   trial.sh certificate           makes a certificate of your own to sign with, in your login keychain, for a Mac without
+#                                  an Apple developer certificate. "build" then leaves out the drivers. Keep it: only what
+#                                  it signed can update what it signed
 #   trial.sh package               the Admin Console for other Macs like this one, notarized by Apple, as a disk image in
 #                                  target/package. Without the drivers, which only run on Macs of the developer account.
 #                                  Needs a Developer ID Application certificate, and NOTARY_PROFILE=<name>, made once with
@@ -35,13 +38,48 @@ reader() {
     codesign "${SIGN[@]}" --options runtime -s "$2" "$1"
 }
 
+OWN="macOS RDP self-signed"
+# The SHA-1 of the certificate that "certificate" made. macOS doesn't call it valid, as nobody vouches for it.
+own() { security find-identity -p codesigning | awk -v name="\"$OWN\"" 'index($0, name) { id = $2 } END { print id }'; }
+
+certificate() {
+    local folder password
+    if [ -n "$(own)" ]; then echo "there is one already: $OWN"; return; fi
+    umask 077
+    folder="$(mktemp -d)"
+    trap 'rm -rf "'"$folder"'"' EXIT
+    cat > "$folder/config" <<CONFIG
+[req]
+distinguished_name = name
+x509_extensions = use
+prompt = no
+[name]
+CN = $OWN
+[use]
+basicConstraints = critical, CA:false
+keyUsage = critical, digitalSignature
+extendedKeyUsage = critical, codeSigning
+CONFIG
+    # macOS's own openssl: what a newer one writes, the keychain may not read.
+    /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 7300 -config "$folder/config" \
+        -keyout "$folder/key" -out "$folder/certificate" 2> /dev/null
+    # Only for the way into the keychain.
+    password="$(/usr/bin/openssl rand -hex 16)"
+    /usr/bin/openssl pkcs12 -export -inkey "$folder/key" -in "$folder/certificate" -name "$OWN" \
+        -out "$folder/both.p12" -passout "pass:$password"
+    security import "$folder/both.p12" -P "$password" -T /usr/bin/codesign > /dev/null
+    [ -n "$(own)" ] || { echo "the certificate isn't in the keychain" >&2; exit 1; }
+    echo "made the certificate: $OWN"
+}
+
 build() {
     local identity team app="$OUT/Session Agent.app" app_id
     # macOS gives it the permissions for Screen Recording and Accessibility, and shows them under its name.
     app_id="$($PARTS/app-id.sh)"
     identity="${CODESIGN_IDENTITY:-$(security find-identity -v -p codesigning |
         awk '/Developer ID Application/ {d=$2} /Apple Development/ {a=$2} END {print d ? d : a}')}"
-    [ -n "$identity" ] || { echo "no Apple developer certificate" >&2; exit 1; }
+    [ -n "$identity" ] || identity="$(own)"
+    [ -n "$identity" ] || { echo "no Apple developer certificate, and none of your own: see trial.sh certificate" >&2; exit 1; }
     cargo build --release --locked
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
     cp target/release/agent "$app/Contents/MacOS/agent"
@@ -62,6 +100,15 @@ PLIST
     codesign "${SIGN[@]}" --options runtime -s "$identity" --identifier "$CONNECTION" "$OUT/connection"
     codesign "${SIGN[@]}" --options runtime -s "$identity" --identifier "$MANAGER" "$OUT/manager"
     team="$(codesign -dv "$OUT/manager" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
+    local signer="anchor apple generic and certificate leaf[subject.OU] = \"$team\""
+    if [[ ! "$team" =~ ^[A-Z0-9]{10}$ ]]; then
+        [ "${DRIVERS:-0}" = 0 ] || { echo "the drivers need an Apple developer certificate" >&2; exit 1; }
+        echo "without the drivers, which need an Apple developer certificate"
+        DRIVERS=0
+        codesign -d --extract-certificates="$OUT/certificate" "$OUT/manager" 2> /dev/null
+        signer="certificate leaf = H\"$(shasum -a 1 "$OUT/certificate0" | cut -d ' ' -f 1)\""
+        rm -f "$OUT/certificate"[0-9]
+    fi
     # The virtual touch screen and installing drivers need entitlements, which macOS takes only with a profile.
     local entitled=() stub='' camera='' microphone='' profile="$OUT/profile"
     rm -f "$OUT/entitlements" "$profile" "$app/Contents/embedded.provisionprofile"
@@ -78,7 +125,7 @@ PLIST
     elif [ -n "$AGENT_ENTITLEMENTS" ]; then
         entitled=(--entitlements "$AGENT_ENTITLEMENTS")
     fi
-    local requirement="designated => anchor apple generic and identifier \"$app_id\" and certificate leaf[subject.OU] = \"$team\""
+    local requirement="designated => $signer and identifier \"$app_id\""
     local console="$OUT/macOS RDP Admin Console.app" person
     # The folder may have those of an older version.
     rm -rf "$console" "$OUT/macOS RDP Setup.app"
@@ -136,8 +183,8 @@ package() {
 command="${1:-}"
 [ $# -eq 0 ] || shift
 case "$command" in
-    build | package) "$command" ;;
+    build | certificate | own | package) "$command" ;;
     on) exec ./service.sh on --from "$OUT" "$@" ;;
     off | check) exec ./service.sh "$command" "$@" ;;
-    *) sed -n '2,14s/^# //p' "$0" >&2; exit 2 ;;
+    *) sed -n '2,17s/^# //p' "$0" >&2; exit 2 ;;
 esac
