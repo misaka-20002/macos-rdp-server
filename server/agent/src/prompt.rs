@@ -25,6 +25,8 @@ use tracing::{info, warn};
 /// The programs of macOS that ask for a password. Nobody can change what is in /System.
 const SYSTEM: &str = "/System";
 const ASKS: [&str; 2] = ["SecurityAgent", "coreautha"];
+/// Has the question in a sheet of its own, on macOS 27. It asks for other passwords as well.
+const SETTINGS: &str = "/System/Applications/System Settings.app/Contents/MacOS/System Settings";
 /// These want the password of a keychain, which a card can't give.
 const KEYCHAINS: [&str; 3] = ["keychain", "钥匙串", "鑰匙圈"];
 const LOOK: Duration = Duration::from_millis(400);
@@ -102,7 +104,8 @@ impl Part {
 
 /// A window of macOS with a password field.
 struct Window {
-    pid: libc::pid_t,
+    /// Of the window, and of the field, which another program of macOS can have put there.
+    pids: [libc::pid_t; 2],
     number: i64,
     what: String,
     field: Part,
@@ -120,15 +123,26 @@ fn program_of(pid: libc::pid_t) -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf8(buffer).ok()?))
 }
 
-fn asks(program: &Path) -> bool {
-    program.starts_with(SYSTEM) && program.file_name().is_some_and(|name| ASKS.iter().any(|asks| name == *asks))
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// It does nothing but ask.
+    Asks,
+    Settings,
+}
+
+fn kind(program: &Path) -> Option<Kind> {
+    if program == Path::new(SETTINGS) {
+        return Some(Kind::Settings);
+    }
+    let asks = program.starts_with(SYSTEM) && program.file_name().is_some_and(|name| ASKS.iter().any(|asks| name == *asks));
+    asks.then_some(Kind::Asks)
 }
 
 /// The windows of those programs, the front one first, and their process IDs.
-fn windows() -> Vec<(libc::pid_t, i64)> {
+fn windows() -> Vec<(Kind, libc::pid_t, i64)> {
     let options = kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements;
     let Some(list) = copy_window_info(options, kCGNullWindowID) else { return vec![] };
-    let mut programs = Vec::<(libc::pid_t, bool)>::new();
+    let mut programs = Vec::<(libc::pid_t, Option<Kind>)>::new();
     let mut found = Vec::new();
     for window in list.iter() {
         // SAFETY: the list has dictionaries with strings as keys. They live as long as the list.
@@ -141,40 +155,62 @@ fn windows() -> Vec<(libc::pid_t, i64)> {
         // SAFETY: constants of the system.
         let (pid, number) = unsafe { (number(kCGWindowOwnerPID), number(kCGWindowNumber)) };
         let (Some(pid), Some(number)) = (pid.and_then(|pid| libc::pid_t::try_from(pid).ok()), number) else { continue };
-        let known = programs.iter().find(|(other, _)| *other == pid).map(|(_, asks)| *asks);
-        let asks = known.unwrap_or_else(|| {
-            let asks = program_of(pid).is_some_and(|program| asks(&program));
-            programs.push((pid, asks));
-            asks
+        let known = programs.iter().find(|(other, _)| *other == pid).map(|(_, kind)| *kind);
+        let kind = known.unwrap_or_else(|| {
+            let kind = program_of(pid).and_then(|program| kind(&program));
+            programs.push((pid, kind));
+            kind
         });
-        if asks {
-            found.push((pid, number));
+        if let Some(kind) = kind {
+            found.push((kind, pid, number));
         }
     }
     found
 }
 
+/// The sheet in front of a program's windows. Each can have one of its own.
+fn sheet(program: &Part) -> Option<Part> {
+    let sheet = |part: &Part| part.children().into_iter().find(|child| child.text("AXRole").as_deref() == Some("AXSheet"));
+    let mut front = program.children().iter().find_map(sheet)?;
+    for _ in 0..4 {
+        let Some(next) = sheet(&front) else { break };
+        front = next;
+    }
+    Some(front)
+}
+
 /// The one window that asks for a password right now.
 fn window() -> Option<Window> {
-    let windows = windows();
-    let (pid, number) = *windows.first()?;
+    let mut windows = windows();
+    if windows.iter().any(|(kind, ..)| *kind == Kind::Asks) {
+        windows.retain(|(kind, ..)| *kind == Kind::Asks);
+    }
+    let (kind, pid, number) = *windows.first()?;
     // Which of them has the text can't be told.
-    if windows.iter().any(|(other, _)| *other != pid) {
+    if windows.iter().any(|(_, other, _)| *other != pid) {
         return None;
     }
     let (mut what, mut field, mut wants_pin) = (Vec::<String>::new(), None, false);
-    let mut left = vec![Part::program(pid)];
+    let (mut passwords, mut names, mut others) = (0, 0, 0);
+    let program = Part::program(pid);
+    let mut left = vec![if kind == Kind::Settings { sheet(&program)? } else { program }];
     for _ in 0..PARTS {
         let Some(part) = left.pop() else { break };
         if part.is_password_field() {
             let label = ["AXPlaceholderValue", "AXTitle", "AXDescription"].into_iter().filter_map(|name| part.text(name));
             wants_pin |= label.into_iter().any(|label| label.contains("PIN"));
+            passwords += 1;
             field.get_or_insert(part);
             continue;
         }
-        if part.text("AXRole").as_deref() == Some("AXStaticText") {
-            what.extend(part.text("AXValue").filter(|text| !text.trim().is_empty()));
-            continue;
+        match part.text("AXRole").as_deref() {
+            Some("AXStaticText") => {
+                what.extend(part.text("AXValue").filter(|text| !text.trim().is_empty()));
+                continue;
+            }
+            Some("AXTextField") => names += 1,
+            Some("AXCheckBox" | "AXPopUpButton" | "AXRadioButton") => others += 1,
+            _ => {}
         }
         // The first one comes next.
         left.extend(part.children().into_iter().rev());
@@ -185,7 +221,28 @@ fn window() -> Option<Window> {
     if KEYCHAINS.iter().any(|word| keychain.contains(word)) {
         return None;
     }
-    Some(Window { pid, number, what, field: field?, wants_pin })
+    let field = field?;
+    let owner = field.pid().unwrap_or(pid);
+    if kind == Kind::Settings {
+        // The question has the name of the administrator and one password, or the PIN of a card. A new password has two
+        // fields, and that of a network comes with a choice or without a name.
+        let asks = passwords == 1 && others == 0 && (names == 1 || wants_pin);
+        note(number, asks, owner == pid, (passwords, names, others));
+        if !asks {
+            return None;
+        }
+    }
+    Some(Window { pids: [pid, owner], number, what, field, wants_pin })
+}
+
+/// Says once for each sheet with a password what it was taken for, and nothing that is written there.
+fn note(number: i64, asks: bool, own_field: bool, fields: (u32, u32, u32)) {
+    static LAST: Mutex<(i64, bool)> = Mutex::new((0, false));
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    if std::mem::replace(&mut *last, (number, asks)) != (number, asks) {
+        let (passwords, names, others) = fields;
+        info!(asks, own_field, passwords, names, others, "System Settings has a sheet with a password");
+    }
 }
 
 /// The last prompt: its number for the manager, that of its window, and what it said.
@@ -264,7 +321,7 @@ impl Prompts {
                 None => anyhow::bail!("the prompt is gone"),
             }
         };
-        if !has_keys(window.pid) {
+        if !has_keys(window.pids) {
             // SAFETY: an object of Accessibility, a string and a boolean.
             unsafe {
                 let name = CFString::from_static_string("AXFocused");
@@ -274,22 +331,22 @@ impl Prompts {
             std::thread::sleep(Duration::from_millis(300));
         }
         info!(ms = since.elapsed().as_millis(), "the prompt asks for the PIN");
-        anyhow::ensure!(crate::type_pin::type_pin_while(&pin.0, || has_keys(window.pid)), "the prompt doesn't have the keys");
+        anyhow::ensure!(crate::type_pin::type_pin_while(&pin.0, || has_keys(window.pids)), "the prompt doesn't have the keys");
         Ok(())
     }
 
     pub fn dismiss(&self, number: u32) {
         const ESCAPE: u16 = 0x35;
         match self.find(number) {
-            Some(window) if has_keys(window.pid) => crate::type_pin::press_key(ESCAPE),
+            Some(window) if has_keys(window.pids) => crate::type_pin::press_key(ESCAPE),
             _ => warn!("the prompt can't be canceled"),
         }
     }
 }
 
-/// Whether what is typed goes to the password field of this program.
-fn has_keys(pid: libc::pid_t) -> bool {
-    Part::focused().is_some_and(|part| part.pid() == Some(pid) && part.is_password_field())
+/// Whether what is typed goes to the password field of one of these programs.
+fn has_keys(pids: [libc::pid_t; 2]) -> bool {
+    Part::focused().is_some_and(|part| part.pid().is_some_and(|pid| pids.contains(&pid)) && part.is_password_field())
 }
 
 impl Last {
