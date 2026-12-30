@@ -9,7 +9,8 @@
 //!
 //! When an app hides the cursor (full-screen video), WindowServer's cursor
 //! becomes a fully transparent image; the client then gets the hidden system
-//! pointer instead of a transparent bitmap.
+//! pointer instead of a transparent bitmap. An app that captures the mouse
+//! (UTM) leaves the image as it is, and only `CGCursorIsVisible` tells.
 //!
 //! Fallback path: `NSCursor.currentSystemCursor` rendered via
 //! `NSBitmapImageRep`. It also returns cursors set by other processes
@@ -209,7 +210,8 @@ mod macos {
             let Some(cursor) = (unsafe { read_cursor_bitmap() }) else {
                 return;
             };
-            let cursor = (!fully_transparent(&cursor.0)).then_some(cursor);
+            let shown = unsafe { CGCursorIsVisible() } != 0;
+            let cursor = (shown && !fully_transparent(&cursor.0)).then_some(cursor);
 
             // Size and hotspot are hashed too, so identical pixels at different
             // dimensions still register as a shape change.
@@ -553,7 +555,13 @@ mod macos {
         out
     }
 
-    /// An app hiding the cursor leaves WindowServer a cursor image with every alpha at 0.
+    unsafe extern "C" {
+        /// Deprecated without a replacement. It also knows when another
+        /// process hides the cursor (measured on macOS 27.3 with UTM).
+        fn CGCursorIsVisible() -> u32;
+    }
+
+    /// Some apps that hide the cursor leave WindowServer a cursor image with every alpha at 0.
     fn fully_transparent(rgba: &[u8]) -> bool {
         rgba.chunks_exact(4).all(|p| p[3] == 0)
     }
