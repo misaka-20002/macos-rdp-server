@@ -26,7 +26,7 @@ fn is_used(recorder: Recorder) -> Option<bool> {
     }
 }
 
-/// In a process of its own: what changes about the devices, and even which ones there are, reaches a process only through
+/// In a process of its own: that a camera comes or goes, as when its extension is replaced, reaches a process only through
 /// the run loop of its main thread, and the agent's doesn't have one. Writes 0 or 1 each time that it changes, until
 /// nobody reads it.
 pub fn run(recorder: Recorder) -> i32 {
