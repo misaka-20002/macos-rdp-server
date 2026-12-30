@@ -10,7 +10,7 @@ Without Active Directory, choose "A separate password" in the settings.
 
 **To share a Mac between several people, start with the [setup guide](docs/setup-guide.md)
 ([中文](docs/setup-guide.zh.md)).** It sets up the service in `server`. The rest of this page is about the older server for
-one person in `macrdp-kerberos`, whose app and drivers that service uses.
+one person in `macrdp-kerberos`, part of whose code, and whose drivers, that service has too.
 
 | Feature | Status |
 | --- | --- |

@@ -16,11 +16,13 @@
 # "on" installs, for everyone on this Mac:
 #   - the hidden account _macrdp, which runs the connection service and can do nothing else;
 #   - the password of the Mac's computer account, which only that account (and root) can read;
-#   - the manager, which runs as root, and an agent in each login session and at the login window.
+#   - the manager, which runs as root, and an agent in each login session and at the login window;
+#   - the setup window with the drivers, in /Applications, because macOS takes drivers only from there.
 set -euo pipefail
 # Names the jobs and signs the programs without a window. The agent has the App ID of whoever built it.
 ID=io.github.misaka-20002.macos-rdp-server
 D='/Library/Application Support/macrdp-main-service'
+SETUP='/Applications/macOS RDP Setup.app'
 RUN="/var/run/$ID" LOGS=/Library/Logs/macrdp-main-service
 MANAGER=$ID.manager CONNECTION=$ID.connection AGENT=$ID.agent
 ACCOUNT=_macrdp
@@ -61,7 +63,7 @@ stop() {
 off() {
     root
     stop
-    rm -rf "$D"
+    rm -rf "$D" "$SETUP"
     ! dscl . -read "/Users/$ACCOUNT" UniqueID > /dev/null 2>&1 || dscl . -delete "/Users/$ACCOUNT"
     ! dscl . -read "/Groups/$ACCOUNT" PrimaryGroupID > /dev/null 2>&1 || dscl . -delete "/Groups/$ACCOUNT"
     echo "removed; the logs are in $LOGS"
@@ -117,7 +119,7 @@ ours() {
     before="$(cat "$D/team" 2> /dev/null || true)"
     [ -z "$before" ] || [ "$team" = "$before" ] ||
         { echo "the programs are signed by the team $team, not $before as before" >&2; exit 1; }
-    for program in "manager:$MANAGER" "connection:$CONNECTION" "Session Agent.app:$2"; do
+    for program in "manager:$MANAGER" "connection:$CONNECTION" "Session Agent.app:$2" "macOS RDP Setup.app:$2"; do
         codesign --verify --strict -R="anchor apple generic and identifier \"${program#*:}\" and certificate leaf[subject.OU] = \"$team\"" \
             "$1/${program%%:*}" || { echo "${program%%:*} was changed after it was signed" >&2; exit 1; }
     done
@@ -154,7 +156,7 @@ join() {
 
 on() {
     root
-    local port=3389 names='' kdc='' keys='' computer='' from='' options=() uid file name value app_id
+    local port=3389 names='' kdc='' keys='' computer='' from='' setup options=() uid file name value app_id
     # What was chosen before. Only root can write there.
     while IFS='=' read -r name value; do
         case "$name" in port) port="$value" ;; names) names="$value" ;; kdc) kdc="$value" ;; esac
@@ -186,6 +188,10 @@ on() {
     ditto "$from/Session Agent.app" "$D/new/Session Agent.app"
     cp "$from/manager" "$from/connection" "$D/new/"
     cp "$HERE/service.sh" "$D/new/"
+    # The window has the programs inside.
+    setup="${from%/Contents/Resources/service}"
+    [ "$setup" != "$from" ] || setup="$from/macOS RDP Setup.app"
+    ditto "$setup" "$D/new/macOS RDP Setup.app"
     chown -R root:wheel "$D/new"
     chmod -R u=rwX,go=rX "$D/new"
     chmod 755 "$D/new/service.sh"
@@ -194,6 +200,12 @@ on() {
     ours "$D/new" "$app_id"
     # Before anything stops.
     [ -z "$computer" ] || join_with "$D/new/connection" "$computer" "$kdc"
+
+    # Not when it installs itself.
+    if [ "$setup" -ef "$SETUP" ]; then rm -rf "$D/new/macOS RDP Setup.app"; else
+        rm -rf "$SETUP"
+        mv "$D/new/macOS RDP Setup.app" "$SETUP"
+    fi
 
     stop
     uid="$(account)"

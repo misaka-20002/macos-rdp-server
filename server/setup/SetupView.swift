@@ -12,6 +12,7 @@ struct SetupView: View {
             if service.state != .older { ComputerSection(service: service) }
             settings
             if service.state != .missing { people }
+            if !service.drivers.isEmpty { drivers }
         }
         .formStyle(.grouped)
         .disabled(service.busy != nil)
@@ -119,6 +120,25 @@ struct SetupView: View {
             }
         } header: {
             Text(L("允许别人连接", "Let someone connect"))
+        }
+    }
+
+    private var drivers: some View {
+        Section {
+            ForEach(Driver.allCases, id: \.self) { driver in
+                LabeledContent(driver.name) {
+                    switch service.drivers[driver] ?? .off {
+                    case .on: sign(.good)
+                    case .waiting: Button(L("打开系统设置", "Open System Settings")) { NSWorkspace.shared.open(driver.settings) }
+                    case .off: Button(L("安装…", "Install…")) { Task { await service.install(driver) } }
+                    }
+                }
+            }
+        } header: {
+            Text(L("设备", "Devices"))
+        } footer: {
+            Text(L("触摸屏不用安装。通行密钥在系统设置的“自动填充与密码”里打开，每个账户各开一次。",
+                   "The touch screen needs no installation. Passkeys are turned on under AutoFill & Passwords in System Settings, once in each account."))
         }
     }
 

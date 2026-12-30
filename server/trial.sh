@@ -1,6 +1,9 @@
 #!/bin/bash
 # The main service on this Mac:
-#   trial.sh build                 builds and signs target/main-service, with the setup window
+#   trial.sh build                 builds and signs target/main-service, with the setup window. DRIVERS=0 leaves out the
+#                                  touch screen, speaker, microphone, camera and passkeys, which need Xcode and a paid
+#                                  developer account. With VIRTUAL_HID=1 as well, there is a touch screen without one,
+#                                  but macOS only runs that with System Integrity Protection off (not tested)
 #   sudo trial.sh on [option ...]  installs what "build" made; the options are those of service.sh
 #   trial.sh check                 says whether everything is in place, for administrators
 #   sudo trial.sh off              removes all of it but the logs
@@ -9,13 +12,13 @@ cd "$(dirname "$0")"
 OUT="$PWD/target/main-service"
 # What the manager and the connection service are signed as. Only the agent has the App ID.
 ID=io.github.misaka-20002.macos-rdp-server
-INSTALLED="/Applications/macOS RDP Server.app"
+PARTS=../macrdp-kerberos/packaging-kerberos
 MANAGER=$ID.manager CONNECTION=$ID.connection
 
 build() {
     local identity team app="$OUT/Session Agent.app" app_id
-    # The installed app's, so that its permissions for Screen Recording and Accessibility count.
-    app_id="$(../macrdp-kerberos/packaging-kerberos/app-id.sh)"
+    # macOS gives it the permissions for Screen Recording and Accessibility.
+    app_id="$($PARTS/app-id.sh)"
     identity="${CODESIGN_IDENTITY:-$(security find-identity -v -p codesigning |
         awk '/Developer ID Application/ {d=$2} /Apple Development/ {a=$2} END {print d ? d : a}')}"
     [ -n "$identity" ] || { echo "no Apple developer certificate" >&2; exit 1; }
@@ -37,26 +40,44 @@ PLIST
     codesign --force --options runtime -s "$identity" --identifier "$CONNECTION" "$OUT/connection"
     codesign --force --options runtime -s "$identity" --identifier "$MANAGER" "$OUT/manager"
     team="$(codesign -dv "$OUT/manager" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
-    # The virtual touch screen needs an entitlement, which macOS takes only with the installed app's profile.
-    local entitled=()
-    rm -f "$OUT/entitlements" "$app/Contents/embedded.provisionprofile"
-    if [ -e "$INSTALLED/Contents/embedded.provisionprofile" ] &&
-        [ "$(plutil -extract CFBundleIdentifier raw "$INSTALLED/Contents/Info.plist")" = "$app_id" ]; then
-        cp "$INSTALLED/Contents/embedded.provisionprofile" "$app/Contents/"
-        codesign -d --entitlements "$OUT/entitlements" --xml "$INSTALLED" 2>/dev/null
+    # The virtual touch screen and installing drivers need entitlements, which macOS takes only with a profile.
+    local entitled=() stub='' camera='' microphone='' profile="$OUT/profile"
+    rm -f "$OUT/entitlements" "$profile" "$app/Contents/embedded.provisionprofile"
+    if [ "${DRIVERS:-1}" = 1 ]; then
+        stub="$($PARTS/passkey-provider/build.sh "$team" "$app_id" 1.0)"
+        camera="$($PARTS/camera-extension/build.sh "$team" "$app_id")"
+        microphone="$($PARTS/microphone-driver/build.sh "$team" "$app_id")"
+        cp "$stub/Contents/embedded.provisionprofile" "$profile"
+        cp "$profile" "$app/Contents/embedded.provisionprofile"
+        codesign -d --entitlements "$OUT/entitlements" --xml "$stub" 2>/dev/null
         entitled=(--entitlements "$OUT/entitlements")
+    elif [ "${VIRTUAL_HID:-0}" = 1 ]; then
+        entitled=(--entitlements $PARTS/virtual-hid.entitlements)
     fi
+    local requirement="designated => anchor apple generic and identifier \"$app_id\" and certificate leaf[subject.OU] = \"$team\""
     codesign --force --options library -s "$identity" ${entitled[@]+"${entitled[@]}"} \
-        -r="designated => anchor apple generic and identifier \"$app_id\" and certificate leaf[subject.OU] = \"$team\"" "$app"
+        -r="$requirement" "$app"
     codesign --verify --strict "$app"
     local setup="$OUT/macOS RDP Setup.app"
     rm -rf "$setup"
-    setup/build.sh "$setup" "$ID.setup"
+    setup/build.sh "$setup" "$app_id"
     mkdir "$setup/Contents/Resources/service"
     cp service.sh "$OUT/"
     ditto "$app" "$setup/Contents/Resources/service/Session Agent.app"
     cp "$OUT/manager" "$OUT/connection" service.sh domain.sh "$setup/Contents/Resources/service/"
-    codesign --force --options runtime -s "$identity" "$setup"
+    entitled=()
+    if [ -n "$stub" ]; then
+        mkdir -p "$setup/Contents/PlugIns" "$setup/Contents/Library/SystemExtensions"
+        ditto "$stub/Contents/PlugIns/PasskeyProvider.appex" "$setup/Contents/PlugIns/PasskeyProvider.appex"
+        ditto "$camera" "$setup/Contents/Library/SystemExtensions/${camera##*/}"
+        ditto "$microphone" "$setup/Contents/Library/SystemExtensions/${microphone##*/}"
+        cp "$profile" "$setup/Contents/embedded.provisionprofile"
+        entitled=(--entitlements "$OUT/entitlements")
+        # Or macOS finds the passkeys there as well.
+        pluginkit -r "$stub/Contents/PlugIns/PasskeyProvider.appex" 2>/dev/null || true
+        rm -rf "$stub" "$(dirname "$stub")/PasskeyProvider.appex"
+    fi
+    codesign --force --options runtime -s "$identity" ${entitled[@]+"${entitled[@]}"} -r="$requirement" "$setup"
     codesign --verify --strict "$setup"
     echo "built $OUT"
 }
@@ -67,5 +88,5 @@ case "$command" in
     build) build ;;
     on) exec ./service.sh on --from "$OUT" "$@" ;;
     off | check) exec ./service.sh "$command" "$@" ;;
-    *) sed -n '2,6s/^# //p' "$0" >&2; exit 2 ;;
+    *) sed -n '2,9s/^# //p' "$0" >&2; exit 2 ;;
 esac

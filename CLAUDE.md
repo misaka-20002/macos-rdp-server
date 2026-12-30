@@ -2,7 +2,7 @@
 
 让 Mac 像一台普通的 Windows 远程桌面主机：几个人各用自己的域账户，用 mstsc 连接，进入各自的桌面，一次一个人。
 
-- **新功能只写在 `server/`**。`macrdp-kerberos/` 里的单人服务不再加功能；新服务用它的一部分代码和应用里的驱动，但不认识它的服务，也没有退回它的办法。
+- **新功能只写在 `server/`**。`macrdp-kerberos/` 里的单人服务不再加功能；新服务用它的一部分代码，并把它的驱动编译进自己的应用，但不认识它的服务，也没有退回它的办法。
 - `ironrdp-kerberos/`、`sspi-kerberos/` 来自上游，改之前看各自的 `CLAUDE.md`。`macrdp-kerberos/CLAUDE.md` 里的发布和安装步骤是上游的，不适用。
 - 不要在 `macrdp-kerberos/` 或 `server/` 运行 `cargo fmt`：现有代码不是那样排的。
 - 每个可选设备（声音、剪贴板、驱动器……）各自启动、各自失败，不能拖垮连接。

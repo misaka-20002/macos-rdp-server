@@ -11,6 +11,7 @@ enum Main {
     static func main() {
         let arguments = CommandLine.arguments
         if arguments.count > 2, arguments[1] == "--render" { exit(render(to: arguments[2], joined: arguments.contains("--joined"))) }
+        if arguments.count > 3, arguments[1] == "--driver" { DriverRequest.run(arguments[2], arguments[3]) }
         let app = NSApplication.shared
         app.delegate = delegate
         app.setActivationPolicy(.regular)
@@ -28,7 +29,7 @@ enum Main {
                     more: "A login card for the account does it for them.", fix: ["pair", "bob"]),
         ], joined: joined)
         let host = NSHostingView(rootView: SetupView(service: service))
-        host.frame = NSRect(x: 0, y: 0, width: 560, height: 1500)
+        host.frame = NSRect(x: 0, y: 0, width: 560, height: 1700)
         let window = NSWindow(contentRect: host.frame, styleMask: .borderless, backing: .buffered, defer: false)
         window.appearance = NSAppearance(named: .aqua)
         window.contentView = host

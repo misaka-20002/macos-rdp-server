@@ -16,7 +16,7 @@ clipboard (with files), sound, the client's drives, printers, microphone, camera
 | `clip` | Between the clipboard messages of `link` and IronRDP's clipboard channel, for the service and the agent |
 
 Clipboard, sound, drives, printers, microphone, camera and authenticator belong to the desktop that the client sees (`connection/src/devices.rs`). While it sees a page, the
-client's clipboard holds nothing of the Mac. The login window has none of them. The sound comes from the installed app's
+client's clipboard holds nothing of the Mac. The login window has none of them. The sound comes from the
 "Remote Audio" speaker, or else is captured from macOS. One of them failing leaves the rest as it was.
 
 An agent sends pictures only while the manager's permit and the connection service's wish have the same number. It locks

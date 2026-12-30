@@ -64,31 +64,21 @@ An App ID belongs to one developer team, so the repository has none, and you cho
 echo com.example.macos-rdp-server > app-id
 ```
 
-The full app of the next step also needs a capability: register this App ID under [Identifiers](https://developer.apple.com/account/resources/identifiers/list) on the developer site, with **HID Virtual Device** ticked. Xcode registers the rest by itself.
+The drivers of the next step also need a capability: register this App ID under [Identifiers](https://developer.apple.com/account/resources/identifiers/list) on the developer site, with **HID Virtual Device** ticked. Xcode registers the rest by itself.
 
-**3.2 The app "macOS RDP Server"**
-
-It brings the drivers for the speaker, microphone, camera, passkeys and touch screen that the service uses. **Install it before you build the service**, which takes its provisioning profile from it.
-
-```bash
-macrdp-kerberos/packaging-kerberos/make-app.sh
-```
-
-The full app needs a paid Apple Developer account. Without one, or if signing makes the build fail, build it without the drivers:
-
-```bash
-PASSKEYS=0 macrdp-kerberos/packaging-kerberos/make-app.sh
-```
-
-Then there is no microphone, camera or passkey, fingers act as the mouse, and the Mac's own speakers play too. Picture, keyboard, mouse, clipboard, drives, printers and sound work as well as with them.
-
-Only its drivers are used here. It also contains an older server for one person: **don't click its "Start", and don't let it start at login**, or it takes port 3389.
-
-**3.3 The service and its setup window**
+**3.2 The service, its drivers and the setup window**
 
 ```bash
 server/trial.sh build
 ```
+
+The drivers for the speaker, microphone, camera, passkeys and touch screen need a paid Apple Developer account. Without one, or if signing makes the build fail, build without them:
+
+```bash
+DRIVERS=0 server/trial.sh build
+```
+
+Then there is no microphone, camera or passkey, fingers act as the mouse, and the Mac's own speakers play too. Picture, keyboard, mouse, clipboard, drives, printers and sound work as well as with them.
 
 ## 4. Install on the Mac
 
@@ -132,9 +122,9 @@ In System Settings → Privacy & Security, turn on **macOS RDP Server** in both 
 
 Once for each Mac is enough, for all accounts. Then click "Check Again" in the setup window.
 
-**4.3 Speaker, microphone and camera (optional)**
+**4.3 Speaker, microphone, camera and passkeys (optional)**
 
-Open `/Applications/macOS RDP Server.app`, click "Install" for each under "Plug-ins", and allow them in System Settings when asked.
+The installation puts the setup window into `/Applications`: from now on open `/Applications/macOS RDP Setup.app`. Under "Devices" in it, click "Install…" for the speaker and microphone and for the camera, and allow them in System Settings when macOS asks. Passkeys are turned on in System Settings → General → AutoFill & Passwords, once in each account.
 
 ## 5. Let people connect
 
@@ -218,7 +208,7 @@ sudo openssl x509 -noout -fingerprint -sha256 -in "/Library/Application Support/
 
 - **To leave**, just close the window. The desktop locks at once, and the programs go on running.
 - **If another person uses the Mac**, a page says so, and you can ask them for it. They have 30 seconds, and no answer is a yes. Their programs go on running.
-- **To update**, quit the setup window, run `git pull`, build again as in step 3 (only 3.3 if the app didn't change), open the setup window and click "Update…". Everyone is disconnected. The port, names, computer account, certificate and list of people stay.
+- **To update**, quit the setup window, run `git pull`, build again as in 3.2, open the setup window from the build folder as in step 4 and click "Update…". Everyone is disconnected. The port, names, computer account, certificate and list of people stay.
 - **Restarting the Mac:** with FileVault on, someone has to type a password at the Mac itself before anyone can connect again. Don't restart it when nobody is there, and mind automatic updates.
 - **To stop someone from connecting**, take a standard account out of the group for remote users:
 
@@ -268,7 +258,7 @@ First take back each person's login card:
 sudo "/Library/Application Support/macrdp-main-service/manager" card unpair ann
 ```
 
-Then click "Remove…" in the setup window, and at last remove the reader:
+Then click "Remove…" in the setup window, which also removes the drivers, and at last remove the reader:
 
 ```bash
 macrdp-kerberos/packaging/install-ifd-handler.sh --uninstall

@@ -64,31 +64,21 @@ App ID 只能属于一个开发者团队，所以仓库里没有写，要自己�
 echo com.example.macos-rdp-server > app-id
 ```
 
-完整版（见下一步）还要给它打开一项能力：在开发者网站的 [Identifiers](https://developer.apple.com/account/resources/identifiers/list) 里新建这个 App ID，勾选 **HID Virtual Device**。其余的 Xcode 会自己登记。
+下一步的驱动还要给它打开一项能力：在开发者网站的 [Identifiers](https://developer.apple.com/account/resources/identifiers/list) 里新建这个 App ID，勾选 **HID Virtual Device**。其余的 Xcode 会自己登记。
 
-**3.2 “macOS RDP Server” 应用**
-
-新服务用到它带的扬声器、麦克风、摄像头、通行密钥和触摸屏驱动。**先装它，再编译服务**，因为服务要用它的签名描述文件。
-
-```bash
-macrdp-kerberos/packaging-kerberos/make-app.sh
-```
-
-完整版要付费的 Apple 开发者账户。没有的话，或者因为签名编译失败时，用不带这些驱动的版本：
-
-```bash
-PASSKEYS=0 macrdp-kerberos/packaging-kerberos/make-app.sh
-```
-
-这样就没有麦克风、摄像头和通行密钥，手指当作鼠标用；Mac 自己的扬声器也会一起出声。画面、键盘、鼠标、剪贴板、磁盘、打印机和声音不受影响。
-
-这里只用它带的驱动。它里面还有一个旧的单人版服务：**不要点“启动”，也不要打开“登录时启动”**，否则它会占用 3389。
-
-**3.3 服务和设置窗口**
+**3.2 服务、驱动和设置窗口**
 
 ```bash
 server/trial.sh build
 ```
+
+扬声器、麦克风、摄像头、通行密钥和触摸屏的驱动要付费的 Apple 开发者账户。没有的话，或者因为签名编译失败时，不带它们编译：
+
+```bash
+DRIVERS=0 server/trial.sh build
+```
+
+这样就没有麦克风、摄像头和通行密钥，手指当作鼠标用；Mac 自己的扬声器也会一起出声。画面、键盘、鼠标、剪贴板、磁盘、打印机和声音不受影响。
 
 ## 4. 在 Mac 上安装
 
@@ -132,9 +122,9 @@ Mac 会自己保管这个账户的密码，每 30 天更换一次。以后加了
 
 每台 Mac 只要给一次，对所有账户都有效。然后回到设置窗口点“重新检查”。
 
-**4.3 扬声器、麦克风和摄像头（可选）**
+**4.3 扬声器、麦克风、摄像头和通行密钥（可选）**
 
-打开 `/Applications/macOS RDP Server.app`，在“插件”里分别点“安装”，再按提示到系统设置里允许。
+安装时，设置窗口会放进 `/Applications`，以后就打开 `/Applications/macOS RDP Setup.app`。在它的“设备”里分别给扬声器和麦克风、摄像头点“安装…”，再按提示到系统设置里允许。通行密钥在系统设置 → 通用 → 自动填充与密码里打开，每个账户各开一次。
 
 ## 5. 让人连接
 
@@ -218,7 +208,7 @@ sudo openssl x509 -noout -fingerprint -sha256 -in "/Library/Application Support/
 
 - **断开**：直接关掉窗口就行。桌面会马上锁上，程序继续运行。
 - **别人在用**：会看到一页说明，可以请对方让出。对方有 30 秒，不回答就算同意。对方的程序继续运行。
-- **更新**：先退出设置窗口，运行 `git pull`，按第 3 步重新编译（应用没有改动时只要 3.3），再打开设置窗口点“更新…”。所有人会断开；端口、名字、计算机账户、证书和名单都会保留。
+- **更新**：先退出设置窗口，运行 `git pull`，按 3.2 重新编译，再像第 4 步那样打开编译出来的设置窗口，点“更新…”。所有人会断开；端口、名字、计算机账户、证书和名单都会保留。
 - **重启 Mac**：文件保险箱打开时，重启后要有人在 Mac 跟前输入一次密码，之后才能远程连接。人不在时不要重启，也留意自动更新。
 - **不再让某人连接**：普通账户移出远程用户组：
 
@@ -268,7 +258,7 @@ sudo openssl x509 -noout -fingerprint -sha256 -in "/Library/Application Support/
 sudo "/Library/Application Support/macrdp-main-service/manager" card unpair ann
 ```
 
-再在设置窗口点“移除…”，最后移除读卡器：
+再在设置窗口点“移除…”（驱动也会一起移除），最后移除读卡器：
 
 ```bash
 macrdp-kerberos/packaging/install-ifd-handler.sh --uninstall
