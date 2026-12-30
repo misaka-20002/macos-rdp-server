@@ -8,16 +8,20 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-/// Bits per second of all monitors together, at 60 pictures a second.
+/// Bits per second of all monitors together, at 60 pictures a second. Large ones start with more, and all can get twice
+/// as much as they start with.
 pub const START: u32 = 30_000_000;
+const MOST_AT_START: u32 = 80_000_000;
+const FOR_A_PIXEL: u64 = 8;
 const LEAST: u32 = 1_000_000;
-const MOST: u32 = 60_000_000;
 const FPS: u64 = 60;
 /// How often it can change.
 const PERIOD: Duration = Duration::from_millis(300);
 /// Pictures that wait this long are too large, and with less than this they may grow.
 const LATE: Duration = Duration::from_millis(50);
 const IN_TIME: Duration = Duration::from_millis(25);
+/// It is slow only if this many periods in a row say so: something else can hold up a few pictures.
+const PERIODS: u32 = 2;
 /// The fastest picture of the last one or two of these counts: the way to the client can change.
 const FASTEST: Duration = Duration::from_secs(15);
 /// Most clients need up to this long for a picture, besides the way there and back. More is a queue.
@@ -39,6 +43,8 @@ pub struct Picture {
 #[derive(Default)]
 struct Period {
     since: Option<Instant>,
+    /// The last one before it, or the first picture if that was sent later.
+    from: Option<Instant>,
     confirmations: u32,
     late: Duration,
     bytes: u64,
@@ -54,6 +60,9 @@ pub struct Speed {
     round_trip: Option<Duration>,
     /// How late pictures were when they had to get smaller, and how often that didn't help.
     was_late: (Duration, u32),
+    /// Periods in a row in which the pictures were too large.
+    slow: u32,
+    start: u32,
     bitrate: u32,
     /// Pictures from before that are as large as they were then.
     changed: Instant,
@@ -69,6 +78,8 @@ impl Speed {
         Self {
             round_trip,
             was_late: (Duration::ZERO, 0),
+            slow: 0,
+            start: START,
             bitrate: START,
             changed: Instant::now(),
             confirmed: None,
@@ -76,6 +87,17 @@ impl Speed {
             fastest_since: Instant::now(),
             period: Period::default(),
         }
+    }
+
+    /// The monitors have this many pixels.
+    pub fn set_pixels(&mut self, pixels: u64) {
+        let start = (pixels * FOR_A_PIXEL).clamp(START.into(), MOST_AT_START.into()) as u32;
+        // What was learned about the network stays.
+        if self.bitrate == self.start {
+            self.bitrate = start;
+        }
+        self.start = start;
+        self.bitrate = self.bitrate.min(start * 2);
     }
 
     pub fn bitrate(&self) -> u32 {
@@ -91,7 +113,7 @@ impl Speed {
 
     /// Something else is shown: what is on the way is gone.
     pub fn starts(&mut self) {
-        (self.confirmed, self.period) = (None, Period::default());
+        (self.confirmed, self.period, self.slow) = (None, Period::default(), 0);
     }
 
     /// The client has confirmed these with one message. True if the bitrate changes.
@@ -112,6 +134,7 @@ impl Speed {
 
         let period = &mut self.period;
         let since = *period.since.get_or_insert(first.sent);
+        let from = *period.from.get_or_insert(before.map_or(first.sent, |before| before.max(first.sent)));
         period.confirmations += 1;
         period.late += took - fastest.min(took);
         let on_the_way = first.sent + fastest;
@@ -129,21 +152,33 @@ impl Speed {
         let period = std::mem::take(period);
         let late = period.late / period.confirmations;
         let through = period.bytes as f64 * 8.0 / period.busy.as_secs_f64().max(0.001);
-        // It hardly rests, and still takes fewer pictures than there are.
-        let full = period.busy > (now - since) / 10 * 7 && through < f64::from(self.bitrate) * 0.75;
-        if late > LATE || late > IN_TIME && full {
+        // It hardly rests. Otherwise there was too little to tell what gets through.
+        let busy = period.busy > (now - from) / 10 * 7;
+        // It still takes fewer pictures than there are.
+        let full = through < f64::from(self.bitrate) * 0.75;
+        if busy && (late > LATE || late > IN_TIME && full) {
+            self.slow += 1;
+            if self.slow < PERIODS {
+                return false;
+            }
             let in_vain = late > self.was_late.0 / 10 * 8;
             self.was_late = (late, if in_vain && self.was_late.0 > LATE { self.was_late.1 + 1 } else { self.was_late.1 });
             // A little less than what gets through, so that the queue goes away.
-            return self.change((through * 0.85).min(f64::from(self.bitrate)));
+            let bitrate = f64::from(self.bitrate);
+            return self.change((through * 0.85).clamp(bitrate / 2.0, bitrate));
         }
+        self.slow = 0;
         self.was_late.0 = Duration::ZERO;
         // It isn't what makes the pictures small if they are smaller than they could be.
         let used = period.in_pictures * 8 * FPS > u64::from(self.bitrate) / 10 * 6 * period.pictures;
-        if late < IN_TIME && period.pictures > 0 && used {
-            return self.change(f64::from(self.bitrate) * 1.15);
+        if late > IN_TIME || period.pictures == 0 {
+            return false;
         }
-        false
+        if self.bitrate < self.start {
+            // A quiet desktop would stay blurred otherwise.
+            return self.change((f64::from(self.bitrate) * if used { 1.15 } else { 1.3 }).min(self.start.into()));
+        }
+        used && self.change(f64::from(self.bitrate) * 1.15)
     }
 
     /// The client took too long for a picture. True if the bitrate changes.
@@ -156,7 +191,7 @@ impl Speed {
     }
 
     fn change(&mut self, bitrate: f64) -> bool {
-        let bitrate = (bitrate as u32).clamp(LEAST, MOST);
+        let bitrate = (bitrate as u32).clamp(LEAST, self.start * 2);
         // Not for every small step.
         if bitrate.abs_diff(self.bitrate) < self.bitrate / 20 {
             return false;
@@ -229,7 +264,7 @@ mod tests {
             network.shown = 0;
             let longest = network.runs(10).await.as_millis() as u64;
             let (bitrate, shown) = (f64::from(network.speed.bitrate()), network.shown);
-            assert!(bitrate > bits * 0.5 && bitrate < bits * 1.5, "{bits} {round_trip}: {bitrate}");
+            assert!(bitrate > bits * 0.5 && bitrate < bits * 1.75, "{bits} {round_trip}: {bitrate}");
             assert!(longest < round_trip + 200, "{bits} {round_trip}: {longest} ms");
             assert!(shown > 350, "{bits} {round_trip}: {shown} pictures in 10 s");
         }
@@ -251,7 +286,43 @@ mod tests {
         assert_eq!(network.speed.bitrate(), START);
         network.moves = 1.0;
         network.runs(5).await;
-        assert!(network.speed.bitrate() > MOST / 10 * 9);
+        assert!(network.speed.bitrate() > START * 2 / 10 * 9);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn something_that_holds_up_a_few_pictures_isn_t_a_slow_network() {
+        for moves in [0.05, 1.0] {
+            let mut network = Network::new(1e8, 5);
+            network.moves = moves;
+            network.runs(5).await;
+            let before = network.speed.bitrate();
+            network.free = Instant::now() + Duration::from_millis(400);
+            network.runs(1).await;
+            assert!(network.speed.bitrate() >= before / 10 * 9, "{moves}: {}", network.speed.bitrate());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_quiet_desktop_becomes_sharp_again() {
+        let mut network = Network::new(3e6, 5);
+        network.runs(5).await;
+        assert!(network.speed.bitrate() < 4_500_000, "{}", network.speed.bitrate());
+        (network.bits, network.moves) = (1e8, 0.05);
+        network.runs(6).await;
+        assert_eq!(network.speed.bitrate(), START);
+    }
+
+    #[test]
+    fn large_monitors_get_more() {
+        let mut speed = Speed::new(None);
+        for (pixels, bitrate) in [(1920 * 1080, START), (2880 * 1920, 44_236_800), (2880 * 1920 + 3840 * 2160, MOST_AT_START)] {
+            speed.set_pixels(pixels);
+            assert_eq!(speed.bitrate(), bitrate);
+        }
+        // A slow network is still slow with another window.
+        speed.change(5e6);
+        speed.set_pixels(1920 * 1080);
+        assert_eq!(speed.bitrate(), 5_000_000);
     }
 
     #[tokio::test(start_paused = true)]

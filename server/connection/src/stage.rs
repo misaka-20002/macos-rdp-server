@@ -101,6 +101,10 @@ pub struct Stage<C> {
     held: Option<u8>,
 }
 
+fn pixels(window: &Layout) -> u64 {
+    window.monitors().iter().map(|monitor| u64::from(monitor.width) * u64::from(monitor.height)).sum()
+}
+
 impl<C: Client> Stage<C> {
     /// Shows nothing until it is told to.
     pub fn new(
@@ -111,7 +115,8 @@ impl<C: Client> Stage<C> {
         devices: Rc<RefCell<Devices>>,
         shows: Shows,
     ) -> Self {
-        let speed = Speed::new(client.round_trip());
+        let mut speed = Speed::new(client.round_trip());
+        speed.set_pixels(pixels(&window));
         Self {
             client,
             devices,
@@ -248,6 +253,7 @@ impl<C: Client> Stage<C> {
         if window != self.window {
             info!(now = ?window.monitors(), before = ?self.window.monitors(), "the client's window has a new size");
             self.window = window;
+            self.speed.set_pixels(pixels(&self.window));
             self.show_again();
         }
     }
