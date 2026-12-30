@@ -51,5 +51,10 @@ Those also need macOS's protections turned off:
 
 ## License
 
-MIT OR Apache-2.0, like the projects it is based on. See `LICENSE-MIT` and `LICENSE-APACHE`, and the license
-files in each folder for their copyright notices.
+The project as a whole, and `server`, `docs` and everything else outside the three folders below, is under the GNU General
+Public License, version 3 only: see [LICENSE](LICENSE). Whoever passes on a changed version, or an app built from it, has to
+offer its source under the same license.
+
+`macrdp-kerberos`, `ironrdp-kerberos` and `sspi-kerberos` come from other projects and stay under MIT OR Apache-2.0, with our
+changes to them. Their license files have the copyright notices, which also count for the code from `macrdp-kerberos` that
+`server` uses. What was published here before the change can still be used under MIT OR Apache-2.0.

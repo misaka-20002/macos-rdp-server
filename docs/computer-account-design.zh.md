@@ -27,7 +27,7 @@ Linux 上的 Samba（`net ads join`）、[adcli](https://gitlab.freedesktop.org/
 | 用管理员的账户直接在 AD 里建计算机账户（`net ads join`） | 一样，用 macOS 自带的 `kinit` 和 `ldapmodify` |
 | 经 LDAP 改 SPN 和其他属性 | 一样 |
 
-代码不照搬：Samba 和 msktutil 是 GPL，adcli 是 LGPL，而本项目是 MIT/Apache-2.0；它们还依赖 MIT Kerberos 和 LDAP 的库。换密码的协议 `sspi-kerberos` 里已经有了。也不直接叫用 msktutil：用户要另装 Homebrew 的包。
+代码不照搬：它们依赖 MIT Kerberos 和 LDAP 的库；Samba 和 msktutil 是 GPL，adcli 是 LGPL，而用到的 `sspi-kerberos` 是 MIT/Apache-2.0，不能放进它们的代码。换密码的协议 `sspi-kerberos` 里已经有了。也不直接叫用 msktutil：用户要另装 Homebrew 的包。
 
 ## 用起来应该是什么样
 
