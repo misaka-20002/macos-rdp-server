@@ -24,6 +24,8 @@ const OPENING: Duration = Duration::from_secs(12);
 const UNSEEN: Duration = Duration::from_secs(1);
 /// How long the client's window has to keep its size.
 const SETTLED: Duration = Duration::from_millis(400);
+/// A page that comes over the desktop takes nothing before the person can have read it.
+const READING: Duration = Duration::from_millis(700);
 /// The user ID of its agent.
 const LOGIN_WINDOW: u32 = 0;
 const ESCAPE: u8 = 0x01;
@@ -136,7 +138,9 @@ impl<C: Client> Stage<C> {
 
     /// Shows a page. None is the one without the manager.
     pub fn show_page(&mut self, page: Option<Page>) {
-        self.leave_desktop();
+        if !page.as_ref().is_some_and(Page::is_over_desktop) {
+            self.leave_desktop();
+        }
         self.page = page;
         self.change(On::Page);
         self.client.pointer(Pointer::Arrow);
@@ -145,7 +149,10 @@ impl<C: Client> Stage<C> {
 
     /// Shows a desktop as soon as its first picture is there.
     pub fn show_desktop(&mut self, uid: u32, permit: u32, agent: Option<Agent>) {
-        self.leave_desktop();
+        // It was behind a page.
+        if self.desktop.as_ref().is_none_or(|desktop| (desktop.uid, desktop.permit) != (uid, permit)) {
+            self.leave_desktop();
+        }
         self.desktop = Some(Desktop { uid, permit, agent });
         self.open();
     }
@@ -227,7 +234,7 @@ impl<C: Client> Stage<C> {
                 self.picture(monitor, (width, height), key, bytes);
             }
             // It can come before the first picture, and not again.
-            FromAgent::Pointer { show, shape } if show == self.show => {
+            FromAgent::Pointer { show, shape } if show == self.show && self.on != On::Page => {
                 if let Some(pointer) = Pointer::from_agent(shape, bytes) {
                     self.client.pointer(pointer);
                 }
@@ -254,6 +261,10 @@ impl<C: Client> Stage<C> {
     }
 
     fn picture(&mut self, monitor: u8, (width, height): (u16, u16), key: bool, h264: &[u8]) {
+        // Behind a page.
+        if self.on == On::Page {
+            return self.tell(ToAgent::Seen { monitor });
+        }
         if self.on == On::Opening {
             if !key {
                 return;
@@ -329,6 +340,8 @@ impl<C: Client> Stage<C> {
         }
         if !down {
             self.held = None;
+            // It may have gone down on the desktop, before the page came over it.
+            self.tell(ToAgent::Key { code, extended, down });
             return None;
         }
         if self.held.replace(code) == Some(code) {
@@ -337,10 +350,14 @@ impl<C: Client> Stage<C> {
         let words = words(self.page.as_ref());
         match (code, extended) {
             // Return is pressed easily once too often, which must not end the connection.
-            (ENTER, _) => words.buttons.first().map(|button| button.1).filter(|choice| *choice != Choice::Cancel),
+            (ENTER, _) => {
+                let first = words.buttons.first().map(|button| button.1);
+                first.filter(|choice| !matches!(choice, Choice::Cancel | Choice::Allow(_)))
+            }
             (ESCAPE, false) => words.buttons.last().map(|button| button.1),
             _ => None,
         }
+        .filter(|_| self.was_read())
     }
 
     pub fn mouse(&mut self, event: &MouseEvent) -> Option<Choice> {
@@ -359,6 +376,10 @@ impl<C: Client> Stage<C> {
                     // The mouse counts from the corner of all monitors, a finger from the main one's.
                     let main = self.window.monitors()[self.window.primary()];
                     self.press(x.checked_sub(main.x)?, y.checked_sub(main.y)?)
+                }
+                MouseEvent::Button { x, y, button: which, pressed: false } => {
+                    self.tell(ToAgent::Click { x, y, button: button(which)?, down: false });
+                    None
                 }
                 _ => None,
             };
@@ -391,7 +412,11 @@ impl<C: Client> Stage<C> {
         let main = self.window.monitors()[self.window.primary()];
         let hit = button_at((main.width, main.height), &words(self.page.as_ref()), (x, y));
         info!(x, y, ?hit, "a press on the page");
-        hit
+        hit.filter(|_| self.was_read())
+    }
+
+    fn was_read(&self) -> bool {
+        !self.page.as_ref().is_some_and(Page::is_over_desktop) || self.since.elapsed() > READING
     }
 
     fn input(&self, message: ToAgent) -> Option<Choice> {
@@ -463,6 +488,45 @@ mod tests {
 
     fn show(show: u32, size: (u16, u16)) -> ToAgent {
         ToAgent::Show { show, permit: 7, monitors: monitors::for_agent(&monitors::one(size)), keyboard: KEYBOARD, fingers: 0 }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_question_of_macos_covers_the_desktop_and_takes_no_hasty_yes() {
+        let (mut stage, mut agent, log) = stage();
+        let first = stage.show;
+        stage.agent_says(501, &picture(first, true), &[1]);
+        stage.key(&KeyboardEvent::Pressed { code: ENTER, extended: false });
+        told(&mut agent);
+        log.borrow_mut().clear();
+        stage.show_page(Some(Page::Confirm { prompt: 3, what: "?".into() }));
+        // The desktop goes on, without its pictures and without the keys.
+        stage.agent_says(501, &picture(first, false), &[2]);
+        let up = ToAgent::Key { code: ENTER, extended: false, down: false };
+        stage.key(&KeyboardEvent::Released { code: ENTER, extended: false });
+        assert_eq!(told(&mut agent), [SEEN, up.clone()]);
+        assert!(!log.borrow().iter().any(|line| line.starts_with("picture")));
+        let press = |stage: &mut Stage<Fake>, code| {
+            let chosen = stage.key(&KeyboardEvent::Pressed { code, extended: false });
+            stage.key(&KeyboardEvent::Released { code, extended: false });
+            chosen
+        };
+        let allow = |stage: &mut Stage<Fake>| {
+            let button = crate::page::layout(SIZE, 3).1[0];
+            let (x, y) = (button.x as u16 + 2, button.y as u16 + 2);
+            stage.mouse(&MouseEvent::Button { x, y, button: MouseButton::Left, pressed: true })
+        };
+        assert_eq!((press(&mut stage, ESCAPE), allow(&mut stage)), (None, None));
+        advance(READING * 2).await;
+        assert_eq!(press(&mut stage, ENTER), None, "Return isn't a yes");
+        assert_eq!((press(&mut stage, ESCAPE), allow(&mut stage)), (Some(Choice::Deny(3)), Some(Choice::Allow(3))));
+        told(&mut agent);
+        // The same permit: nothing was left.
+        let (to, _) = unbounded_channel();
+        stage.show_desktop(501, 7, stage.desktop.as_ref().unwrap().agent.clone());
+        assert_eq!(told(&mut agent), [show(first + 1, SIZE)]);
+        // Any other page leaves it.
+        stage.show_desktop(501, 8, Some(to));
+        assert_eq!(told(&mut agent), [ToAgent::Hide]);
     }
 
     #[tokio::test(start_paused = true)]

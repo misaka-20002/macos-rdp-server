@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{ensure, Result};
-use link::control::{self, Pin, Places};
+use link::control::{self, Pin, Places, Prompt};
 use link::{FromAgent, Keyboard, Monitor, ToAgent};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
@@ -45,6 +45,11 @@ pub trait Desktop {
     /// Asks the person at the desktop whether `name` may have the Mac.
     fn ask(&self, name: &str, withdrawn: Arc<AtomicBool>, answer: Box<dyn FnOnce(bool) + Send>);
     fn type_pin(&self, pin: Pin);
+    /// What macOS asks an administrator right now.
+    fn prompt(&self) -> Option<Prompt>;
+    /// Types the PIN into the prompt with this number. `failed` is for a prompt that doesn't take it.
+    fn confirm(&self, prompt: u32, pin: Pin, failed: Box<dyn FnOnce() + Send>);
+    fn dismiss(&self, prompt: u32);
     /// The client has seen a picture of this monitor.
     fn seen(&mut self, monitor: usize);
     fn input(&mut self, message: &ToAgent);
@@ -67,6 +72,7 @@ enum Event {
     Service(Option<Outgoing>),
     Says(ToAgent, Vec<u8>),
     Answer { ask: u32, yes: bool },
+    CantConfirm { prompt: u32 },
 }
 
 struct Agent<D> {
@@ -83,6 +89,7 @@ struct Agent<D> {
     failed: Option<(Instant, Instant)>,
     /// What the manager knows.
     state: Option<(bool, bool)>,
+    prompt: Option<Prompt>,
     asking: Option<(u32, Arc<AtomicBool>)>,
 }
 
@@ -91,7 +98,7 @@ impl<D: Desktop> Agent<D> {
         match event {
             Event::Manager(Some(manager)) => {
                 self.manager = Some(manager);
-                self.state = None;
+                (self.state, self.prompt) = (None, None);
                 self.look();
             }
             Event::Manager(None) => {
@@ -134,6 +141,7 @@ impl<D: Desktop> Agent<D> {
                     self.report(control::FromAgent::Answer { ask, yes });
                 }
             }
+            Event::CantConfirm { prompt } => self.report(control::FromAgent::CantConfirm { prompt }),
         }
     }
 
@@ -165,6 +173,11 @@ impl<D: Desktop> Agent<D> {
             }
             control::ToAgent::StopAsking => self.stop_asking(),
             control::ToAgent::TypePin { pin } => self.desktop.type_pin(pin),
+            control::ToAgent::Confirm { prompt, pin } => {
+                let events = self.events.clone();
+                self.desktop.confirm(prompt, pin, Box::new(move || drop(events.send(Event::CantConfirm { prompt }))));
+            }
+            control::ToAgent::Dismiss { prompt } => self.desktop.dismiss(prompt),
             control::ToAgent::Check { ask } => {
                 let (screen, input) = self.desktop.allowed();
                 self.report(control::FromAgent::Checked { ask, screen, input });
@@ -215,6 +228,11 @@ impl<D: Desktop> Agent<D> {
         if self.state != Some(state) {
             self.state = Some(state);
             self.report(control::FromAgent::State { locked, on_screen });
+        }
+        let prompt = self.desktop.prompt();
+        if self.prompt != prompt {
+            self.prompt.clone_from(&prompt);
+            self.report(control::FromAgent::Prompt(prompt));
         }
     }
 
@@ -301,6 +319,7 @@ pub async fn run(places: &Places, manager: u32, service: u32, desktop: impl Desk
         open: false,
         failed: None,
         state: None,
+        prompt: None,
         asking: None,
     };
     let mut ticks = tokio::time::interval(TICK);
@@ -379,6 +398,13 @@ mod tests {
         fn type_pin(&self, _: Pin) {
             self.note("pin");
         }
+        fn prompt(&self) -> Option<Prompt> {
+            self.did.borrow().contains(&"show").then(|| Prompt { number: 7, what: "?".into() })
+        }
+        fn confirm(&self, _: u32, _: Pin, failed: Box<dyn FnOnce() + Send>) {
+            failed();
+        }
+        fn dismiss(&self, _: u32) {}
         fn seen(&mut self, _: usize) {}
         fn input(&mut self, _: &ToAgent) {
             self.note("input");
@@ -411,6 +437,7 @@ mod tests {
             open: false,
             failed: None,
             state: None,
+            prompt: None,
             asking: None,
         };
         let ((to_service, service), (to_manager, manager)) = (unbounded_channel(), unbounded_channel());
@@ -503,5 +530,21 @@ mod tests {
         assert_eq!(s.manager.try_recv().unwrap().0, control::FromAgent::State { locked: false, on_screen: true });
         assert_eq!(s.manager.try_recv().unwrap().0, control::FromAgent::Answer { ask: 3, yes: true });
         assert!(s.manager.try_recv().is_err());
+    }
+    #[tokio::test]
+    async fn the_manager_hears_of_a_prompt_and_of_one_that_takes_no_pin() {
+        let mut s = setup(true);
+        s.agent.handle(Event::Orders(control::ToAgent::Permit { permit: 1 }));
+        s.agent.handle(show(1));
+        for _ in 0..3 {
+            s.agent.look();
+        }
+        let pin = Pin("123456".into());
+        s.agent.handle(Event::Orders(control::ToAgent::Confirm { prompt: 7, pin }));
+        let failed = s.events.try_recv().unwrap();
+        s.agent.handle(failed);
+        let heard: Vec<_> = std::iter::from_fn(|| s.manager.try_recv().ok()).map(|(message, _)| message).collect();
+        let prompt = control::FromAgent::Prompt(Some(Prompt { number: 7, what: "?".into() }));
+        assert_eq!(heard[1..], [prompt, control::FromAgent::CantConfirm { prompt: 7 }]);
     }
 }

@@ -62,6 +62,9 @@ impl<M: Mac> Facts for Shared<M> {
     fn has_desktop(&self, uid: u32) -> bool {
         self.0.has_desktop(uid)
     }
+    fn may_confirm(&self, uid: u32) -> bool {
+        self.0.may_confirm(uid)
+    }
 }
 
 /// What reaches the manager, with the connection that it came on.
@@ -278,6 +281,11 @@ impl<M: Mac> Manager<M> {
             Order::TypePin { uid } => {
                 if let Some(pin) = self.card.as_ref().map(|card| card.pin()) {
                     self.tell(uid, ToAgent::TypePin { pin });
+                }
+            }
+            Order::Confirm { uid, prompt } => {
+                if let Some(pin) = self.card.as_ref().map(|card| card.pin()) {
+                    self.tell(uid, ToAgent::Confirm { prompt, pin });
                 }
             }
             Order::InsertCard(person) => {

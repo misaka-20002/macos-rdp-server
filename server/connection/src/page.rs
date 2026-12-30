@@ -118,6 +118,23 @@ pub fn words(page: Option<&Page>) -> Words {
             ),
             vec![close()],
         ),
+        Page::Confirm { prompt, what } => words(
+            l("macOS 要管理员确认", "macOS asks for an administrator"),
+            l(
+                format!("{what}\n\n只有您自己刚刚要做这件事，才选“允许”。"),
+                format!("{what}\n\nAllow it only if it is something that you are doing right now."),
+            ),
+            vec![
+                (l("允许", "Allow"), Choice::Allow(*prompt)),
+                (l("输入密码", "Use Password"), Choice::Myself(*prompt)),
+                (l("不允许", "Don't Allow"), Choice::Deny(*prompt)),
+            ],
+        ),
+        Page::Confirming { prompt } => words(
+            l("正在确认", "Confirming"),
+            l("请稍候，桌面马上回来。", "Please wait, the desktop comes back in a moment."),
+            vec![(l("显示桌面", "Show Desktop"), Choice::Myself(*prompt))],
+        ),
         Page::Failed(trouble) => {
             let message = match trouble {
                 Trouble::CantAsk { name } => l(
@@ -274,6 +291,8 @@ mod tests {
             Page::Switching,
             Page::Available,
             Page::NoRight { user: name() },
+            Page::Confirm { prompt: 1, what: "“Installer” is trying to install new software. Enter your password to allow this.".into() },
+            Page::Confirming { prompt: 1 },
         ];
         pages.extend(trouble.map(Page::Failed));
         pages.into_iter().map(Some).chain([None]).collect()
@@ -284,7 +303,8 @@ mod tests {
     fn every_page_can_be_left_and_fits_on_every_screen() {
         for (number, page) in pages().into_iter().enumerate() {
             let words = words(page.as_ref());
-            assert_eq!(words.buttons.last().unwrap().1, Choice::Cancel, "{page:?}");
+            let leaves = [Choice::Cancel, Choice::Deny(1), Choice::Myself(1)];
+            assert!(leaves.contains(&words.buttons.last().unwrap().1), "{page:?}");
             for size in [(200, 200), (640, 480), (1920, 1080), (3840, 2160), (4096, 2304)] {
                 let (card, _) = layout(size, words.buttons.len());
                 assert!(card.x + card.w <= size.0.into() && card.y + card.h <= size.1.into(), "{size:?}");

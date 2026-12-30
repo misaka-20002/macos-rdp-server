@@ -132,6 +132,8 @@ mod pointer;
 #[cfg(target_os = "macos")]
 mod printers;
 #[cfg(target_os = "macos")]
+mod prompt;
+#[cfg(target_os = "macos")]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/reaper.rs"]
 mod reaper;

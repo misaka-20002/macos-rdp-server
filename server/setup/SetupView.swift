@@ -75,6 +75,11 @@ struct SetupView: View {
                 Text(L("网络丢包时更流畅，用同一个端口。走不通时自动退回 TCP。",
                        "Smoother when the network loses packets, on the same port. Goes back to TCP if nothing gets through."))
             }
+            Toggle(isOn: $service.confirm) {
+                Text(L("管理员确认不用输入密码（试验）", "Administrators confirm without a password (trial)"))
+                Text(L("macOS 要管理员密码时，远程的人看到“允许 / 不允许”，由登录卡代替密码。只对有登录卡的管理员有效。",
+                       "When macOS wants an administrator's password, the person who is connected sees Allow and Don't Allow, and the login card stands in for the password. Only for administrators with a login card."))
+            }
             key("map-ctrl-to-cmd", L("Ctrl 组合键当作 ⌘ 用", "Ctrl shortcuts act as ⌘"),
                 L("例如 Ctrl+C、Ctrl+V。终端里除外。", "Such as Ctrl+C and Ctrl+V, except in terminals."))
             key("windows-shortcuts", L("Windows 快捷键", "Windows shortcuts"),

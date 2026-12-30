@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use link::control::{Choice, FromAgent, FromService, Page, Reason, Slow, ToAgent, ToService, Trouble};
+use link::control::{Choice, FromAgent, FromService, Page, Prompt, Reason, Slow, ToAgent, ToService, Trouble};
 use tokio::time::Instant;
 use tracing::{error, info, warn};
 
@@ -51,6 +51,13 @@ const OPEN_TIME: Duration = Duration::from_secs(8);
 const KEYCHAIN_TIME: Duration = Duration::from_secs(5);
 /// More tries would only be wrong passwords.
 const PIN_TRIES: u8 = 2;
+
+/// How long the agent may take to type the PIN into a prompt, which first has to ask for it.
+const CONFIRM_TIME: Duration = Duration::from_secs(12);
+/// How long the card stays after a prompt was answered.
+const CONFIRMED_TIME: Duration = Duration::from_secs(1);
+/// More of what a prompt says doesn't fit on the page. Chinese characters count twice.
+const WHAT_LENGTH: usize = 200;
 
 /// The agent at the login window runs as root.
 pub const LOGIN_WINDOW: u32 = 0;
@@ -96,6 +103,8 @@ pub enum Order {
     InsertCard(Person),
     /// The PIN is the card's.
     TypePin { uid: u32 },
+    /// The same, into this prompt.
+    Confirm { uid: u32, prompt: u32 },
     TakeCardOut,
     StartAgent { uid: u32 },
     /// For a login that never got to its desktop, which macOS can't lock.
@@ -108,6 +117,8 @@ pub trait Facts {
     fn has_card(&self, uid: u32) -> bool;
     /// Whether the desktop of that user has started.
     fn has_desktop(&self, uid: u32) -> bool;
+    /// Whether the person can answer macOS with a yes when it asks for an administrator's password.
+    fn may_confirm(&self, uid: u32) -> bool;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -135,6 +146,27 @@ struct Client {
 struct Agent {
     locked: bool,
     on_screen: bool,
+    prompt: Option<Prompt>,
+}
+
+/// How far the answer to a prompt is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Confirm {
+    /// The client sees the question.
+    Asked,
+    /// It was a yes. An earlier card may still have to go out.
+    Allowed,
+    Inserting,
+    Read,
+    Typed,
+    /// It is on the desktop, for the person.
+    Left,
+}
+
+struct Confirming {
+    prompt: Prompt,
+    at: Confirm,
+    since: Instant,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -190,6 +222,7 @@ enum State {
         opened: bool,
         /// The screen shows something else.
         away: Option<Instant>,
+        confirming: Option<Confirming>,
     },
     Closing {
         uid: u32,
@@ -275,7 +308,10 @@ impl<F: Facts> Turns<F> {
                     self.screen = Some(screen);
                 }
             }
-            Event::CardRead => self.card(|card| (card == Card::Inserting).then_some(Card::Read)),
+            Event::CardRead => {
+                self.card(|card| (card == Card::Inserting).then_some(Card::Read));
+                self.confirm_goes(Confirm::Inserting, Confirm::Read);
+            }
             Event::CardOpened => {
                 self.typing = None;
                 self.card(|card| (card != Card::Done).then_some(Card::Opened));
@@ -283,8 +319,12 @@ impl<F: Facts> Turns<F> {
             Event::CardRefused => {
                 self.typing = None;
                 self.card_refused();
+                self.confirm_goes(Confirm::Typed, Confirm::Left);
             }
-            Event::CardFailed => self.card(|_| Some(Card::Done)),
+            Event::CardFailed => {
+                self.card(|_| Some(Card::Done));
+                self.confirm_goes(Confirm::Inserting, Confirm::Left);
+            }
             Event::Tick => {}
         }
         self.go_on();
@@ -352,6 +392,9 @@ impl<F: Facts> Turns<F> {
         if choice == Choice::Ask {
             return self.ask(id);
         }
+        if let Choice::Allow(prompt) | Choice::Myself(prompt) | Choice::Deny(prompt) = choice {
+            return self.chose_for_prompt(id, prompt, choice);
+        }
         if let State::Preparing(way) = &mut self.state {
             if way.client == id {
                 way.told = true;
@@ -391,7 +434,22 @@ impl<F: Facts> Turns<F> {
             FromAgent::Hello { .. } | FromAgent::Checked { .. } => {}
             FromAgent::State { locked, on_screen } => {
                 info!(uid, locked, on_screen, "the state of a desktop");
-                self.agents.insert(uid, Agent { locked, on_screen });
+                let agent = self.agents.entry(uid).or_insert(Agent { locked, on_screen, prompt: None });
+                (agent.locked, agent.on_screen) = (locked, on_screen);
+            }
+            FromAgent::Prompt(prompt) => {
+                if let Some(agent) = self.agents.get_mut(&uid) {
+                    agent.prompt = prompt.map(|mut prompt| {
+                        prompt.what = readable(&prompt.what);
+                        prompt
+                    });
+                }
+            }
+            FromAgent::CantConfirm { prompt } => {
+                if self.confirming(uid).is_some_and(|confirming| confirming.prompt.number == prompt) {
+                    self.typing = None;
+                    self.confirm_goes(Confirm::Typed, Confirm::Left);
+                }
             }
             FromAgent::Answer { ask, yes } => {
                 if self.asking.as_ref().is_some_and(|asking| asking.number == ask && asking.uid == uid) {
@@ -435,6 +493,100 @@ impl<F: Facts> Turns<F> {
         if let Card::Typed(tries) = way.card {
             info!(tries, "macOS refused the PIN");
             way.card_since = self.now.checked_sub(PIN_TIME).unwrap_or(self.now);
+        }
+    }
+
+    // Prompts of macOS for an administrator.
+
+    fn confirming(&mut self, uid: u32) -> Option<&mut Confirming> {
+        let State::InUse { client, .. } = self.state else { return None };
+        if self.uid_of(client) != Some(uid) {
+            return None;
+        }
+        let State::InUse { confirming, .. } = &mut self.state else { return None };
+        confirming.as_mut()
+    }
+
+    fn confirm_goes(&mut self, from: Confirm, to: Confirm) {
+        let State::InUse { confirming: Some(confirming), .. } = &mut self.state else { return };
+        if confirming.at == from {
+            info!(prompt = confirming.prompt.number, ?from, ?to, "the answer to a prompt of macOS");
+            (confirming.at, confirming.since) = (to, self.now);
+        }
+    }
+
+    fn chose_for_prompt(&mut self, id: u32, prompt: u32, choice: Choice) {
+        let State::InUse { client, confirming: Some(confirming), .. } = &self.state else { return };
+        // The person may have read about another one.
+        if *client != id || confirming.prompt.number != prompt {
+            return;
+        }
+        let at = confirming.at;
+        match choice {
+            Choice::Allow(_) => self.confirm_goes(Confirm::Asked, Confirm::Allowed),
+            Choice::Myself(_) => self.confirm_goes(at, Confirm::Left),
+            _ if at == Confirm::Asked => {
+                self.confirm_goes(at, Confirm::Left);
+                if let Some(uid) = self.uid_of(id) {
+                    self.tell(uid, ToAgent::Dismiss { prompt });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// What macOS asks on the open desktop of this user, and how the answer goes on.
+    fn step_confirm(&mut self, uid: u32) {
+        let agent = self.agents.get(&uid).filter(|agent| agent.on_screen && !agent.locked);
+        let there = agent.and_then(|agent| agent.prompt.clone());
+        let State::InUse { client, confirming, .. } = &mut self.state else { return };
+        if confirming.as_ref().map(|confirming| confirming.prompt.number) != there.as_ref().map(|prompt| prompt.number) {
+            let before = confirming.take();
+            if let Some(prompt) = there {
+                let may_confirm = self.facts.may_confirm(uid);
+                info!(client, prompt = prompt.number, may_confirm, "macOS asks for an administrator's password");
+                let at = if may_confirm { Confirm::Asked } else { Confirm::Left };
+                *confirming = Some(Confirming { prompt, at, since: self.now });
+            } else if before.is_some_and(|before| before.at == Confirm::Typed) {
+                info!(client, "macOS has its answer");
+                self.typing = None;
+                self.card_out.get_or_insert(self.now + CONFIRMED_TIME);
+            }
+        }
+        let State::InUse { confirming: Some(confirming), .. } = &self.state else { return };
+        let (at, prompt, waited) = (confirming.at, confirming.prompt.number, self.now - confirming.since);
+        match at {
+            // The one who asks for the Mac is on the desktop too.
+            Confirm::Asked if self.asking.as_ref().is_some_and(|asking| asking.uid == uid) => {
+                self.confirm_goes(at, Confirm::Left);
+            }
+            Confirm::Allowed => {
+                self.take_card_out();
+                let State::InUse { client, .. } = self.state else { return };
+                let Some(person) = self.person(client).cloned().filter(|_| !self.card_in) else { return };
+                self.card_in = true;
+                self.orders.push(Order::InsertCard(person));
+                self.confirm_goes(at, Confirm::Inserting);
+            }
+            Confirm::Inserting if waited > CARD_TIME => self.confirm_goes(at, Confirm::Left),
+            Confirm::Read if waited >= FIELD_TIME => {
+                self.orders.push(Order::Confirm { uid, prompt });
+                self.typing = Some(self.now + CONFIRM_TIME);
+                self.confirm_goes(at, Confirm::Typed);
+            }
+            Confirm::Typed if waited > CONFIRM_TIME => self.confirm_goes(at, Confirm::Left),
+            _ => {}
+        }
+    }
+
+    /// Whether the card in the reader still has something to do. A client that leaves doesn't take it along.
+    fn needs_card(&self) -> bool {
+        match &self.state {
+            State::Preparing(_) => true,
+            State::InUse { confirming: Some(confirming), .. } => {
+                matches!(confirming.at, Confirm::Inserting | Confirm::Read | Confirm::Typed)
+            }
+            _ => false,
         }
     }
 
@@ -574,7 +726,7 @@ impl<F: Facts> Turns<F> {
         self.orders.push(Order::Service(ToService::Desktop { client: id, uid, permit }));
         self.shows_desktop(id);
         info!(client = id, uid, permit, "the desktop is in use");
-        self.state = State::InUse { client: id, permit, since: self.now, opened: false, away: None };
+        self.state = State::InUse { client: id, permit, since: self.now, opened: false, away: None, confirming: None };
         if self.card_in {
             self.card_out.get_or_insert(self.now + KEYCHAIN_TIME);
         }
@@ -593,7 +745,7 @@ impl<F: Facts> Turns<F> {
 
     /// Does what can be done now.
     fn go_on(&mut self) {
-        if self.card_out.is_some_and(|at| self.now >= at) {
+        if self.card_out.is_some_and(|at| self.now >= at) || self.card_out.is_none() && !self.needs_card() {
             self.take_card_out();
         }
         if let Some(asking) = &self.asking {
@@ -677,6 +829,7 @@ impl<F: Facts> Turns<F> {
             self.state = State::Free;
             return true;
         }
+        self.step_confirm(uid);
         // Somebody wants the Mac, and nobody has to be asked.
         let waits = |other: &&Client| other.id != client && other.person.is_ok() && other.wants == Wants::Desktop;
         if !self.clients.iter().any(|other| waits(&other)) {
@@ -929,13 +1082,26 @@ impl<F: Facts> Turns<F> {
             self.clients.retain(|client| client.id != id);
         }
         for at in 0..self.clients.len() {
-            let Some(page) = self.page(&self.clients[at]) else { continue };
+            let Some(page) = self.page(&self.clients[at]) else {
+                self.uncover(at);
+                continue;
+            };
             let client = &mut self.clients[at];
             if client.page.as_ref() != Some(&page) {
                 info!(client = client.id, ?page, "the client sees a page");
                 client.page = Some(page.clone());
                 self.orders.push(Order::Service(ToService::Page { client: client.id, page }));
             }
+        }
+    }
+
+    /// The desktop comes back from behind a page.
+    fn uncover(&mut self, at: usize) {
+        let State::InUse { client, permit, .. } = self.state else { return };
+        let covered = &mut self.clients[at];
+        if let (Some(uid), true) = (uid(covered), covered.id == client && covered.page.take().is_some()) {
+            info!(client, uid, "the client sees the desktop again");
+            self.orders.push(Order::Service(ToService::Desktop { client, uid, permit }));
         }
     }
 
@@ -960,7 +1126,14 @@ impl<F: Facts> Turns<F> {
                 (None, Step::TellPassword) => Page::Password,
                 _ => Page::Opening,
             },
-            State::InUse { client: now, .. } if *now == client.id => return None,
+            State::InUse { client: now, confirming, .. } if *now == client.id => {
+                let Confirming { prompt, at, .. } = confirming.as_ref()?;
+                match at {
+                    Confirm::Asked => Page::Confirm { prompt: prompt.number, what: prompt.what.clone() },
+                    Confirm::Left => return None,
+                    _ => Page::Confirming { prompt: prompt.number },
+                }
+            }
             State::InUse { .. } if self.occupant(Some(uid)).is_none() => Page::Available,
             State::InUse { client: now, .. } => {
                 Page::InUse { name: self.person(*now).map(|person| person.name.clone()).unwrap_or_default(), declined }
@@ -1042,6 +1215,22 @@ impl<F: Facts> Turns<F> {
             self.orders.push(Order::TakeCardOut);
         }
     }
+}
+
+/// What a prompt says comes from any program on the Mac.
+fn readable(what: &str) -> String {
+    let clean = what.chars().map(|c| if c.is_whitespace() { ' ' } else { c }).filter(|c| !c.is_control());
+    let mut short = String::new();
+    let mut length = 0;
+    for c in clean {
+        length += if c.is_ascii() { 1 } else { 2 };
+        if length > WHAT_LENGTH {
+            short.push('…');
+            break;
+        }
+        short.push(c);
+    }
+    short
 }
 
 fn uid(client: &Client) -> Option<u32> {

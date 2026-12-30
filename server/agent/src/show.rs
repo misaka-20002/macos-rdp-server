@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context as _, Result};
 use core_graphics::display::CGDisplay;
 use ironrdp_pdu::gcc::{Monitor, MonitorFlags};
-use link::control::Pin;
+use link::control::{Pin, Prompt};
 use link::{FromAgent, ToAgent};
 use screencapturekit::cm::CMSampleBuffer;
 use screencapturekit::cv::CVPixelBuffer;
@@ -24,6 +24,7 @@ use tracing::{info, warn};
 use crate::client::Client;
 use crate::devices::Devices;
 use crate::pointer::Pointer;
+use crate::prompt::Prompts;
 use crate::monitor_layout::Layout;
 use crate::screen::{fit_or_main, places, Screen};
 use crate::videotoolbox::{EncodedFrame, Encoder};
@@ -257,6 +258,7 @@ pub struct ThisDesktop {
     screen: Screen,
     client: Client,
     devices: Devices,
+    prompts: Prompts,
     /// Keeps the display on.
     awake: Option<Child>,
 }
@@ -270,6 +272,7 @@ impl ThisDesktop {
             screen: Screen::default(),
             client: Client::new(options)?,
             devices: Devices::new(at_login_window()),
+            prompts: Prompts::default(),
             awake: None,
         })
     }
@@ -365,6 +368,9 @@ impl Desktop for ThisDesktop {
             let _ = done.send(shown);
         });
         self.starting = Some((wanted.clone(), started));
+        if !at_login_window() {
+            self.prompts.watch();
+        }
     }
 
     fn check(&mut self) -> Result<()> {
@@ -396,6 +402,7 @@ impl Desktop for ThisDesktop {
 
     fn hide(&mut self) {
         self.stop();
+        self.prompts.stop();
         self.devices.client_goes();
         // Its touch screen is for this display.
         self.client.left();
@@ -453,6 +460,25 @@ impl Desktop for ThisDesktop {
 
     fn type_pin(&self, pin: Pin) {
         std::thread::spawn(move || crate::type_pin::type_pin(&pin.0));
+    }
+
+    fn prompt(&self) -> Option<Prompt> {
+        self.prompts.now()
+    }
+
+    fn confirm(&self, prompt: u32, pin: Pin, failed: Box<dyn FnOnce() + Send>) {
+        let prompts = self.prompts.clone();
+        std::thread::spawn(move || {
+            if let Err(error) = prompts.confirm(prompt, &pin) {
+                warn!(error = format!("{error:#}"), "can't answer macOS");
+                failed();
+            }
+        });
+    }
+
+    fn dismiss(&self, prompt: u32) {
+        let prompts = self.prompts.clone();
+        std::thread::spawn(move || prompts.dismiss(prompt));
     }
 
     fn seen(&mut self, monitor: usize) {

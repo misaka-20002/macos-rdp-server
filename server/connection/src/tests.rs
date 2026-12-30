@@ -28,7 +28,7 @@ use ironrdp_rdpsnd::pdu::{AudioFormat, PitchPdu, VolumePdu, WaveFormat};
 use ironrdp_tokio::{FramedWrite as _, TokioFramed};
 use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
 use link::clipboard::{Format, Message};
-use link::control::Pin;
+use link::control::{Pin, Prompt};
 use link::drive::{Drive, Work};
 use link::printer::Printer;
 use link::{FromAgent, ToAgent};
@@ -570,6 +570,9 @@ impl Facts for FakeMac {
     fn has_desktop(&self, _: u32) -> bool {
         true
     }
+    fn may_confirm(&self, _: u32) -> bool {
+        false
+    }
 }
 
 fn person(uid: u32) -> Person {
@@ -687,6 +690,11 @@ impl Desktop for FakeDesktop {
             }
         });
     }
+    fn prompt(&self) -> Option<Prompt> {
+        None
+    }
+    fn confirm(&self, _: u32, _: Pin, _: Box<dyn FnOnce() + Send>) {}
+    fn dismiss(&self, _: u32) {}
     fn seen(&mut self, _: usize) {
         self.picture(false);
     }

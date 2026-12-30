@@ -87,6 +87,7 @@ final class Service: ObservableObject {
     @Published var kdc = ""
     @Published var port = "3389"
     @Published var udp = false
+    @Published var confirm = false
     /// Options of the agent for the keyboard, without their "--".
     @Published var keys: Set<String> = []
     @Published private(set) var accounts: [String] = []
@@ -119,6 +120,7 @@ final class Service: ObservableObject {
         kdc = settings["kdc"] ?? kdc
         port = settings["port"] ?? port
         udp = settings["udp"] == "on"
+        confirm = settings["confirm"] == "on"
         let job = NSDictionary(contentsOfFile: "/Library/LaunchAgents/io.github.misaka-20002.macos-rdp-server.agent.plist")
         let options = job?["ProgramArguments"] as? [String] ?? []
         keys = Set(options.filter { $0.hasPrefix("--") }.map { String($0.dropFirst(2)) })
@@ -216,7 +218,8 @@ final class Service: ObservableObject {
 
     func install() async {
         var arguments = ["on", "--from", programs, "--port", port.trimmed, "--names", names.trimmed, "--kdc", kdc.trimmed,
-                         "--udp", udp ? "on" : "off", "--keys", keys.sorted().joined(separator: ",")]
+                         "--udp", udp ? "on" : "off", "--confirm", confirm ? "on" : "off",
+                         "--keys", keys.sorted().joined(separator: ",")]
         // One that is installed joins without it, and nobody is disconnected.
         let account = state == .missing ? accountFile() : nil
         defer { if let account { try? FileManager.default.removeItem(at: account) } }
