@@ -27,11 +27,11 @@ struct Computer: Equatable {
     init(for name: String) {
         let parts = name.split(separator: ".", maxSplits: 1).map(String.init)
         guard parts.count == 2 else { self.init(); return }
-        self.init(name: name, realm: parts[1].uppercased(), account: parts[0].uppercased().prefix(11) + "-RDP")
+        self.init(name: name, realm: parts[1].uppercased(), account: String(parts[0].uppercased().prefix(11)) + "-RDP")
     }
 
-    init(name: String = "", realm: String = "", account: some StringProtocol = "") {
-        (self.name, self.realm, self.account) = (name, realm, String(account))
+    init(name: String = "", realm: String = "", account: String = "") {
+        (self.name, self.realm, self.account) = (name, realm, account)
     }
 
     /// The service names of this name and the `others`, also without the domain.
