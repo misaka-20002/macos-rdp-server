@@ -17,7 +17,7 @@ use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
 use ironrdp_server::{
     ConnectionHandler, ConnectionInfo, DesktopSize, DisplayContext, KeyboardEvent, MouseEvent, RdpServer,
-    RdpServerDisplay, RdpServerDisplayUpdates, RdpServerInputHandler, ServerResult,
+    RdpServerDisplay, RdpServerDisplayUpdates, RdpServerInputHandler, ServerEvent, ServerResult,
 };
 use link::control::Places;
 use sspi::credssp::KerberosAuthorizer;
@@ -255,9 +255,21 @@ fn server(address: SocketAddr, security: Security, who: &Who, ready: Arc<Notify>
         .with_honor_client_desktop_size(Some(LARGEST))
         .with_honor_client_monitor_layout(true)
         .build();
+    server.enable_autodetect();
     server.set_credentials(None);
     server.set_kerberos_auth(auth);
     server
+}
+
+/// Has the server measure the network once a second and tell the client, which shows it as the quality of the connection.
+async fn measure_network(events: UnboundedSender<ServerEvent>) -> std::convert::Infallible {
+    let mut seconds = tokio::time::interval(Duration::from_secs(1));
+    seconds.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        seconds.tick().await;
+        // Without a server, the session ends anyway.
+        let _ = events.send(ServerEvent::AutoDetectRttRequest);
+    }
 }
 
 /// Serves one client until it is gone.
@@ -288,7 +300,11 @@ async fn serve(stream: TcpStream, security: Security, udp: Option<Arc<Udp>>, eve
         events.send(FromClient::LoggedOn(go_on));
         let _ = may_go_on.await;
         info!(client, ms = started.elapsed().as_millis(), "the client goes on");
-        server.run_connection_session(pending).await
+        let events = server.event_sender().clone();
+        tokio::select! {
+            end = server.run_connection_session(pending) => end,
+            never = measure_network(events) => match never {},
+        }
     };
     let too_long = async {
         if tokio::time::timeout(LOGON_TIME, ready.notified()).await.is_ok() {

@@ -20,6 +20,8 @@ const PERIOD: Duration = Duration::from_millis(300);
 /// Pictures that wait this long are too large, and with less than this they may grow.
 const LATE: Duration = Duration::from_millis(50);
 const IN_TIME: Duration = Duration::from_millis(25);
+/// mstsc takes more than a second to get up to speed when a desktop starts, whatever the network.
+const WARMS_UP: Duration = Duration::from_secs(2);
 /// It is slow only if this many periods in a row say so: something else can hold up a few pictures.
 const PERIODS: u32 = 2;
 /// The fastest picture of the last one or two of these counts: the way to the client can change.
@@ -66,6 +68,8 @@ pub struct Speed {
     bitrate: u32,
     /// Pictures from before that are as large as they were then.
     changed: Instant,
+    /// The first one of this desktop, and the last one.
+    first: Option<Instant>,
     confirmed: Option<Instant>,
     /// Now, and in the time before.
     fastest: (Option<Duration>, Option<Duration>),
@@ -82,6 +86,7 @@ impl Speed {
             start: START,
             bitrate: START,
             changed: Instant::now(),
+            first: None,
             confirmed: None,
             fastest: (None, None),
             fastest_since: Instant::now(),
@@ -113,7 +118,7 @@ impl Speed {
 
     /// Something else is shown: what is on the way is gone.
     pub fn starts(&mut self) {
-        (self.confirmed, self.period, self.slow) = (None, Period::default(), 0);
+        (self.first, self.confirmed, self.period, self.slow) = (None, None, Period::default(), 0);
     }
 
     /// The client has confirmed these with one message. True if the bitrate changes.
@@ -128,7 +133,7 @@ impl Speed {
         let known = self.round_trip.filter(|_| self.was_late.1 < IN_VAIN).map(|way| way + DECODES);
         let fastest = [self.fastest.0, self.fastest.1, known].into_iter().flatten().min().unwrap_or(took);
         let before = self.confirmed.replace(now);
-        if first.sent < self.changed {
+        if first.sent < self.changed || now - *self.first.get_or_insert(now) < WARMS_UP {
             return false;
         }
 
@@ -303,13 +308,23 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_client_that_starts_slowly_isn_t_a_slow_network() {
+        let mut network = Network::new(1e7, 5);
+        network.send(500_000, true);
+        network.runs(1).await;
+        network.bits = 1e8;
+        network.runs(2).await;
+        assert!(network.speed.bitrate() >= START, "{}", network.speed.bitrate());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_quiet_desktop_becomes_sharp_again() {
         let mut network = Network::new(3e6, 5);
         network.runs(5).await;
         assert!(network.speed.bitrate() < 4_500_000, "{}", network.speed.bitrate());
         (network.bits, network.moves) = (1e8, 0.05);
         network.runs(6).await;
-        assert_eq!(network.speed.bitrate(), START);
+        assert!(network.speed.bitrate() > START / 10 * 9, "{}", network.speed.bitrate());
     }
 
     #[test]

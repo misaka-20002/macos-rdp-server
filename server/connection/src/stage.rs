@@ -728,7 +728,8 @@ mod tests {
         advance(Duration::from_millis(20)).await;
         stage.seen(1, false);
         let mut bitrate = speed::START;
-        for number in 2..12 {
+        // The first two seconds don't count.
+        for number in 2..30 {
             stage.agent_says(501, &picture(1, false), &large);
             advance(Duration::from_millis(200)).await;
             stage.seen(number, false);
