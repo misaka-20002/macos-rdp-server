@@ -45,8 +45,8 @@ const FIELD_TIME: Duration = Duration::from_millis(1500);
 const PIN_TIME: Duration = Duration::from_secs(9);
 /// How long the card stays for a PIN that is on its way. Without the card, macOS would take the PIN for a wrong password.
 const TYPE_TIME: Duration = Duration::from_secs(5);
-/// How long the desktop may take to open after the card did its part.
-const OPEN_TIME: Duration = Duration::from_secs(8);
+/// How long the desktop may take to open after the card did its part. macOS's Platform SSO can hold it up for 15 seconds.
+const OPEN_TIME: Duration = Duration::from_secs(20);
 /// How long the card stays after that, for the keychain.
 const KEYCHAIN_TIME: Duration = Duration::from_secs(5);
 /// More tries would only be wrong passwords.
