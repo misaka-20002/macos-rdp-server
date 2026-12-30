@@ -14,6 +14,7 @@ use tracing::{info, warn};
 
 use crate::devices::{Agent, Devices};
 use crate::page::{button_at, words, Words};
+use crate::pointer::Pointer;
 
 /// How long an agent may take to its first picture, or to come back.
 const OPENING: Duration = Duration::from_secs(12);
@@ -32,6 +33,7 @@ pub trait Client {
     fn page(&mut self, size: (u16, u16), words: &Words, keyboard: u32);
     /// Pictures of this size follow.
     fn desktop(&mut self, width: u16, height: u16);
+    fn pointer(&mut self, pointer: Pointer);
     /// The number of the picture, or None if it wasn't sent.
     fn picture(&mut self, h264: &[u8]) -> Option<u32>;
 }
@@ -133,6 +135,7 @@ impl<C: Client> Stage<C> {
         self.leave_desktop();
         self.page = page;
         self.change(On::Page);
+        self.client.pointer(Pointer::Arrow);
         self.draw();
     }
 
@@ -215,6 +218,12 @@ impl<C: Client> Stage<C> {
         match *message {
             FromAgent::Picture { show, width, height, key } if show == self.show => {
                 self.picture(width, height, key, bytes);
+            }
+            // It can come before the first picture, and not again.
+            FromAgent::Pointer { show, shape } if show == self.show => {
+                if let Some(pointer) = Pointer::from_agent(shape, bytes) {
+                    self.client.pointer(pointer);
+                }
             }
             FromAgent::Failed { show, ref reason } if show == self.show => {
                 warn!(uid, reason, "the desktop can't be shown");
@@ -395,6 +404,9 @@ mod tests {
         fn desktop(&mut self, width: u16, height: u16) {
             self.0.borrow_mut().push(format!("desktop {width}x{height}"));
         }
+        fn pointer(&mut self, pointer: Pointer) {
+            self.0.borrow_mut().push(format!("pointer {pointer:?}"));
+        }
         fn picture(&mut self, h264: &[u8]) -> Option<u32> {
             self.1 += 1;
             self.0.borrow_mut().push(format!("picture {}", h264[0]));
@@ -458,6 +470,24 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn the_pointer_is_the_desktop_s_and_an_arrow_on_a_page() {
+        let (mut stage, _agent, log) = stage();
+        let shape = |hot| Some(link::PointerShape { width: 1, height: 1, hot });
+        let pointer = |show, shape| FromAgent::Pointer { show, shape };
+        stage.agent_says(501, &pointer(1, shape((0, 0))), &[1, 2, 3, 4]);
+        // Not a shape, of another desktop, and of one that was left.
+        stage.agent_says(501, &pointer(1, shape((0, 0))), &[1]);
+        stage.agent_says(501, &pointer(1, shape((1, 0))), &[1, 2, 3, 4]);
+        stage.agent_says(502, &pointer(1, None), &[]);
+        stage.agent_says(501, &pointer(1, None), &[]);
+        stage.show_page(Some(Page::Switching));
+        stage.agent_says(501, &pointer(1, None), &[]);
+        let log = log.borrow();
+        assert!(log[0].starts_with("pointer Shape") && log[0].ends_with("[1, 2, 3, 4])"), "{log:?}");
+        assert_eq!(log[1..], ["pointer Hidden", "pointer Arrow", "page 800x600 1"]);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn the_page_and_the_desktop_follow_the_client_s_window() {
         let (mut stage, mut agent, log) = stage();
         told(&mut agent);
@@ -480,7 +510,7 @@ mod tests {
         stage.window_changes((640, 480));
         advance(Duration::from_secs(1)).await;
         stage.tick();
-        assert_eq!(*log.borrow(), ["page 1100x700 1", "page 640x480 1"]);
+        assert_eq!(*log.borrow(), ["pointer Arrow", "page 1100x700 1", "page 640x480 1"]);
     }
 
     #[tokio::test(start_paused = true)]

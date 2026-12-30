@@ -16,7 +16,7 @@ use ironrdp_acceptor::KerberosAuth;
 use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
 use ironrdp_server::{
-    ConnectionHandler, ConnectionInfo, DesktopSize, DisplayContext, DisplayUpdate, KeyboardEvent, MouseEvent, RdpServer,
+    ConnectionHandler, ConnectionInfo, DesktopSize, DisplayContext, KeyboardEvent, MouseEvent, RdpServer,
     RdpServerDisplay, RdpServerDisplayUpdates, RdpServerInputHandler, ServerResult,
 };
 use link::control::Places;
@@ -50,6 +50,7 @@ mod page;
 #[path = "../../../macrdp-kerberos/src/peer_signature.rs"]
 mod peer_signature;
 mod peers;
+mod pointer;
 mod sound;
 mod stage;
 #[cfg(test)]
@@ -114,9 +115,10 @@ impl RdpServerInputHandler for Input {
 /// What H.264 level 5.2 has room for.
 const LARGEST: DesktopSize = DesktopSize { width: 4096, height: 2304 };
 
-/// All pictures go through [`graphics`]; this only knows the size.
+/// All pictures go through [`graphics`]; this only knows the size and the pointer.
 struct Display {
     size: Arc<Mutex<(u16, u16)>>,
+    pointer: watch::Receiver<pointer::Pointer>,
     events: ToHub,
 }
 
@@ -134,7 +136,7 @@ impl RdpServerDisplay for Display {
 
     async fn updates(&mut self, ctx: DisplayContext) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
         self.events.send(FromClient::Device(devices::Event::Minimized(ctx.display_suppressed)));
-        Ok(Box::new(Pointer { shown: false }))
+        Ok(Box::new(pointer::Updates::new(self.pointer.clone())))
     }
 
     fn request_layout(&mut self, layout: DisplayControlMonitorLayout) {
@@ -145,21 +147,6 @@ impl RdpServerDisplay for Display {
         let part = |pixels: u32, most: u16| u16::try_from(pixels).unwrap_or(most).clamp(200, most) & !1;
         let size = (part(width, LARGEST.width), part(height, LARGEST.height));
         self.events.send(FromClient::Window(size));
-    }
-}
-
-struct Pointer {
-    shown: bool,
-}
-
-#[async_trait::async_trait]
-impl RdpServerDisplayUpdates for Pointer {
-    async fn next_update(&mut self) -> ServerResult<Option<DisplayUpdate>> {
-        if self.shown {
-            return std::future::pending().await;
-        }
-        self.shown = true;
-        Ok(Some(DisplayUpdate::DefaultPointer))
     }
 }
 
@@ -216,12 +203,17 @@ fn server(address: SocketAddr, security: Security, who: &Who, ready: Arc<Notify>
         #[cfg(test)]
         Security::None(tls) => (builder.with_tls(tls), None),
     };
-    let graphics =
-        graphics::Factory { events: events.clone(), size: Arc::clone(&size), to_client: Arc::default() };
+    let (to_pointer, pointer) = watch::channel(pointer::Pointer::default());
+    let graphics = graphics::Factory {
+        events: events.clone(),
+        size: Arc::clone(&size),
+        to_client: Arc::default(),
+        pointer: Arc::new(to_pointer),
+    };
     let watch = Watch { events: events.clone(), ready };
     let mut server = builder
         .with_input_handler(Input(events.clone()))
-        .with_display_handler(Display { size, events: events.clone() })
+        .with_display_handler(Display { size, pointer, events: events.clone() })
         .with_gfx_factory(Some(Box::new(graphics)))
         .with_cliprdr_factory(Some(Box::new(clipboard::Factory { events: events.clone(), to_client: None })))
         .with_sound_factory(Some(Box::new(sound::Factory { events: events.clone(), to_client: None })))

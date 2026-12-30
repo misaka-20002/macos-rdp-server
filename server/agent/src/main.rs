@@ -76,6 +76,8 @@ mod console;
 #[path = "../../../macrdp-kerberos/src/core_audio.rs"]
 mod core_audio;
 #[cfg(target_os = "macos")]
+#[allow(dead_code)]
+#[path = "../../../macrdp-kerberos/src/cursor/mod.rs"]
 mod cursor;
 #[cfg(target_os = "macos")]
 mod devices;
@@ -125,6 +127,8 @@ mod monitor_layout;
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/peer_signature.rs"]
 mod peer_signature;
+#[cfg(target_os = "macos")]
+mod pointer;
 #[cfg(target_os = "macos")]
 mod printers;
 #[cfg(target_os = "macos")]

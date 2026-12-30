@@ -14,10 +14,12 @@ use ironrdp_server::{
 };
 use ironrdp_svc::ChannelFlags;
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::watch;
 use tracing::{info, warn};
 
 use crate::hub::FromClient;
 use crate::page::{self, Words};
+use crate::pointer::Pointer;
 use crate::stage::Client;
 use crate::ToHub;
 
@@ -30,6 +32,7 @@ pub struct Factory {
     /// The size that the client asked for.
     pub size: Arc<Mutex<(u16, u16)>>,
     pub to_client: Arc<Mutex<Option<UnboundedSender<ServerEvent>>>>,
+    pub pointer: Arc<watch::Sender<Pointer>>,
 }
 
 impl ServerEventSender for Factory {
@@ -52,6 +55,7 @@ impl GfxServerFactory for Factory {
             server: Arc::downgrade(&server),
             to_client: Arc::clone(&self.to_client),
             client_size: Arc::clone(&self.size),
+            pointer: Arc::clone(&self.pointer),
             size: (0, 0),
             surface: None,
             on_page: false,
@@ -94,6 +98,7 @@ pub struct Graphics {
     server: std::sync::Weak<Mutex<GraphicsPipelineServer>>,
     to_client: Arc<Mutex<Option<UnboundedSender<ServerEvent>>>>,
     client_size: Arc<Mutex<(u16, u16)>>,
+    pointer: Arc<watch::Sender<Pointer>>,
     size: (u16, u16),
     surface: Option<u16>,
     /// What the surface was made for.
@@ -185,6 +190,10 @@ impl Client for Graphics {
     fn desktop(&mut self, width: u16, height: u16) {
         self.start((width, height));
         self.on_page = false;
+    }
+
+    fn pointer(&mut self, pointer: Pointer) {
+        self.pointer.send_replace(pointer);
     }
 
     fn picture(&mut self, h264: &[u8]) -> Option<u32> {

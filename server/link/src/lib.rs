@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 /// Both sides have to have the same.
-pub const VERSION: u32 = 10;
+pub const VERSION: u32 = 11;
 
 /// A check of a Mac with many accounts has a long answer.
 const MAX_VALUE: usize = 1024 * 1024;
@@ -54,6 +54,15 @@ pub struct Finger {
     pub down: bool,
     /// It lifted, but it meant nothing.
     pub canceled: bool,
+}
+
+/// What the mouse pointer looks like.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PointerShape {
+    pub width: u16,
+    pub height: u16,
+    /// The pixel that points.
+    pub hot: (u16, u16),
 }
 
 /// From the connection service to an agent.
@@ -111,6 +120,9 @@ pub enum FromAgent {
     Hello { version: u32 },
     /// A picture in H.264 (Annex B) comes with this. The first one of each `show` is a key frame.
     Picture { show: u32, width: u16, height: u16, key: bool },
+    /// The pointer has this shape now, or is hidden. Its pixels come with this: blue, green, red, alpha, the lowest row
+    /// first.
+    Pointer { show: u32, shape: Option<PointerShape> },
     /// The desktop can't be shown.
     Failed { show: u32, reason: String },
     /// About 20 ms of sound come with this: 44.1 kHz, two channels, 16 bits. Silence isn't sent.

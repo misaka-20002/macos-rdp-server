@@ -22,6 +22,7 @@ use tracing::{info, warn};
 
 use crate::client::Client;
 use crate::devices::Devices;
+use crate::pointer::Pointer;
 use crate::screen::{fit_or_main, Screen};
 use crate::videotoolbox::{EncodedFrame, Encoder};
 use agent::flow::Flow;
@@ -71,6 +72,7 @@ struct Shown {
     /// How many pictures macOS has given.
     pictures: Arc<AtomicU32>,
     since: Instant,
+    _pointer: Pointer,
 }
 
 impl Drop for Shown {
@@ -130,6 +132,7 @@ fn start(show: u32, id: u32, (width, height): (u16, u16), pipeline: SharedPipeli
     let display = find_display(id)?;
     let mut encoder = Encoder::new(width, height, FPS, BITRATE, 60.0)?;
     let encoded = encoder.take_receiver().context("no output")?;
+    let for_pointer = to.clone();
     let to = to.clone();
     std::thread::Builder::new().name("encoded".into()).spawn(move || {
         // Ends with the encoder, or with the connection service.
@@ -147,7 +150,7 @@ fn start(show: u32, id: u32, (width, height): (u16, u16), pipeline: SharedPipeli
         .with_height(height.into())
         .with_pixel_format(PixelFormat::YCbCr_420f)
         .with_minimum_frame_interval(&CMTime::new(1, FPS as i32))
-        // The client draws its own pointer.
+        // The client draws the pointer, in the shape that `pointer` tells it.
         .with_shows_cursor(false)
         .with_scales_to_fit(true)
         .with_preserves_aspect_ratio(true)
@@ -176,7 +179,8 @@ fn start(show: u32, id: u32, (width, height): (u16, u16), pipeline: SharedPipeli
         SCStreamOutputType::Screen,
     );
     stream.start_capture().map_err(|error| anyhow!("the capture doesn't start: {error:?}"))?;
-    Ok(Shown { stream, stopped, display: id, size: (width, height), pictures, since: Instant::now() })
+    let pointer = Pointer::new(show, id, (width, height), for_pointer);
+    Ok(Shown { stream, stopped, display: id, size: (width, height), pictures, since: Instant::now(), _pointer: pointer })
 }
 
 pub struct ThisDesktop {
