@@ -4,10 +4,12 @@
 //! hash is enough to log on here, and is all that is kept. It says nothing about the Mac's password as long as the two
 //! differ.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::{ensure, Context as _, Result};
 use ironrdp_server::{Credentials, PendingSession, ServerResult};
@@ -37,13 +39,19 @@ fn load(path: &Path) -> Result<Hashes> {
     serde_json::from_slice(&read_private_file(path, "remote passwords")?).with_context(|| path.display().to_string())
 }
 
-/// `connection password`: gives an account the password in the file `from`, or takes its password away. Returns who has
-/// one now.
-pub fn change(path: &Path, account: &str, from: Option<&Path>) -> Result<Vec<String>> {
+/// Longer than any password. More of it isn't read.
+const LONGEST: u64 = 4096;
+
+/// `connection password`: gives an account the password that `from` has, or takes its password away. Returns who has one
+/// now.
+pub fn change(path: &Path, account: &str, from: Option<impl Read>) -> Result<Vec<String>> {
     let mut hashes = load(path)?;
     hashes.retain(|name, _| !name.eq_ignore_ascii_case(account));
     if let Some(from) = from {
-        let bytes = read_private_file(from, "new password")?;
+        // With room for all of it, so that no copy stays behind.
+        let mut bytes = Zeroizing::new(Vec::with_capacity(LONGEST as usize + 1));
+        from.take(LONGEST + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() as u64 <= LONGEST, "the remote password is too long");
         let password = std::str::from_utf8(&bytes)?.trim_end_matches(['\r', '\n']);
         ensure!(password.chars().count() >= SHORTEST, "the remote password needs {SHORTEST} characters or more");
         hashes.insert(account.to_owned(), nt_hash(password));
@@ -78,24 +86,44 @@ impl Local {
         self.hashes().into_iter().map(one).collect()
     }
 
-    pub fn may_try(&self, peer: SocketAddr) -> bool {
-        self.guesses.lock().unwrap_or_else(PoisonError::into_inner).may_try(peer.ip(), Instant::now())
+    fn guesses(&self) -> MutexGuard<'_, Guesses> {
+        self.guesses.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The Mac account that a client has logged on as.
-    pub fn logged_on(&self, peer: SocketAddr, end: &ServerResult<PendingSession>) -> Option<String> {
+    /// None if the client's address has to wait.
+    pub fn begin(self: &Arc<Self>, peer: SocketAddr) -> Option<Logon> {
+        let ip = peer.ip();
+        self.guesses().begin(ip, Instant::now()).then(|| Logon { local: Arc::clone(self), ip })
+    }
+}
+
+/// A client that logs on. Until this is dropped, it counts for its address.
+pub struct Logon {
+    local: Arc<Local>,
+    ip: IpAddr,
+}
+
+impl Drop for Logon {
+    fn drop(&mut self) {
+        self.local.guesses().end(self.ip);
+    }
+}
+
+impl Logon {
+    /// The Mac account that the client has logged on as.
+    pub fn done(self, end: &ServerResult<PendingSession>) -> Option<String> {
         let who = end.as_ref().ok().and_then(|pending| {
             let identity = pending.captured_identity()?;
             let account = match identity.username.parts() {
                 UsernameParts::UserPrincipalName(parts) => parts.account_name(),
                 UsernameParts::DownLevelLogonName(parts) => parts.account_name(),
             };
-            owner(self.hashes(), account, identity.password.expose_secret())
+            owner(self.local.hashes(), account, identity.password.expose_secret())
         });
         // A client that left before it had answered didn't guess: mstsc does that to ask about the certificate.
         let guessed = who.is_none() && end.as_ref().err().is_none_or(is_refused);
         if guessed {
-            self.guesses.lock().unwrap_or_else(PoisonError::into_inner).wrong(peer.ip(), Instant::now());
+            self.local.guesses().wrong(self.ip, Instant::now());
         }
         who
     }
@@ -133,7 +161,12 @@ const MOST_ADDRESSES: usize = 10_000;
 /// Slows down whoever tries many passwords. It goes by address and not by account, or anyone could lock a person out.
 /// A right password doesn't clear it: people who have one could guess those of the others in between.
 #[derive(Default)]
-struct Guesses(HashMap<IpAddr, (u32, Instant)>);
+struct Guesses {
+    /// How many, and when the last one was.
+    wrong: HashMap<IpAddr, (u32, Instant)>,
+    /// How many clients are logging on right now. Any of them may have a wrong password.
+    open: HashMap<IpAddr, u32>,
+}
 
 /// Whoever has one IPv6 address usually has all that begin with the same 64 bits.
 fn network(ip: IpAddr) -> IpAddr {
@@ -151,18 +184,40 @@ impl Guesses {
         }
     }
 
-    fn may_try(&self, ip: IpAddr, now: Instant) -> bool {
-        self.0.get(&network(ip)).is_none_or(|(wrong, last)| now >= *last + Self::wait(*wrong))
+    /// Whether another client from there may log on now. Beyond the free ones it is one at a time: otherwise many at once
+    /// would have to wait only once.
+    fn begin(&mut self, ip: IpAddr, now: Instant) -> bool {
+        let wrong = self.wrong.get(&network(ip)).filter(|(_, last)| now < *last + REMEMBERED);
+        let (wrong, until) = wrong.map_or((0, now), |(wrong, last)| (*wrong, *last + Self::wait(*wrong)));
+        let open = self.open.entry(network(ip)).or_default();
+        if now < until || (*open > 0 && wrong.saturating_add(*open) >= FREE) {
+            // Without this, addresses that have to wait would stay in it.
+            if *open == 0 {
+                self.open.remove(&network(ip));
+            }
+            return false;
+        }
+        *open += 1;
+        true
+    }
+
+    fn end(&mut self, ip: IpAddr) {
+        if let Entry::Occupied(mut open) = self.open.entry(network(ip)) {
+            *open.get_mut() -= 1;
+            if *open.get() == 0 {
+                open.remove();
+            }
+        }
     }
 
     fn wrong(&mut self, ip: IpAddr, now: Instant) {
-        if self.0.len() >= MOST_ADDRESSES {
-            self.0.retain(|_, (_, last)| now < *last + REMEMBERED);
+        if self.wrong.len() >= MOST_ADDRESSES {
+            self.wrong.retain(|_, (_, last)| now < *last + REMEMBERED);
         }
-        if self.0.len() >= MOST_ADDRESSES {
-            self.0.clear();
+        if self.wrong.len() >= MOST_ADDRESSES {
+            self.wrong.clear();
         }
-        let (wrong, last) = self.0.entry(network(ip)).or_insert((0, now));
+        let (wrong, last) = self.wrong.entry(network(ip)).or_insert((0, now));
         *wrong = if now < *last + REMEMBERED { wrong.saturating_add(1) } else { 1 };
         *last = now;
         let wait = Self::wait(*wrong).as_secs();
@@ -195,23 +250,18 @@ mod tests {
 
     #[test]
     fn passwords_are_set_changed_and_taken_away() {
-        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        use std::os::unix::fs::PermissionsExt as _;
         let folder = std::env::temp_dir().join(format!("remote-passwords-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
-        let (path, from) = (folder.join("passwords"), folder.join("from"));
-        let write = |text: &str| {
-            let _ = std::fs::remove_file(&from);
-            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&from).unwrap();
-            std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
-        };
-        write("long enough 1\n");
-        assert_eq!(change(&path, "ann", Some(&from)).unwrap(), ["ann"]);
+        let path = folder.join("passwords");
+        let change = |account: &str, password: Option<&str>| change(&path, account, password.map(str::as_bytes));
+        assert_eq!(change("ann", Some("long enough 1\n")).unwrap(), ["ann"]);
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-        assert_eq!(change(&path, "bob", Some(&from)).unwrap(), ["ann", "bob"]);
-        write("too short");
-        assert!(change(&path, "ann", Some(&from)).is_err());
+        assert_eq!(change("bob", Some("long enough 1")).unwrap(), ["ann", "bob"]);
+        assert!(change("ann", Some("too short")).is_err());
+        assert!(change("ann", Some(&"too long".repeat(1000))).is_err());
         assert_eq!(load(&path).unwrap()["ann"], nt_hash("long enough 1"));
-        assert_eq!(change(&path, "Ann", None).unwrap(), ["bob"]);
+        assert_eq!(change("Ann", None).unwrap(), ["bob"]);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
@@ -219,24 +269,43 @@ mod tests {
     fn an_address_that_guesses_waits_longer_each_time() {
         let (mut guesses, start) = (Guesses::default(), Instant::now());
         let (guesser, other) = ("192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap());
+        // One after the other, as `may_try` leaves none open.
+        let may_try = |guesses: &mut Guesses, ip, now| guesses.begin(ip, now) && { guesses.end(ip); true };
         for _ in 0..FREE {
-            assert!(guesses.may_try(guesser, start));
+            assert!(may_try(&mut guesses, guesser, start));
             guesses.wrong(guesser, start);
         }
-        assert!(!guesses.may_try(guesser, start) && guesses.may_try(other, start));
-        assert!(guesses.may_try(guesser, start + FIRST_WAIT));
+        assert!(!may_try(&mut guesses, guesser, start) && may_try(&mut guesses, other, start));
+        assert!(may_try(&mut guesses, guesser, start + FIRST_WAIT));
         guesses.wrong(guesser, start);
-        assert!(!guesses.may_try(guesser, start + FIRST_WAIT));
+        assert!(!may_try(&mut guesses, guesser, start + FIRST_WAIT));
         for _ in 0..100 {
             guesses.wrong(guesser, start);
         }
-        assert!(guesses.may_try(guesser, start + LONGEST_WAIT));
+        assert!(may_try(&mut guesses, guesser, start + LONGEST_WAIT));
         guesses.wrong(guesser, start + REMEMBERED);
-        assert!(guesses.may_try(guesser, start + REMEMBERED));
+        assert!(may_try(&mut guesses, guesser, start + REMEMBERED));
+        assert!(guesses.open.is_empty());
 
         let (one, same, far) = ("2001:db8::1", "2001:db8::ffff:1", "2001:db8:1::1");
         assert_eq!(network(one.parse().unwrap()), network(same.parse().unwrap()));
         assert_ne!(network(one.parse().unwrap()), network(far.parse().unwrap()));
         assert_eq!(network("::ffff:192.0.2.1".parse().unwrap()), guesser);
+    }
+
+    #[test]
+    fn many_at_once_get_no_more_tries_than_one_after_the_other() {
+        let (mut guesses, start) = (Guesses::default(), Instant::now());
+        let ip = "192.0.2.1".parse().unwrap();
+        let at_once = |guesses: &mut Guesses, now| (0..32).filter(|_| guesses.begin(ip, now)).count();
+        assert_eq!(at_once(&mut guesses, start), FREE as usize);
+        for _ in 0..FREE {
+            guesses.wrong(ip, start);
+            guesses.end(ip);
+        }
+        assert_eq!(at_once(&mut guesses, start), 0);
+        assert_eq!(at_once(&mut guesses, start + FIRST_WAIT), 1);
+        guesses.end(ip);
+        assert!(guesses.open.is_empty());
     }
 }

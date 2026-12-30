@@ -50,17 +50,29 @@ extension Service {
             trouble = L("至少要 \(shortest) 个字符。", "It needs \(shortest) characters or more.")
             return false
         }
-        if isMacPassword(password, of: account) {
-            trouble = L("这是 \(account) 的 Mac 密码。请另外选一个：服务要保存远程密码的哈希，万一泄露，不该连累 Mac 账户。",
-                        "This is the Mac password of \(account). Choose another one: the service keeps a hash of the remote password, and if that gets out, the Mac account should still be safe.")
+        do {
+            guard try !isMacPassword(password, of: account) else {
+                trouble = L("这是 \(account) 的 Mac 密码。请另外选一个：服务要保存远程密码的哈希，万一泄露，不该连累 Mac 账户。",
+                            "This is the Mac password of \(account). Choose another one: the service keeps a hash of the remote password, and if that gets out, the Mac account should still be safe.")
+                return false
+            }
+        } catch {
+            trouble = L("没能检查这是不是 \(account) 的 Mac 密码，所以没有设置。稍后再试。",
+                        "It couldn't be checked whether this is the Mac password of \(account), so it wasn't set. Try again later.")
+                + "\n\n" + error.localizedDescription
             return false
         }
         return await add(account, password: password)
     }
 
-    private func isMacPassword(_ password: String, of account: String) -> Bool {
-        guard let node = try? ODNode(session: ODSession.default(), type: ODNodeType(kODNodeTypeLocalNodes)),
-              let record = try? node.record(withRecordType: kODRecordTypeUsers, name: account, attributes: nil) else { return false }
-        return (try? record.verifyPassword(password)) != nil
+    private func isMacPassword(_ password: String, of account: String) throws -> Bool {
+        let node = try ODNode(session: ODSession.default(), type: ODNodeType(kODNodeTypeLocalNodes))
+        let record = try node.record(withRecordType: kODRecordTypeUsers, name: account, attributes: nil)
+        do {
+            try record.verifyPassword(password)
+            return true
+        } catch let error as NSError where error.code == Int(kODErrorCredentialsInvalid.rawValue) {
+            return false
+        }
     }
 }

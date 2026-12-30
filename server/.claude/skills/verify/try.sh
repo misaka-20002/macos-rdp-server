@@ -30,8 +30,7 @@ local_logon() {
     kill -- "-$(cat "$W/service.pid")"
     sleep 1
     for user in Alice Bob; do
-        (umask 077; printf '%s-trial-one' "$user" > "$W/private/from")
-        target/debug/connection password --passwords "$W/private/passwords" --account "${user,,}" --from "$W/private/from"
+        printf '%s-trial-one' "$user" | target/debug/connection password --passwords "$W/private/passwords" --account "${user,,}" --set
     done
     background service target/debug/connection --listen 127.0.0.1:3394 --passwords "$W/private/passwords" \
         --cert-dir "$W/certs" --run "$W/run" --agent-identifier none

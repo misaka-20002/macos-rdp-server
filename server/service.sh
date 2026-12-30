@@ -68,6 +68,18 @@ agent_log() {
 # The user IDs of the people of this Mac.
 people() { dscl . -list /Users UniqueID | awk '$2 >= 500 { print $2 }'; }
 
+# Whether one of the accounts on standard input may log on remotely, as macrdp-kerberos/src/rights.rs decides it.
+anyone() {
+    local account
+    while read -r account; do
+        id "$account" > /dev/null 2>&1 || continue
+        [[ "$(dscl /Search -read "/Users/$account" AuthenticationAuthority 2> /dev/null < /dev/null || true)" != *";DisabledUser;"* ]] || continue
+        ! dseditgroup -o checkmember -m "$account" admin > /dev/null 2>&1 < /dev/null || return 0
+        ! dseditgroup -o checkmember -m "$account" "$GROUP" > /dev/null 2>&1 < /dev/null || return 0
+    done
+    return 1
+}
+
 gone() {
     launchctl print "$1" > /dev/null 2>&1 || return 0
     launchctl bootout "$1" 2> /dev/null || true
@@ -303,7 +315,7 @@ join() {
 
 on() {
     root
-    local port=3389 logon=domain udp=off idle=0 longest=0 names='' kdc='' keys='' computer='' from='' console options=() uid file name value app_id
+    local port=3389 logon=domain udp=off idle=0 longest=0 names='' kdc='' keys='' computer='' from='' was console options=() uid file name value app_id
     # The client is warned 2 minutes before.
     local minutes='^(0|[5-9]|[1-9][0-9]{1,4})$'
     # What was chosen before. Only root can write there.
@@ -311,6 +323,7 @@ on() {
         case "$name" in port) port="$value" ;; logon) logon="$value" ;; names) names="$value" ;; kdc) kdc="$value" ;; udp) udp="$value" ;;
             idle) idle="$value" ;; longest) longest="$value" ;; esac
     done < <(cat "$D/settings" 2> /dev/null || true)
+    was="$logon"
     # At first, Ctrl+C and Win+E do what someone from Windows expects.
     keys=map-ctrl-to-cmd,windows-shortcuts
     file="/Library/LaunchAgents/$AGENT.plist"
@@ -336,10 +349,17 @@ on() {
     [[ "$port" =~ ^[0-9]{1,5}$ && "$names$kdc" =~ ^[A-Za-z0-9.,:_/-]*$ && "$keys" =~ ^[a-z,-]*$ && "$udp" =~ ^(on|off)$ && "$logon" =~ ^(domain|local)$ && "$idle" =~ $minutes && "$longest" =~ $minutes ]] || { echo "not a port, a name or a switch" >&2; exit 1; }
     if [ "$logon" = domain ]; then
         [ -n "$computer" ] || [ -f "$D/private/computer" ] || { echo "this Mac has no computer account" >&2; exit 1; }
-    elif [ -f "$D/settings" ] && [ ! -s "$D/passwords" ]; then
-        # Whoever is connected right now couldn't come back.
-        echo "nobody has a remote password: give yourself one first" >&2
-        exit 1
+    fi
+    # Whoever is connected right now couldn't come back.
+    if [ -f "$D/settings" ] && [ "$logon" != "$was" ]; then
+        if [ "$logon" = local ]; then
+            anyone < <(cat "$D/passwords" 2> /dev/null || true) ||
+                { echo "nobody could log on: give yourself a remote password first" >&2; exit 1; }
+        else
+            anyone < <(sed -n '/^[[:space:]]*#/d; s/^[^=]*=[[:space:]]*//p' "$D/users" 2> /dev/null || true
+                dscl . -list /Users AltSecurityIdentities 2> /dev/null | awk '/ PlatformSSO:/ { print $1 }' || true) ||
+                { echo "nobody could log on: add your domain account first" >&2; exit 1; }
+        fi
     fi
 
     # Everyone may read the programs, and only root may change them. They are checked where nobody else can.
@@ -460,7 +480,8 @@ add() {
     ! [ -d "$LOGS" ] || agent_log "$(id -u "$account")"
 }
 
-# Has the program that reads them write the remote passwords, as its own account, and lists who has one for the console.
+# Has the program that reads them write the remote passwords, as its own account, and lists who has one for the console. A
+# new one comes from standard input: root writes nothing in a folder of that account, where it could have put a link.
 passwords() {
     (cd / && sudo -u "$ACCOUNT" "$D/connection" password --passwords "$D/private/passwords" "$@") > "$D/passwords.new" ||
         { rm -f "$D/passwords.new"; exit 1; }
@@ -470,7 +491,7 @@ passwords() {
 
 password() {
     root
-    local account="${1:-}" from="${2:-}" typed again uid
+    local account="${1:-}" from="${2:-}" typed again
     person "$account"
     [ -x "$D/connection" ] && [ -d "$D/private" ] || { echo "the main service isn't installed" >&2; exit 1; }
     [ -z "$from" ] || [ -f "$from" ] || { echo "no such file: $from" >&2; exit 1; }
@@ -481,16 +502,9 @@ password() {
     fi
     # As macOS writes it.
     account="$(id -un "$account")"
-    uid="$(account)"
-    rm -f "$D/private/from"
-    if [ -n "$from" ]; then install -m 400 -o "$uid" -g "$uid" "$from" "$D/private/from"; else
-        (umask 377; printf '%s' "$typed" > "$D/private/from")
-        chown "$uid:$uid" "$D/private/from"
+    if [ -n "$from" ]; then passwords --account "$account" --set < "$from"; else
+        printf '%s' "$typed" | passwords --account "$account" --set
     fi
-    trap 'rm -f "$D/private/from"' EXIT
-    passwords --account "$account" --from "$D/private/from"
-    rm -f "$D/private/from"
-    trap - EXIT
     add "$account"
 }
 

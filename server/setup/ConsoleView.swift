@@ -167,7 +167,7 @@ struct ConsoleView: View {
         if service.state == .missing { missing } else {
             let known = service.findings.filter(\.isAboutPerson)
             if !known.isEmpty { Section(L("可以连接的人", "Who can connect")) { ForEach(known) { row($0) } } }
-            if service.local { PasswordSection(service: service, account: $account) } else { domainAccount }
+            if service.isLocal { PasswordSection(service: service, account: $account) } else { domainAccount }
         }
     }
 
@@ -196,7 +196,7 @@ struct ConsoleView: View {
         Section(L("连接", "Connections")) {
             TextField(L("客户端用的名字", "Names for clients"), text: $service.names, prompt: Text(verbatim: "mac.example.com"))
             TextField(L("端口", "Port"), text: $service.port)
-            if !service.local {
+            if !service.isLocal || !service.local {
                 TextField(L("域控制器", "Domain controller"), text: $service.kdc, prompt: Text(L("自动查找", "Found automatically")))
             }
             Toggle(isOn: $service.udp) {
@@ -259,6 +259,8 @@ struct ConsoleView: View {
             }
             if !service.local {
                 ComputerSection(service: service)
+                // Before the change, or nobody could log on after it.
+                if service.state != .missing, service.usesLocal { domainAccount }
             } else if service.state != .missing {
                 PasswordSection(service: service, account: $account)
             }
@@ -283,9 +285,11 @@ struct ConsoleView: View {
                         Text(L("先给自己设置远程密码。", "Give yourself a remote password first."))
                     } else if !service.local, service.joined == nil {
                         Text(L("先加入域。", "Join the domain first."))
+                    } else if !service.local {
+                        Text(L("先加上自己的域账户。", "Add your own domain account first."))
                     }
                     Spacer()
-                    Button(L("换成这种登录方式…", "Change to This Logon…")) { Task { await service.install() } }
+                    Button(L("换成这种登录方式…", "Change to This Logon…")) { Task { await service.install(changingLogon: true) } }
                         .buttonStyle(.borderedProminent)
                         .disabled(service.local ? service.withPassword.isEmpty : service.joined == nil)
                 }

@@ -46,6 +46,8 @@ final class Service: ObservableObject {
     @Published var local = false
     /// What is installed.
     @Published private(set) var usesLocal = false
+    /// `local` is only what is chosen on its page, until the change is made there.
+    var isLocal: Bool { state == .missing ? local : usesLocal }
     /// The accounts that have a remote password.
     @Published private(set) var withPassword: [String] = []
     @Published var udp = false
@@ -182,7 +184,8 @@ final class Service: ObservableObject {
         }
     }
 
-    func install() async {
+    func install(changingLogon: Bool = false) async {
+        let local = changingLogon ? local : isLocal
         var arguments = ["on", "--from", programs, "--port", port.trimmed, "--names", names.trimmed, "--kdc", kdc.trimmed,
                          "--logon", local ? "local" : "domain",
                          "--udp", udp ? "on" : "off",
@@ -366,6 +369,13 @@ final class Service: ObservableObject {
     }
 
     private static func explained(_ errors: String) -> String {
+        // As ../service.sh says it.
+        if errors.contains("give yourself a remote password first") {
+            return L("换了以后没有人能登录。先给自己设置远程密码。", "Nobody could log on after that. Give yourself a remote password first.")
+        }
+        if errors.contains("add your domain account first") {
+            return L("换了以后没有人能登录。先加上自己的域账户。", "Nobody could log on after that. Add your domain account first.")
+        }
         // As ../domain.sh says it.
         if errors.contains("can't log on as") {
             return L("域不接受这个账户或密码。", "The domain doesn't take this account or password.") + "\n\n" + errors

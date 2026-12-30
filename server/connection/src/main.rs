@@ -291,14 +291,16 @@ async fn serve(stream: TcpStream, security: Security, udp: Option<Arc<Udp>>, eve
     let (Ok(peer), Ok(address)) = (stream.peer_addr(), stream.local_addr()) else { return };
     let _ = stream.set_nodelay(true);
     let client = events.client;
-    let local = match &security {
-        Security::Local(_, _, local) => Some(Arc::clone(local)),
+    let logon = match &security {
+        Security::Local(_, _, local) => {
+            let Some(logon) = local.begin(peer) else {
+                info!(client, %peer, "sent away: too many wrong passwords from there");
+                return;
+            };
+            Some(logon)
+        }
         _ => None,
     };
-    if local.as_ref().is_some_and(|local| !local.may_try(peer)) {
-        info!(client, %peer, "sent away: too many wrong passwords from there");
-        return;
-    }
     info!(client, %peer, "a client connects");
     let started = tokio::time::Instant::now();
     let (who, ready) = (Who::default(), Arc::new(Notify::new()));
@@ -318,8 +320,8 @@ async fn serve(stream: TcpStream, security: Security, udp: Option<Arc<Udp>>, eve
     // Its desktop is unlocked before its window opens, as on Windows.
     let session = async {
         let pending = server.run_connection_handshake(stream).await;
-        if let Some(local) = local {
-            let account = local.logged_on(peer, &pending);
+        if let Some(logon) = logon {
+            let account = logon.done(&pending);
             if account.is_none() && pending.is_ok() {
                 return Err(ServerError::reason("logon", "the name and the password don't belong together"));
             }
@@ -458,9 +460,9 @@ struct ChangePassword {
     passwords: PathBuf,
     #[arg(long)]
     account: String,
-    /// Where the new password is.
+    /// The new password comes from standard input. Without this, the account has none from now on.
     #[arg(long)]
-    from: Option<PathBuf>,
+    set: bool,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -471,9 +473,9 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
     if std::env::args_os().nth(1).is_some_and(|first| first == "password") {
-        let ChangePassword { passwords, account, from } = ChangePassword::parse_from(std::env::args_os().skip(1));
+        let ChangePassword { passwords, account, set } = ChangePassword::parse_from(std::env::args_os().skip(1));
         // For service.sh.
-        local::change(&passwords, &account, from.as_deref())?.iter().for_each(|account| println!("{account}"));
+        local::change(&passwords, &account, set.then(std::io::stdin))?.iter().for_each(|account| println!("{account}"));
         return Ok(());
     }
     if std::env::args_os().nth(1).is_some_and(|first| first == "join") {
