@@ -255,6 +255,18 @@ ours() {
     echo "$team" > "$D/team"
 }
 
+# macOS kills the app $1 at its start if it says that it may have drivers without a profile from Apple that allows it, and
+# nobody would get to a desktop. Only with System Integrity Protection off it doesn't.
+can_run() {
+    local says status
+    [ ! -f "$1/Contents/embedded.provisionprofile" ] || return 0
+    says="$(codesign -d --entitlements - --xml "$1" 2> /dev/null || true)"
+    [[ "$says" == *com.apple.developer.* ]] || return 0
+    status="$(csrutil status)"
+    [[ "$status" != *"status: enabled." ]] ||
+        { echo "this build has drivers without a profile from Apple, which needs System Integrity Protection off: see docs/setup-guide.md, or build with DRIVERS=0" >&2; exit 1; }
+}
+
 # The connection service $1 checks the computer account in the file $2 with the domain, and takes it over.
 join_with() {
     local uid what
@@ -337,6 +349,7 @@ on() {
     app_id="$(plutil -extract CFBundleIdentifier raw "$D/new/Session Agent.app/Contents/Info.plist")"
     [[ "$app_id" =~ ^[A-Za-z0-9.-]+$ ]] || { echo "not an App ID: $app_id" >&2; exit 1; }
     ours "$D/new" "$app_id"
+    can_run "$D/new/Session Agent.app"
     # launchd doesn't start programs that macOS still has to ask somebody about, as it does after a download. Whoever
     # installs this has opened the window that they are in.
     xattr -dr com.apple.quarantine "$D/new" 2> /dev/null || true

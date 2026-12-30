@@ -6,7 +6,8 @@
 #
 # macOS runs only signed programs. With an Apple developer certificate, this signs with it, and the name on it can be
 # seen on this Mac. Without one, or with SELF_SIGNED=1, it makes a certificate that is only for this Mac; the speaker,
-# microphone, camera, passkeys and touch screen are left out then, because macOS wants Apple's for their drivers.
+# microphone, camera, passkeys and touch screen are left out then, because macOS wants Apple's for their drivers. DRIVERS=1
+# has them anyway, for a Mac whose protections you turned off: docs/setup-guide.md says how.
 #
 # UNTESTED: nobody has installed it with such a certificate on a real Mac yet, nor run this script on one.
 set -euo pipefail
@@ -71,11 +72,17 @@ if [ "${own:-0}" = 1 ]; then
             "The certificate that signed what is installed isn't in your keychain, so this can't update it. Remove it in the Admin Console first, then install anew."
     server/trial.sh certificate
     CODESIGN_IDENTITY="$(server/trial.sh own)"
-    export CODESIGN_IDENTITY DRIVERS=0
+    export CODESIGN_IDENTITY DRIVERS="${DRIVERS:-0}"
     l "注意：用自签名证书安装还没有在真机上实测过。请留着另一种进入这台 Mac 的方式。" \
         "Note: nobody has tried an installation with a self-signed certificate on a real Mac yet. Keep another way into this Mac."
-    l "用只属于这台 Mac 的证书签名，不带驱动。macOS 问 codesign 能不能使用钥匙时，输入登录密码并选“始终允许”。" \
-        "Signing with a certificate that is only for this Mac, without the drivers. When macOS asks whether codesign may use the key, type your login password and choose \"Always Allow\"."
+    if [ "$DRIVERS" = 1 ]; then
+        l "带驱动：只有关掉 macOS 的保护才能运行，见安装指南的“没有付费账户时使用驱动”。" \
+            "With the drivers: this only runs with macOS's protections off. See \"The drivers without a paid account\" in the setup guide."
+    else
+        l "不带驱动。" "Without the drivers."
+    fi
+    l "用只属于这台 Mac 的证书签名。macOS 问 codesign 能不能使用钥匙时，输入登录密码并选“始终允许”。" \
+        "Signing with a certificate that is only for this Mac. When macOS asks whether codesign may use the key, type your login password and choose \"Always Allow\"."
 else
     l "用你的 Apple 开发者证书签名，这台 Mac 上能看到上面的名字。" \
         "Signing with your Apple developer certificate. The name on it can be seen on this Mac."

@@ -90,6 +90,60 @@ DRIVERS=0 server/trial.sh build
 
 Then there is no microphone, camera or passkey, fingers act as the mouse, and the Mac's own speakers play too. Picture, keyboard, mouse, clipboard, drives, printers and sound work as well as with them.
 
+**3.3 The drivers without a paid account**
+
+Skip this if you have a paid account, or can do without the drivers. macOS loads these drivers only with a permission from Apple, unless you turn off its protections. It is your Mac and your choice, but it is a real one: malware that gets administrator rights can then change macOS itself, and some features, such as Apple Pay and iPhone apps, stop working. Other programs can also use the speaker and microphone driver as if they were this service.
+
+**Nobody has gone through this with this project.** The steps come from other projects that load drivers of the same kinds ([DriverKit on macOS 26](https://github.com/userface800/userface800), [DriverKit on macOS 27](https://github.com/kirilltihonovskywork-hash/lan7500-macos), [a camera](https://github.com/CarGuo/iOS-Simulator-Camera-Extend)). For passkeys in macOS's own window, there is no example at all; browsers may still find the virtual security key, which comes with the touch screen.
+
+You have to be **at the Mac** for this, not connected from elsewhere: it needs recovery and several restarts, and with FileVault on, someone types the password after each.
+
+1. Shut down, hold the power button until the startup options appear, and choose Options. Open Startup Security Utility from the Utilities menu, choose "Reduced Security" and allow user management of kernel extensions. Then open Terminal from the same menu, run this and restart:
+
+   ```bash
+   csrutil disable
+   ```
+
+2. See whether there are boot arguments already. If so, keep them, in the same quotes as the new one:
+
+   ```bash
+   nvram boot-args
+   ```
+
+   ```bash
+   sudo nvram boot-args="-arm64e_preview_abi"
+   ```
+
+   Restart.
+
+3. Let macOS take drivers that Apple hasn't checked. One of the projects says that this has to be done again after each restart:
+
+   ```bash
+   sudo systemextensionsctl developer on
+   ```
+
+4. Make the certificate as in 3.2, and build with the drivers:
+
+   ```bash
+   DRIVERS=1 server/trial.sh build
+   ```
+
+   With the script of a release, it is `SELF_SIGNED=1 DRIVERS=1 bash get.sh`.
+
+5. Install as in section 4, turn on the drivers in the Admin Console and allow them in System Settings. They should be `[activated enabled]` here:
+
+   ```bash
+   systemextensionsctl list
+   ```
+
+If the camera works but the speaker and microphone don't, the projects disagree about the boot argument: the one for macOS 27 uses `amfi_get_out_of_my_way=0x1`, which turns off the checks of permissions in all of macOS, and the one for macOS 26 says that drivers don't start with it. Try it only if the first one doesn't work, and in its place.
+
+**Only the touch screen** needs less: step 1, and then build with `DRIVERS=0 VIRTUAL_HID=1 server/trial.sh build`.
+
+**To go back**, keep this order, or the desktop part doesn't start any more: turn off the drivers in the Admin Console, build with `DRIVERS=0` and update. Then run `sudo systemextensionsctl developer off` and `sudo nvram -d boot-args` (or set what was there before), and in recovery run `csrutil enable` and choose "Full Security" again.
+
+The installation refuses a build with these drivers while System Integrity Protection is fully on.
+
 ## 4. Install on the Mac
 
 Open the Admin Console:

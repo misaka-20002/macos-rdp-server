@@ -6,7 +6,8 @@
 #                                  but macOS only runs that with System Integrity Protection off (not tested)
 #   trial.sh certificate           makes a certificate of your own to sign with, in your login keychain, for a Mac without
 #                                  an Apple developer certificate. "build" then leaves out the drivers. Keep it: only what
-#                                  it signed can update what it signed (not tested on a Mac)
+#                                  it signed can update what it signed. With DRIVERS=1 they are in, but macOS runs none of
+#                                  it unless its protections are off: see docs/setup-guide.md (neither tested on a Mac)
 #   trial.sh package               the Admin Console for other Macs like this one, notarized by Apple, as a disk image in
 #                                  target/package. Without the drivers, which only run on Macs of the developer account.
 #                                  Needs a Developer ID Application certificate, and NOTARY_PROFILE=<name>, made once with
@@ -72,6 +73,21 @@ CONFIG
     echo "made the certificate: $OWN"
 }
 
+# Signs $stub, $camera and $microphone as $1, and writes the entitlements of the apps. There is no profile from Apple that
+# allows them, so macOS has to be told not to ask for one. $2 is what the profile would call the app: the speaker and
+# microphone driver goes by it, but without macOS's checks any program can say that it is called so.
+sign_drivers() {
+    local camera_entitlements="$OUT/camera.entitlements"
+    sed "s/\$(DEVELOPMENT_TEAM)\.\$(APP_ID)/$2/g" $PARTS/camera-extension/Camera.entitlements > "$camera_entitlements"
+    codesign "${SIGN[@]}" --options runtime -s "$1" --entitlements "$camera_entitlements" "$camera"
+    rm -f "$camera_entitlements"
+    codesign "${SIGN[@]}" -s "$1" --entitlements $PARTS/microphone-driver/Driver.entitlements "$microphone"
+    codesign "${SIGN[@]}" --options runtime -s "$1" --entitlements $PARTS/passkey-provider/PasskeyProvider.entitlements \
+        "$stub/Contents/PlugIns/PasskeyProvider.appex"
+    cp $PARTS/passkey-provider/App.entitlements "$OUT/entitlements"
+    plutil -insert 'com\.apple\.application-identifier' -string "$2" "$OUT/entitlements"
+}
+
 build() {
     local identity team app="$OUT/Session Agent.app" app_id
     # macOS gives it the permissions for Screen Recording and Accessibility, and shows them under its name.
@@ -102,9 +118,8 @@ PLIST
     team="$(codesign -dv "$OUT/manager" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
     local signer="anchor apple generic and certificate leaf[subject.OU] = \"$team\""
     if [[ ! "$team" =~ ^[A-Z0-9]{10}$ ]]; then
-        [ "${DRIVERS:-0}" = 0 ] || { echo "the drivers need an Apple developer certificate" >&2; exit 1; }
-        echo "without the drivers, which need an Apple developer certificate"
-        DRIVERS=0
+        DRIVERS="${DRIVERS:-0}" team=SELFSIGNED
+        [ "$DRIVERS" = 1 ] || echo "without the drivers, which need an Apple developer certificate, or a Mac with its protections off"
         codesign -d --extract-certificates="$OUT/certificate" "$OUT/manager" 2> /dev/null
         signer="certificate leaf = H\"$(shasum -a 1 "$OUT/certificate0" | cut -d ' ' -f 1)\""
         rm -f "$OUT/certificate"[0-9]
@@ -116,9 +131,13 @@ PLIST
         stub="$($PARTS/passkey-provider/build.sh "$team" "$app_id" 1.0)"
         camera="$($PARTS/camera-extension/build.sh "$team" "$app_id")"
         microphone="$($PARTS/microphone-driver/build.sh "$team" "$app_id")"
-        cp "$stub/Contents/embedded.provisionprofile" "$profile"
-        cp "$profile" "$app/Contents/embedded.provisionprofile"
-        codesign -d --entitlements "$OUT/entitlements" --xml "$stub" 2>/dev/null
+        if [ "$team" = SELFSIGNED ]; then
+            sign_drivers "$identity" "$team.$app_id"
+        else
+            cp "$stub/Contents/embedded.provisionprofile" "$profile"
+            cp "$profile" "$app/Contents/embedded.provisionprofile"
+            codesign -d --entitlements "$OUT/entitlements" --xml "$stub" 2>/dev/null
+        fi
         entitled=(--entitlements "$OUT/entitlements")
     elif [ "${VIRTUAL_HID:-0}" = 1 ]; then
         entitled=(--entitlements $PARTS/virtual-hid.entitlements)
@@ -146,7 +165,7 @@ PLIST
         ditto "$stub/Contents/PlugIns/PasskeyProvider.appex" "$person/Contents/PlugIns/PasskeyProvider.appex"
         ditto "$camera" "$person/Contents/Library/SystemExtensions/${camera##*/}"
         ditto "$microphone" "$person/Contents/Library/SystemExtensions/${microphone##*/}"
-        cp "$profile" "$person/Contents/embedded.provisionprofile"
+        [ ! -f "$profile" ] || cp "$profile" "$person/Contents/embedded.provisionprofile"
         entitled=(--entitlements "$OUT/entitlements")
         # Or macOS finds the passkeys there as well.
         pluginkit -r "$stub/Contents/PlugIns/PasskeyProvider.appex" 2>/dev/null || true
@@ -186,5 +205,5 @@ case "$command" in
     build | certificate | own | package) "$command" ;;
     on) exec ./service.sh on --from "$OUT" "$@" ;;
     off | check) exec ./service.sh "$command" "$@" ;;
-    *) sed -n '2,17s/^# //p' "$0" >&2; exit 2 ;;
+    *) sed -n '2,18s/^# //p' "$0" >&2; exit 2 ;;
 esac

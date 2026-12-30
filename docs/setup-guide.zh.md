@@ -90,6 +90,60 @@ DRIVERS=0 server/trial.sh build
 
 这样就没有麦克风、摄像头和通行密钥，手指当作鼠标用；Mac 自己的扬声器也会一起出声。画面、键盘、鼠标、剪贴板、磁盘、打印机和声音不受影响。
 
+**3.3 没有付费账户时使用驱动**
+
+有付费账户，或者不需要驱动的，跳过这一节。macOS 只加载苹果许可过的驱动，除非你关掉它的保护。Mac 是你的，由你决定，但代价是真的：恶意程序拿到管理员权限后就能改动 macOS 本身，Apple Pay、iPhone 应用等一些功能会停用。别的程序也能冒充本服务使用扬声器和麦克风驱动。
+
+**还没有人用本项目走过这个流程。** 步骤来自加载同类驱动的其他项目（[macOS 26 上的 DriverKit](https://github.com/userface800/userface800)、[macOS 27 上的 DriverKit](https://github.com/kirilltihonovskywork-hash/lan7500-macos)、[摄像头](https://github.com/CarGuo/iOS-Simulator-Camera-Extend)）。macOS 自带窗口里的通行密钥没有找到任何先例；浏览器仍可能认出随触摸屏一起的虚拟安全密钥。
+
+必须有人**在 Mac 跟前**操作，不能远程：要进恢复模式，还要重启几次；开着 FileVault 时，每次重启后都要有人输入密码。
+
+1. 关机，按住电源键直到出现启动选项，选“选项”。从“实用工具”菜单打开“启动安全性实用工具”，选“降低安全性”，并允许用户管理内核扩展。再从同一个菜单打开“终端”，运行下面这条，然后重启：
+
+   ```bash
+   csrutil disable
+   ```
+
+2. 先看有没有已经设置的启动参数。有的话要保留，和新的写在同一对引号里：
+
+   ```bash
+   nvram boot-args
+   ```
+
+   ```bash
+   sudo nvram boot-args="-arm64e_preview_abi"
+   ```
+
+   然后重启。
+
+3. 让 macOS 接受苹果没有检查过的驱动。其中一个项目说每次重启后都要重新运行：
+
+   ```bash
+   sudo systemextensionsctl developer on
+   ```
+
+4. 按 3.2 做好证书，再带着驱动编译：
+
+   ```bash
+   DRIVERS=1 server/trial.sh build
+   ```
+
+   用发布里的脚本时，是 `SELF_SIGNED=1 DRIVERS=1 bash get.sh`。
+
+5. 按第 4 节安装，在 Admin Console 里打开驱动，并在系统设置里允许。这里应该显示 `[activated enabled]`：
+
+   ```bash
+   systemextensionsctl list
+   ```
+
+如果摄像头能用，扬声器和麦克风却不行：这几个项目对启动参数的说法不一致。macOS 27 的那个用 `amfi_get_out_of_my_way=0x1`，它会关掉整个 macOS 的权限检查；macOS 26 的那个说加了它驱动反而起不来。第一个参数不行时再换成它。
+
+**只要触摸屏**的话简单些：只做第 1 步，然后用 `DRIVERS=0 VIRTUAL_HID=1 server/trial.sh build` 编译。
+
+**要恢复原样**，请按这个顺序，否则桌面部分会启动不了：先在 Admin Console 里关掉驱动，用 `DRIVERS=0` 编译并更新；再运行 `sudo systemextensionsctl developer off` 和 `sudo nvram -d boot-args`（原来有参数的就改回原来的）；最后在恢复模式里运行 `csrutil enable`，并改回“完整安全性”。
+
+SIP 完全开着时，安装程序会拒绝带这种驱动的版本。
+
 ## 4. 在 Mac 上安装
 
 打开 Admin Console：

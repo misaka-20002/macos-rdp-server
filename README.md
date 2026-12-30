@@ -41,19 +41,11 @@ developers. GitHub runs the tests on Linux.
 (cd sspi-kerberos && cargo test -p sspi --features network_client,__test-data)
 ```
 
-### Touch screen without a developer account
+### Without a paid developer account
 
-macOS starts a program that makes virtual HID devices only with a profile from Apple, or with System Integrity
-Protection off. It is your Mac and your choice, but it is a real one: without it, malware that gets administrator rights
-can change macOS itself. It also turns off some features, such as Apple Pay and iPhone apps. **Nobody has tested this
-way yet**, and macOS may ask for more than this.
-
-1. Start the Mac in recovery, open Terminal from the Utilities menu, run `csrutil disable` and restart. With FileVault on,
-   somebody has to be at the Mac for that.
-2. Build with `DRIVERS=0 VIRTUAL_HID=1 server/trial.sh build`.
-
-`csrutil enable` in recovery undoes it. Build without `VIRTUAL_HID=1` and update before that, because the desktop part
-doesn't start otherwise.
+A certificate of your own is enough for everything but the drivers (speaker, microphone, camera, passkeys, touch screen).
+Those also need macOS's protections turned off:
+[how, and what it costs](docs/setup-guide.md#3-build-on-the-mac) is in section 3.3. Nobody has tested either yet.
 
 ## License
 
