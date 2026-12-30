@@ -8,6 +8,10 @@ Without Active Directory, choose "A separate password" in the settings.
 
 **Work in progress.** There are no releases yet, and settings may change.
 
+**To share a Mac between several people, start with the [setup guide](docs/setup-guide.md)
+([中文](docs/setup-guide.zh.md)).** It sets up the service in `server`. The rest of this page is about the older server for
+one person in `macrdp-kerberos`, whose app and drivers that service uses.
+
 | Feature | Status |
 | --- | --- |
 | The client's Windows Hello or security key, for sites open on the Mac | Works in Safari and Edge |
@@ -17,11 +21,12 @@ Without Active Directory, choose "A separate password" in the settings.
 
 | Folder | What it is | Based on |
 | --- | --- | --- |
-| `macrdp-kerberos` | The server and the app | [clintcan/macrdp](https://github.com/clintcan/macrdp) `125e4fb` |
+| `server` | The service for several people | This project, with code from `macrdp-kerberos` |
+| `macrdp-kerberos` | The server for one person, and the app | [clintcan/macrdp](https://github.com/clintcan/macrdp) `125e4fb` |
 | `ironrdp-kerberos` | The RDP protocol | [clintcan/IronRDP](https://github.com/clintcan/IronRDP) `85e4fa1d`, a fork of [Devolutions/IronRDP](https://github.com/Devolutions/IronRDP) |
 | `sspi-kerberos` | CredSSP and Kerberos | [Devolutions/sspi-rs](https://github.com/Devolutions/sspi-rs) `53467da` |
 
-The first commit is those three projects unmodified, so `git diff <first commit>` shows this project's
+The first commit is the three projects that this one is based on, unmodified, so `git diff <first commit>` shows this project's
 changes.
 
 ## Build
@@ -156,8 +161,8 @@ TCP if UDP stops working.
 ### Several people on one Mac
 
 Each person can have a Mac account of their own and use the Mac in turns, as on Windows 10 and 11: whoever is at it is
-asked before another person gets it. This is unfinished, see
-[several-users.md](macrdp-kerberos/docs/several-users.md).
+asked before another person gets it. Use the service in `server` for that: see the [setup guide](docs/setup-guide.md).
+[several-users.md](macrdp-kerberos/docs/several-users.md) describes the front door that came before it.
 
 ### Managed Macs (MDM)
 

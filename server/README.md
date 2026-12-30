@@ -1,9 +1,10 @@
-# The server for several people (trial)
+# The server for several people
 
-The first stages of [the design](../docs/main-service-design.zh.md): several people share the Mac, each with their own
+To set it up, see the [setup guide](../docs/setup-guide.md) ([中文](../docs/setup-guide.zh.md)). This page is for
+developers. It follows [the design](../docs/main-service-design.zh.md): several people share the Mac, each with their own
 desktop, one at a time. Whoever comes sees a page, asks for the Mac if someone uses it, and gets to their desktop in the
 same connection. The desktop has the size of the client's window. Picture, keyboard, mouse, touch screen,
-clipboard (with files), sound, the client's drives, printers, microphone, camera and authenticator. The server to use is still `../macrdp-kerberos`.
+clipboard (with files), sound, the client's drives, printers, microphone, camera and authenticator.
 
 | Folder | What it is |
 | --- | --- |
