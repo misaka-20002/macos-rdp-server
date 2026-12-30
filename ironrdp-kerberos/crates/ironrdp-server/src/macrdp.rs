@@ -169,6 +169,11 @@ impl RdpServer {
         self.macrdp.link_rtt_ms = Some(handle);
     }
 
+    /// (macrdp 15) The same for a connection that the embedder accepted itself, before its handshake.
+    pub fn sample_link_rtt(&self, stream: &tokio::net::TcpStream) {
+        self.store_link_rtt(tcp_srtt_ms(stream).unwrap_or(0));
+    }
+
     /// (macrdp 15) Publish this connection's accept-time TCP RTT (0 = unknown).
     pub(super) fn store_link_rtt(&self, rtt_ms: u32) {
         if let Some(cell) = &self.macrdp.link_rtt_ms {

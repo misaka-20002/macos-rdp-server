@@ -61,9 +61,11 @@ mod stage;
 mod tests;
 mod tls;
 mod touch;
+mod udp;
 
 use hub::{Event, FromClient, Hub, Who};
 use monitor_layout::Layout;
+use udp::Udp;
 
 /// How long a client may take from connecting until it can show a page.
 const LOGON_TIME: Duration = Duration::from_secs(40);
@@ -82,6 +84,9 @@ struct Args {
     names: Vec<String>,
     #[arg(long)]
     kdc: Option<String>,
+    /// Also offers UDP, on the same port, for the pictures.
+    #[arg(long)]
+    udp: bool,
     /// Where the certificate is kept.
     #[arg(long)]
     cert_dir: PathBuf,
@@ -124,6 +129,7 @@ const LARGEST: DesktopSize = DesktopSize { width: 4096, height: 2304 };
 struct Display {
     window: Arc<Mutex<Layout>>,
     pointer: watch::Receiver<pointer::Pointer>,
+    way: Arc<udp::Way>,
     events: ToHub,
 }
 
@@ -144,6 +150,7 @@ impl RdpServerDisplay for Display {
     }
 
     async fn updates(&mut self, ctx: DisplayContext) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
+        self.way.has_window(Arc::clone(&ctx.display_suppressed));
         self.events.send(FromClient::Device(devices::Event::Minimized(ctx.display_suppressed)));
         Ok(Box::new(pointer::Updates::new(self.pointer.clone())))
     }
@@ -210,7 +217,7 @@ fn auth(config: KerberosServerConfig, who: &Who) -> KerberosAuth {
 }
 
 /// The RDP server of one client.
-fn server(address: SocketAddr, security: Security, who: &Who, ready: Arc<Notify>, events: &ToHub) -> RdpServer {
+fn server(address: SocketAddr, security: Security, who: &Who, ready: Arc<Notify>, way: &Arc<udp::Way>, events: &ToHub) -> RdpServer {
     let window = Arc::new(Mutex::new(monitors::one((1024, 768))));
     let builder = RdpServer::builder().with_addr(address);
     let (builder, auth) = match security {
@@ -226,11 +233,12 @@ fn server(address: SocketAddr, security: Security, who: &Who, ready: Arc<Notify>
         window: Arc::clone(&window),
         to_client: Arc::default(),
         pointer: Arc::new(to_pointer),
+        way: Arc::clone(way),
     };
     let watch = Watch { events: events.clone(), window: Arc::clone(&window), ready };
     let mut server = builder
         .with_input_handler(Input(events.clone()))
-        .with_display_handler(Display { window, pointer, events: events.clone() })
+        .with_display_handler(Display { window, pointer, way: Arc::clone(way), events: events.clone() })
         .with_gfx_factory(Some(Box::new(graphics)))
         .with_cliprdr_factory(Some(Box::new(clipboard::Factory { events: events.clone(), to_client: None })))
         .with_sound_factory(Some(Box::new(sound::Factory { events: events.clone(), to_client: None })))
@@ -248,14 +256,18 @@ fn server(address: SocketAddr, security: Security, who: &Who, ready: Arc<Notify>
 }
 
 /// Serves one client until it is gone.
-async fn serve(stream: TcpStream, security: Security, events: ToHub) {
+async fn serve(stream: TcpStream, security: Security, udp: Option<Arc<Udp>>, events: ToHub) {
     let (Ok(peer), Ok(address)) = (stream.peer_addr(), stream.local_addr()) else { return };
     let _ = stream.set_nodelay(true);
     let client = events.client;
     info!(client, %peer, "a client connects");
     let started = tokio::time::Instant::now();
     let (who, ready) = (Who::default(), Arc::new(Notify::new()));
-    let mut server = server(address, security, &who, Arc::clone(&ready), &events);
+    let way = Arc::new(udp.as_deref().map(Udp::way).unwrap_or_default());
+    let mut server = server(address, security, &who, Arc::clone(&ready), &way, &events);
+    if let Some(udp) = udp {
+        udp.offer(&mut server, &stream, &way);
+    }
     events.send(FromClient::Connects { who: Arc::clone(&who), end: server.error_info_disconnect_handle() });
     events.send(FromClient::Device(devices::Event::HasChannels(server.event_sender().clone())));
     // Its desktop is unlocked before its window opens, as on Windows.
@@ -300,7 +312,16 @@ fn chain(error: &dyn std::error::Error) -> String {
 }
 
 /// Runs the service. Doesn't end.
-async fn run(clients: TcpListener, names: Vec<String>, security: Security, places: Places, manager: u32, check: peers::Check) -> Result<()> {
+async fn run(
+    clients: TcpListener,
+    udp: Option<Udp>,
+    names: Vec<String>,
+    security: Security,
+    places: Places,
+    manager: u32,
+    check: peers::Check,
+) -> Result<()> {
+    let udp = udp.map(Arc::new);
     let (events, received) = unbounded_channel();
     // The manager makes the folder.
     while !places.service_folder().is_dir() {
@@ -332,7 +353,7 @@ async fn run(clients: TcpListener, names: Vec<String>, security: Security, place
             continue;
         };
         last += 1;
-        let served = serve(stream, security.clone(), ToHub { client: last, events: events.clone() });
+        let served = serve(stream, security.clone(), udp.clone(), ToHub { client: last, events: events.clone() });
         // CredSSP is not `Send`.
         tokio::task::spawn_local(async move {
             served.await;
@@ -418,10 +439,17 @@ async fn start(args: Args) -> Result<()> {
     let (tls, public_key) = tls::acceptor(&args.cert_dir, name)?;
     let check = check_agents(&args.agent_identifier)?;
     let clients = TcpListener::bind(args.listen).await.with_context(|| args.listen.to_string())?;
-    info!(listen = %args.listen, "ready");
+    // Clients do without it.
+    let udp = if args.udp {
+        let listening = Udp::listen(args.listen, Arc::clone(tls.config())).await;
+        listening.inspect_err(|error| warn!(%error, "no UDP")).ok()
+    } else {
+        None
+    };
+    info!(listen = %args.listen, udp = udp.is_some(), "ready");
     let local = tokio::task::LocalSet::new();
     local.spawn_local(computer.run(to_clients, to_check));
     let security = Security::Kerberos(tls, public_key, Domain { config, computer: state });
-    let service = run(clients, names, security, Places::new(&args.run), ROOT, check);
+    let service = run(clients, udp, names, security, Places::new(&args.run), ROOT, check);
     local.run_until(service).await
 }

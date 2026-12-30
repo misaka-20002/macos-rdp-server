@@ -22,6 +22,7 @@ use crate::monitors;
 use crate::page::{self, Words};
 use crate::pointer::Pointer;
 use crate::stage::Client;
+use crate::udp::Way;
 use crate::ToHub;
 
 /// What a client says as its queue depth if it won't confirm more pictures.
@@ -34,6 +35,7 @@ pub struct Factory {
     pub window: Arc<Mutex<Layout>>,
     pub to_client: Arc<Mutex<Option<UnboundedSender<ServerEvent>>>>,
     pub pointer: Arc<watch::Sender<Pointer>>,
+    pub way: Arc<Way>,
 }
 
 impl ServerEventSender for Factory {
@@ -44,12 +46,12 @@ impl ServerEventSender for Factory {
 
 impl GfxServerFactory for Factory {
     fn build_gfx_handler(&self, _ctx: GfxContext) -> Box<dyn GraphicsPipelineHandler> {
-        Box::new(Handler { events: self.events.clone(), graphics: None })
+        Box::new(Handler { events: self.events.clone(), way: Arc::clone(&self.way), graphics: None })
     }
 
     fn build_server_with_handle(&self, _ctx: GfxContext) -> Option<(GfxDvcBridge, GfxServerHandle)> {
         let graphics = Arc::new(Mutex::new(None));
-        let handler = Handler { events: self.events.clone(), graphics: Some(Arc::clone(&graphics)) };
+        let handler = Handler { events: self.events.clone(), way: Arc::clone(&self.way), graphics: Some(Arc::clone(&graphics)) };
         let server = Arc::new(Mutex::new(GraphicsPipelineServer::new(Box::new(handler))));
         *graphics.lock().unwrap_or_else(PoisonError::into_inner) = Some(Graphics {
             // Weak, because the handler is a part of the server.
@@ -57,6 +59,7 @@ impl GfxServerFactory for Factory {
             to_client: Arc::clone(&self.to_client),
             window: Arc::clone(&self.window),
             pointer: Arc::clone(&self.pointer),
+            way: Arc::clone(&self.way),
             screen: monitors::one((1, 1)),
             surfaces: Vec::new(),
             on_page: false,
@@ -68,6 +71,7 @@ impl GfxServerFactory for Factory {
 
 struct Handler {
     events: ToHub,
+    way: Arc<Way>,
     /// Until the client is ready.
     graphics: Option<Arc<Mutex<Option<Graphics>>>>,
 }
@@ -85,7 +89,9 @@ impl GraphicsPipelineHandler for Handler {
     }
 
     fn on_frame_ack(&mut self, frame_id: u32, queue_depth: u32, _total_frames_decoded: u32) {
-        self.events.send(FromClient::Seen { number: frame_id, silent: queue_depth == NO_MORE_CONFIRMATIONS });
+        let silent = queue_depth == NO_MORE_CONFIRMATIONS;
+        self.way.seen(frame_id, silent);
+        self.events.send(FromClient::Seen { number: frame_id, silent });
     }
 
     /// An H.264 picture that is left out breaks all that follow; [`link::IN_FLIGHT`] limits them before they are made.
@@ -106,6 +112,7 @@ pub struct Graphics {
     to_client: Arc<Mutex<Option<UnboundedSender<ServerEvent>>>>,
     window: Arc<Mutex<Layout>>,
     pointer: Arc<watch::Sender<Pointer>>,
+    way: Arc<Way>,
     screen: Layout,
     /// One for each monitor that shows something, with its size. mstsc doesn't show one that is larger than a monitor.
     surfaces: Vec<Option<Surface>>,
@@ -190,6 +197,7 @@ impl Graphics {
                 .inspect_err(|error| warn!(?error, "can't send a part of the page"))
                 .ok()
         })
+        .inspect(|number| self.way.sent(*number))
         .is_some()
     }
 }
@@ -214,6 +222,14 @@ impl Client for Graphics {
         self.on_page = false;
     }
 
+    fn is_blank(&mut self) -> bool {
+        let blank = self.way.changes_back();
+        if blank {
+            self.surfaces.clear();
+        }
+        blank
+    }
+
     fn pointer(&mut self, pointer: Pointer) {
         self.pointer.send_replace(pointer);
     }
@@ -226,5 +242,6 @@ impl Client for Graphics {
                 .inspect_err(|error| warn!(?error, "can't send a picture"))
                 .ok()
         })
+        .inspect(|number| self.way.sent(*number))
     }
 }

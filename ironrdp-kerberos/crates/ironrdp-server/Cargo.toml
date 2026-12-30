@@ -46,9 +46,10 @@ usb = ["dep:ironrdp-usb"]
 nscodec = ["dep:ironrdp-nscodec"]
 # MS-RDPETXT text input channels, through `TextInputServerHandle`.
 text-input = ["dep:ironrdp-rdpetxt"]
-# (macrdp) macrdp's own RDP UDP multitransport (src/mt/): RDPEUDP + DTLS lossy flow +
-# Soft-Sync, independent of upstream's `with_udp_transport` path. Off by default.
-multitransport = ["dep:macrdp-rdpeudp", "dep:getrandom", "dep:boring"]
+# (macrdp) macrdp's own RDP UDP multitransport (src/mt/): RDPEUDP + Soft-Sync, independent of upstream's `with_udp_transport` path. Off by default.
+multitransport = ["dep:macrdp-rdpeudp", "dep:getrandom"]
+# (macrdp) also the lossy flow, with DTLS from BoringSSL.
+multitransport-lossy = ["multitransport", "dep:boring"]
 
 # Internal (PRIVATE!) features used to aid testing.
 # Don't rely on these whatsoever. They may disappear at any time.
@@ -100,7 +101,7 @@ zstd-safe = { version = "7.2", optional = true }
 # ironrdp-rdpeudp). macrdp patches this to its own path.
 macrdp-rdpeudp = { git = "https://github.com/clintcan/macrdp", rev = "cfaf8042f590eaf46e5d2b7738b72f6068c4fad3", optional = true }
 getrandom = { version = "0.2", optional = true } # (macrdp, `multitransport`) offer cookie
-# (macrdp, `multitransport`) DTLS 1.2 server for the lossy (`UdpFecL`) flow, sans-I/O
+# (macrdp, `multitransport-lossy`) DTLS 1.2 server for the lossy (`UdpFecL`) flow, sans-I/O
 # over boring's custom-BIO `SslStream`. BoringSSL is vendored and built from source
 # (needs cmake + Go + libclang at build time; GitHub-hosted runners ship all three).
 # Coexists with rustls's aws-lc-rs/ring via symbol prefixing.

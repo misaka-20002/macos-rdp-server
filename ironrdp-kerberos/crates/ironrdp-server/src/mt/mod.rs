@@ -22,6 +22,10 @@
 //! will gain methods accordingly.
 
 pub mod audio_dvc;
+#[cfg(feature = "multitransport-lossy")]
+pub mod dtls;
+#[cfg(not(feature = "multitransport-lossy"))]
+#[path = "no_dtls.rs"]
 pub mod dtls;
 pub mod listener;
 

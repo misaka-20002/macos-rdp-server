@@ -231,7 +231,7 @@ root `cargo test`/`fmt --all` don't reach a non-member crate). `target/` and
   client-SYN case); `Datagram::decode` reads an ack vector only for
   `ACK && !SYN`, and decodes the SYNEX hash only on a plain SYN. `RdpeudpState`
   (server) captures the client's ISN + SYNEX version from the incoming SYN and
-  emits the proper SYN+ACK (`negotiated_version()` accessor exposes V3). Tests:
+  emits the proper SYN+ACK (`negotiated_version()`; since then V3 is answered with V2, as nothing here frames data as RDPEUDP2). Tests:
   byte-exact `syn_ack` vs capture + an **end-to-end** test feeding the real client
   SYN through the SM and asserting the emitted SYN+ACK == the real server's.
   33 crate tests.

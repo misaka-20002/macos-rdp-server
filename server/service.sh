@@ -1,8 +1,9 @@
 #!/bin/bash
 # Installs the main service on this Mac, and changes who may use it. For the setup window, and for the Terminal:
-#   sudo service.sh on --from <folder> [--computer file] [--names a,b] [--kdc host] [--port 3389] [--keys a,b]
+#   sudo service.sh on --from <folder> [--computer file] [--names a,b] [--kdc host] [--port 3389] [--udp on|off] [--keys a,b]
 #                                      installs or updates; what isn't given stays as it was. "keys" are options of the
-#                                      agent for the keyboard and the mouse, without their "--"
+#                                      agent for the keyboard and the mouse, without their "--". With "udp", which
+#                                      is off at first, pictures can go over UDP, on the same port
 #   sudo service.sh join <file>        makes a computer account of the domain this Mac's, and disconnects nobody. The
 #                                      file, which "--computer" takes too, has what domain.sh or the administrator
 #                                      chose, as JSON: name (mac.example.com), realm, account (without the $) and
@@ -247,10 +248,10 @@ join() {
 
 on() {
     root
-    local port=3389 names='' kdc='' keys='' computer='' from='' setup options=() uid file name value app_id
+    local port=3389 udp=off names='' kdc='' keys='' computer='' from='' setup options=() uid file name value app_id
     # What was chosen before. Only root can write there.
     while IFS='=' read -r name value; do
-        case "$name" in port) port="$value" ;; names) names="$value" ;; kdc) kdc="$value" ;; esac
+        case "$name" in port) port="$value" ;; names) names="$value" ;; kdc) kdc="$value" ;; udp) udp="$value" ;; esac
     done < <(cat "$D/settings" 2> /dev/null || true)
     keys="$({ plutil -extract ProgramArguments json -o - "/Library/LaunchAgents/$AGENT.plist" 2> /dev/null || true; } |
         tr ',' '\n' | sed -n 's/^"--\([a-z-]*\)".*/\1/p' | paste -sd, -)"
@@ -261,13 +262,14 @@ on() {
             --names) names="$2" ;;
             --kdc) kdc="$2" ;;
             --port) port="$2" ;;
+            --udp) udp="$2" ;;
             --keys) keys="$2" ;;
             *) usage ;;
         esac
         shift 2
     done
     [ $# -eq 0 ] && [ -n "$from" ] || usage
-    [[ "$port" =~ ^[0-9]{1,5}$ && "$names$kdc" =~ ^[A-Za-z0-9.,:_/-]*$ && "$keys" =~ ^[a-z,-]*$ ]] || { echo "not a port or a name" >&2; exit 1; }
+    [[ "$port" =~ ^[0-9]{1,5}$ && "$names$kdc" =~ ^[A-Za-z0-9.,:_/-]*$ && "$keys" =~ ^[a-z,-]*$ && "$udp" =~ ^(on|off)$ ]] || { echo "not a port, a name or a switch" >&2; exit 1; }
     [ -n "$computer" ] || [ -f "$D/private/computer" ] || { echo "this Mac has no computer account" >&2; exit 1; }
 
     # Everyone may read the programs, and only root may change them. They are checked where nobody else can.
@@ -316,10 +318,11 @@ on() {
     [ -d "$D/private" ] || mkdir -m 700 "$D/private"
     chown "$uid:$uid" "$D/private"
     [ -f "$D/users" ] || (umask 077; : > "$D/users")
-    printf 'port=%s\nnames=%s\nkdc=%s\n' "$port" "$names" "$kdc" > "$D/settings"
+    printf 'port=%s\nnames=%s\nkdc=%s\nudp=%s\n' "$port" "$names" "$kdc" "$udp" > "$D/settings"
     chmod 644 "$D/settings" "$D/team"
     [ -z "$names" ] || options+=(--names "$names")
     [ -z "$kdc" ] || options+=(--kdc "$kdc")
+    [ "$udp" = off ] || options+=(--udp)
 
     for person in 0 $(people); do agent_log "$person"; done
     # launchd opens it as the job's account, which can't make files there.

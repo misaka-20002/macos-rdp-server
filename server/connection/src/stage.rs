@@ -35,6 +35,8 @@ pub trait Client {
     fn page(&mut self, window: &Layout, words: &Words, keyboard: u32);
     /// Pictures for these monitors follow.
     fn desktop(&mut self, screen: &Layout);
+    /// Whether pictures were lost since the last time. The next one is on an empty screen.
+    fn is_blank(&mut self) -> bool;
     fn pointer(&mut self, pointer: Pointer);
     /// All pictures of a monitor have the same size. The number of this one, or None if it wasn't sent.
     fn picture(&mut self, monitor: usize, size: (u16, u16), h264: &[u8]) -> Option<u32>;
@@ -203,11 +205,14 @@ impl<C: Client> Stage<C> {
     }
 
     fn resize(&mut self, window: Layout) {
-        if window == self.window {
-            return;
+        if window != self.window {
+            info!(now = ?window.monitors(), before = ?self.window.monitors(), "the client's window has a new size");
+            self.window = window;
+            self.show_again();
         }
-        info!(now = ?window.monitors(), before = ?self.window.monitors(), "the client's window has a new size");
-        self.window = window;
+    }
+
+    fn show_again(&mut self) {
         match self.on {
             On::Page => self.draw(),
             On::Opening | On::Desktop => self.open(),
@@ -297,6 +302,9 @@ impl<C: Client> Stage<C> {
         }
         if let Some((window, _)) = self.new_window.take_if(|(_, at)| at.elapsed() >= SETTLED) {
             self.resize(window);
+        }
+        if self.client.is_blank() {
+            self.show_again();
         }
         if self.on == On::Opening && self.since.elapsed() > OPENING {
             warn!("the agent sends no picture");
@@ -415,6 +423,9 @@ mod tests {
         fn desktop(&mut self, screen: &Layout) {
             let (width, height) = screen.desktop();
             self.0.borrow_mut().push(format!("desktop {width}x{height}"));
+        }
+        fn is_blank(&mut self) -> bool {
+            false
         }
         fn pointer(&mut self, pointer: Pointer) {
             self.0.borrow_mut().push(format!("pointer {pointer:?}"));

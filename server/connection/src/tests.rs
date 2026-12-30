@@ -15,6 +15,7 @@ use ironrdp_cliprdr::pdu::{ClipboardFormat, ClipboardFormatId, FormatDataRespons
 use ironrdp_cliprdr::CliprdrClient;
 use ironrdp_connector::{ClientConnector, Config, Credentials, DesktopSize as ClientSize};
 use ironrdp_displaycontrol::client::DisplayControlClient;
+use ironrdp_dvc::pdu::SoftSyncTunnelType;
 use ironrdp_dvc::{encode_dvc_messages, DrdynvcClient, DvcClientProcessor, DvcEncode, DvcMessage, DvcProcessor};
 use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler as ClientHandler, Surface};
 use ironrdp_egfx::decode::{DecodedFrame, DecoderResult, H264Decoder};
@@ -50,12 +51,25 @@ fn width(uid: u32) -> u16 {
     1600 + if uid == LOGIN_WINDOW { 0 } else { (uid - 500) as u16 * 16 }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum How {
+    Plain,
+    /// Also one on the left of the main one.
+    TwoMonitors,
+    /// It takes pictures over UDP, until nothing gets through any more.
+    Udp,
+}
+
+/// How many messages get through.
+const OVER_UDP: u32 = 30;
+
 /// What the client was told to show.
 #[derive(Debug, PartialEq)]
 enum Shown {
     Screen(u32, u32),
     Surface(u16, u16),
     Picture,
+    OverUdp,
     /// Whose desktop it was pasted or came from.
     Pasted(u8),
     Heard(u8),
@@ -219,9 +233,8 @@ impl rustls::client::danger::ServerCertVerifier for AnyCertificate {
     }
 }
 
-/// `two_monitors`: also one on the left of the main one.
-fn config(name: &str, two_monitors: bool) -> Config {
-    use ironrdp_pdu::gcc::{ClientMonitorData, ConnectionType, Monitor, MonitorFlags, KeyboardType, RdpVersion};
+fn config(name: &str, how: How) -> Config {
+    use ironrdp_pdu::gcc::{ClientMonitorData, ConnectionType, KeyboardType, Monitor, MonitorFlags, MultiTransportFlags, RdpVersion};
     use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
     use ironrdp_pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
 
@@ -251,7 +264,8 @@ fn config(name: &str, two_monitors: bool) -> Config {
         audio_playback_mode: Some(ironrdp_connector::AudioPlaybackMode::Client),
         compression_type: None,
         pointer_software_rendering: false,
-        multitransport_flags: None,
+        multitransport_flags: (how == How::Udp)
+            .then_some(MultiTransportFlags::TRANSPORT_TYPE_UDP_FECR | MultiTransportFlags::SOFT_SYNC_TCP_TO_UDP),
         performance_flags: PerformanceFlags::default(),
         desktop_scale_factor: 0,
         hardware_id: None,
@@ -259,7 +273,7 @@ fn config(name: &str, two_monitors: bool) -> Config {
         timezone_info: TimezoneInfo::default(),
         alternate_shell: String::new(),
         work_dir: String::new(),
-        monitor_layout: two_monitors.then(|| {
+        monitor_layout: (how == How::TwoMonitors).then(|| {
             let (width, height) = (i32::from(PAGE.0), i32::from(PAGE.1));
             let left = Monitor { left: -640, top: 0, right: -1, bottom: 479, flags: MonitorFlags::empty() };
             let main = Monitor { left: 0, top: 0, right: width - 1, bottom: height - 1, flags: MonitorFlags::PRIMARY };
@@ -357,7 +371,7 @@ pub fn name_of(client: SocketAddr) -> Option<String> {
 /// Connects, and does what the server says until the connection ends.
 async fn client(
     name: &str,
-    two_monitors: bool,
+    how: How,
     address: SocketAddr,
     shown: UnboundedSender<Shown>,
     mut input: UnboundedReceiver<FastPathInputEvent>,
@@ -376,14 +390,14 @@ async fn client(
     let channel = CliprdrClient::new(Box::new(clip::Forward(move |message, bytes| {
         let _ = to.send((message, bytes));
     })));
-    let pasted = shown.clone();
+    let (pasted, over_udp) = (shown.clone(), shown.clone());
     let drive = Rdpdr::new(Box::new(Holds(shown.clone(), name.into(), Vec::new())), name.into())
         .with_drives(Some(vec![(7, name.into())]))
         .with_redirected_printer(RdpdrPrinter::new(8, name.into(), "Microsoft Print to PDF".into()));
     let gfx = GraphicsPipelineClient::new(Box::new(Watches(shown)), Some(Box::new(Gray)));
     let channels = DrdynvcClient::new();
     let channels = if name == BLIND { channels } else { channels.with_dynamic_channel(gfx) };
-    let mut connector = ClientConnector::new(config(name, two_monitors), (Ipv4Addr::LOCALHOST, 0).into())
+    let mut connector = ClientConnector::new(config(name, how), (Ipv4Addr::LOCALHOST, 0).into())
         .with_static_channel(channels.with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new()))).with_dynamic_channel(Microphone(false)).with_dynamic_channel(Key(name.into())))
         .with_static_channel(channel)
         .with_static_channel(sound)
@@ -402,7 +416,8 @@ async fn client(
         .await?;
     let upgraded = ironrdp_tokio::mark_as_upgraded(upgrade, &mut connector);
     let mut framed = TokioFramed::new(stream);
-    let connected = ironrdp_tokio::connect_finalize(
+    let (mut tunnel, mut left) = (None, OVER_UDP);
+    let connected = ironrdp_tokio::connect_finalize_with_multitransport(
         upgraded,
         connector,
         &mut framed,
@@ -410,6 +425,13 @@ async fn client(
         "localhost".into(),
         Vec::new(),
         None,
+        async |request, _| {
+            let mut udp = ironrdp_rdpeudp_tokio::MultitransportBootstrap::new(request);
+            let (config, tls) = (Default::default(), ironrdp_rdpeudp_tokio::UdpTlsConfig::new("localhost".into()));
+            udp.connect(address, "localhost".into(), config, tls).await.expect("no UDP");
+            tunnel = udp.take_transport();
+            Ok(ironrdp_connector::MultitransportResult::Success)
+        },
     )
     .await?
     .into_connected()?;
@@ -424,6 +446,9 @@ async fn client(
         pointer_software_rendering: connected.pointer_software_rendering,
     }
     .build();
+    if tunnel.is_some() {
+        stage.enable_reliable_udp_dvc_tunnel()?;
+    }
     let mut image = DecodedImage::new(PixelFormat::RgbA32, PAGE.0, PAGE.1);
     let text = ClipboardFormatId::CF_UNICODETEXT;
     // The server is ready for the clipboard as soon as the client is connected.
@@ -458,6 +483,15 @@ async fn client(
                     _ => continue,
                 };
                 vec![ActiveStageOutput::ResponseFrame(stage.process_svc_processor_messages(messages)?)]
+            }
+            Some(payload) = async { tunnel.as_mut().unwrap().recv().await }, if tunnel.is_some() && left > 0 => {
+                left -= 1;
+                let _ = over_udp.send(Shown::OverUdp);
+                let (batch, outputs) = stage.process_dvc_tunnel(&mut image, SoftSyncTunnelType::RELIABLE_UDP, &payload)?;
+                for message in batch.into_messages() {
+                    tunnel.as_ref().unwrap().send(message.encode_unframed_pdu()?).await?;
+                }
+                outputs
             }
             pdu = framed.read_pdu() => {
                 let (action, payload) = pdu?;
@@ -727,12 +761,12 @@ struct Someone {
 
 impl Someone {
     fn comes(name: &'static str, address: SocketAddr) -> Self {
-        Self::comes_with(name, false, address)
+        Self::comes_with(name, How::Plain, address)
     }
 
-    fn comes_with(name: &'static str, two_monitors: bool, address: SocketAddr) -> Self {
+    fn comes_with(name: &'static str, how: How, address: SocketAddr) -> Self {
         let ((to, shown), (keys, pressed)) = (unbounded_channel(), unbounded_channel());
-        Self { pages: 0, shown, keys, client: tokio::task::spawn_local(client(name, two_monitors, address, to, pressed)) }
+        Self { pages: 0, shown, keys, client: tokio::task::spawn_local(client(name, how, address, to, pressed)) }
     }
 
     /// Presses Return on every page until the desktop is there, with its clipboard, sound, drive, printer, microphone and authenticator. Nobody else's may show
@@ -790,7 +824,7 @@ impl Someone {
                 Shown::Pasted(from) | Shown::Heard(from) => assert_eq!(u32::from(from) + 500, uid),
                 Shown::Folder(from) => assert_eq!(from, format!("\\{uid}")),
                 Shown::Printed(job) => assert_eq!(job, uid.to_le_bytes().repeat(50_000)),
-                Shown::Surface(..) | Shown::Picture => {}
+                Shown::Surface(..) | Shown::Picture | Shown::OverUdp => {}
             }
         }
         let end = self.client.await.unwrap().unwrap_err().to_string();
@@ -798,14 +832,12 @@ impl Someone {
     }
 }
 
-/// Two people take the Mac from each other 10 times. Nobody who comes has to connect a second time, and nobody sees the
-/// other one's desktop.
-#[tokio::test]
-async fn two_people_change_ten_times() -> Result<()> {
+/// Runs the service on a Mac of two people, for `work`.
+async fn with_the_service(name: &str, work: impl AsyncFnOnce(&TheMac, SocketAddr)) -> Result<()> {
     if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
         let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
     }
-    let folder = std::env::temp_dir().join(format!("connection-test-{}", std::process::id()));
+    let folder = std::env::temp_dir().join(format!("connection-test-{}-{name}", std::process::id()));
     let places = Places::new(&folder);
     std::fs::create_dir_all(places.service_folder())?;
     let (tls, _) = tls::acceptor(&folder, "localhost")?;
@@ -817,13 +849,14 @@ async fn two_people_change_ten_times() -> Result<()> {
     }));
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let address = listener.local_addr()?;
+    let udp = Udp::listen(address, Arc::clone(tls.config())).await?;
     // SAFETY: it can't fail.
     let me = unsafe { libc::geteuid() };
     let work = async {
         tokio::task::spawn_local(manager_runs(FakeMac(Arc::clone(&mac)), folder.clone()));
         let agents = Arc::clone(&mac);
         let check: peers::Check = Box::new(move |_| agents.lock().unwrap().next[1].pop_front());
-        tokio::task::spawn_local(run(listener, vec![], Security::None(tls), Places::new(&folder), me, check));
+        tokio::task::spawn_local(run(listener, Some(udp), vec![], Security::None(tls), Places::new(&folder), me, check));
         while !places.agents().exists() || !places.desktops().exists() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -843,22 +876,47 @@ async fn two_people_change_ten_times() -> Result<()> {
         let found = manager::check::ask(&places, me).await.unwrap();
         assert_eq!(found.len(), 5, "{found:?}");
         assert!(found.iter().all(|found| found.level == link::check::Level::Good), "{found:?}");
+        work(&mac, address).await;
+    };
+    let work = tokio::time::timeout(Duration::from_secs(50), work);
+    let done = tokio::task::LocalSet::new().run_until(work).await;
+    let _ = std::fs::remove_dir_all(folder);
+    done.context("it takes too long")
+}
+
+
+async fn all_leave(mac: &TheMac) {
+    while !mac.lock().unwrap().open().is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Two people take the Mac from each other 10 times. Nobody who comes has to connect a second time, and nobody sees the
+/// other one's desktop.
+#[tokio::test]
+async fn two_people_change_ten_times() -> Result<()> {
+    with_the_service("change", async |mac, address| {
         let mut before = Someone::comes("ann", address);
-        before.gets_to(ANN, &mac).await;
+        before.gets_to(ANN, mac).await;
         assert_eq!(before.pages, 0, "nobody else is there: the desktop is the first thing to see");
         for change in 1..=10 {
             let (name, uid, other) = if change % 2 == 0 { ("ann", ANN, BOB) } else { ("bob", BOB, ANN) };
             let mut now = Someone::comes(name, address);
-            tokio::join!(now.gets_to(uid, &mac), before.is_sent_away(other));
+            tokio::join!(now.gets_to(uid, mac), before.is_sent_away(other));
             before = now;
         }
         // The last one closes the window.
         before.client.abort();
-        while !mac.lock().unwrap().open().is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        all_leave(mac).await;
+    })
+    .await
+}
+
+#[tokio::test]
+async fn every_kind_of_client_gets_what_it_can_show() -> Result<()> {
+    with_the_service("kinds", async |mac, address| {
         // One who uses two monitors gets a desktop on each of them.
-        let mut wide = Someone::comes_with("ann", true, address);
+        let mut wide = Someone::comes_with("ann", How::TwoMonitors, address);
         let (mut screen, mut surfaces) = (None, 0);
         while surfaces < 2 {
             let next = tokio::time::timeout(Duration::from_secs(8), wide.shown.recv()).await.expect("no desktop");
@@ -871,9 +929,30 @@ async fn two_people_change_ten_times() -> Result<()> {
         }
         assert_eq!(screen, Some((640 + u32::from(PAGE.0), PAGE.1.into())));
         wide.client.abort();
-        while !mac.lock().unwrap().open().is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        all_leave(mac).await;
+        // One gets the pictures over UDP, and over TCP again when nothing gets through. Unlike mstsc, this client doesn't
+        // take that. It comes again, and gets everything over TCP.
+        let mut fast = Someone::comes_with("ann", How::Udp, address);
+        let mut over_udp = 0;
+        while let Some(shown) = tokio::time::timeout(Duration::from_secs(8), fast.shown.recv()).await.expect("no end") {
+            over_udp += u32::from(matches!(shown, Shown::OverUdp));
         }
+        assert_eq!(over_udp, OVER_UDP);
+        let end = format!("{:?}", fast.client.await.unwrap().unwrap_err());
+        assert!(end.contains("TCP data for a channel selected by Soft-Sync"), "{end}");
+        all_leave(mac).await;
+        let mut fast = Someone::comes_with("ann", How::Udp, address);
+        let mut pictures = 0;
+        while pictures < 20 {
+            let shown = tokio::time::timeout(Duration::from_secs(8), fast.shown.recv()).await.expect("no picture");
+            match shown.expect("the client ended") {
+                Shown::OverUdp => panic!("it was offered UDP again"),
+                Shown::Picture => pictures += 1,
+                _ => {}
+            }
+        }
+        fast.client.abort();
+        all_leave(mac).await;
         // Someone without a Mac account gets one page, and leaves with Esc.
         let nobody = Someone::comes("nobody", address);
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -884,11 +963,8 @@ async fn two_people_change_ten_times() -> Result<()> {
         let end = tokio::time::timeout(Duration::from_secs(8), blind.client).await.expect("it stays").unwrap();
         assert!(end.unwrap_err().to_string().contains("session ended"));
         assert!(mac.lock().unwrap().open().is_empty());
-    };
-    let work = tokio::time::timeout(Duration::from_secs(50), work);
-    let done = tokio::task::LocalSet::new().run_until(work).await;
-    let _ = std::fs::remove_dir_all(folder);
-    done.context("it takes too long")
+    })
+    .await
 }
 
 async fn manager_runs(mac: FakeMac, folder: PathBuf) {

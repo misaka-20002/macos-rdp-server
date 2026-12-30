@@ -296,7 +296,7 @@ mod tests {
     // listener to an ephemeral 127.0.0.1 UDP port, sends a REAL captured Microsoft
     // client SYN from a second socket, and asserts the listener replies with a
     // wire-correct, MTU-padded SYN+ACK (flags SYN|ACK|SYNEX, snSourceAck = the
-    // client's ISN, V3 negotiated, no cookie hash, no ack vector). Runs in CI
+    // client's ISN, V2 negotiated, no cookie hash, no ack vector). Runs in CI
     // (loopback UDP); a real Windows client accepting the SYN+ACK is verified
     // live. The server ISN is listener-chosen, so we decode + assert fields
     // rather than byte-compare the whole packet.
@@ -364,7 +364,7 @@ mod tests {
         );
         assert!(dg.ack_vector.is_none(), "SYN+ACK carries no ack vector");
         let ex = dg.syn_ex.expect("SYNEX present");
-        assert_eq!(ex.udp_version, UdpVersion::V3, "V3/EUDP2 negotiated");
+        assert_eq!(ex.udp_version, UdpVersion::V2, "the highest one that both know");
         assert!(
             ex.cookie_hash.is_none(),
             "server SYN+ACK omits the cookie hash"

@@ -70,6 +70,11 @@ struct SetupView: View {
             TextField(L("客户端用的名字", "Names for clients"), text: $service.names, prompt: Text("mac.example.com"))
             TextField(L("端口", "Port"), text: $service.port)
             TextField(L("域控制器", "Domain controller"), text: $service.kdc, prompt: Text(L("自动查找", "Found automatically")))
+            Toggle(isOn: $service.udp) {
+                Text(L("画面走 UDP（试验）", "Pictures over UDP (trial)"))
+                Text(L("网络丢包时更流畅，用同一个端口。走不通时自动退回 TCP。",
+                       "Smoother when the network loses packets, on the same port. Goes back to TCP if nothing gets through."))
+            }
             key("map-ctrl-to-cmd", L("Ctrl 组合键当作 ⌘ 用", "Ctrl shortcuts act as ⌘"),
                 L("例如 Ctrl+C、Ctrl+V。终端里除外。", "Such as Ctrl+C and Ctrl+V, except in terminals."))
             key("windows-shortcuts", L("Windows 快捷键", "Windows shortcuts"),

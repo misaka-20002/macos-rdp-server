@@ -38,8 +38,13 @@ ironrdp-rdpeai         = { path = "../ironrdp-kerberos/crates/ironrdp-rdpeai" }
 ironrdp-rdpei          = { path = "../ironrdp-kerberos/crates/ironrdp-rdpei" }
 ironrdp-rdpemt         = { path = "../ironrdp-kerberos/crates/ironrdp-rdpemt" }
 ironrdp-rdpeudp        = { path = "../ironrdp-kerberos/crates/ironrdp-rdpeudp" }
+ironrdp-rdpeudp-tokio  = { path = "../ironrdp-kerberos/crates/ironrdp-rdpeudp-tokio" }
 ironrdp-tls            = { path = "../ironrdp-kerberos/crates/ironrdp-tls" }
 ironrdp-usb            = { path = "../ironrdp-kerberos/crates/ironrdp-usb" }
+
+# As in ../macrdp-kerberos/Cargo.toml.
+[patch."https://github.com/clintcan/macrdp"]
+macrdp-rdpeudp = { path = "../macrdp-kerberos/vendor/macrdp-rdpeudp" }
 
 [profile.release]
 lto = "thin"

@@ -5339,7 +5339,7 @@ async fn async_main() -> Result<()> {
     // client reuses the server address for the auxiliary UDP flow. The handle is
     // held in `_udp_listener` for the process lifetime (Drop aborts its task).
     //
-    // M3 scope: the listener answers the RDPEUDP SYN→SYN+ACK handshake (V3/EUDP2
+    // M3 scope: the listener answers the RDPEUDP SYN→SYN+ACK handshake (V2
     // negotiation); cookie validation is soft and there's no TLS/EMT tunnel or
     // channel migration yet, so a client that completes the handshake still runs
     // the session over TCP.

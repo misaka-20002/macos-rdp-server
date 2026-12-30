@@ -372,8 +372,8 @@ impl RdpeudpState {
         self.state == ConnState::Established
     }
 
-    /// The RDP-UDP version negotiated from the client's SYNEX. [`UdpVersion::V3`]
-    /// means the data path should use RDPEUDP2 framing after the handshake.
+    /// The RDP-UDP version negotiated from the client's SYNEX: at most
+    /// [`UdpVersion::V2`], as there is no data path with RDPEUDP2 framing.
     pub fn negotiated_version(&self) -> UdpVersion {
         self.negotiated_version
     }
@@ -426,10 +426,14 @@ impl RdpeudpState {
         if let Some(syn) = &dg.syn {
             self.peer_recv_window = self.peer_recv_window.max(dg.fec.recv_window).max(1);
             self.peer_isn = syn.initial_seq;
-            // Negotiate the data-path version from the client's SYNEX (V3 = upgrade
-            // to RDPEUDP2). A SYN with no SYNEX leaves the V2 default.
+            // The highest version that both sides know (MS-RDPEUDP 3.1.5.1.3). Data is
+            // framed as in V1 and V2 here: with V3 in the answer, the client would send
+            // RDPEUDP2 packets. A SYN with no SYNEX leaves the V2 default.
             if let Some(ex) = &dg.syn_ex {
-                self.negotiated_version = ex.udp_version;
+                self.negotiated_version = match ex.udp_version {
+                    UdpVersion::V1 => UdpVersion::V1,
+                    UdpVersion::V2 | UdpVersion::V3 => UdpVersion::V2,
+                };
             }
             if !self.have_peer_seq {
                 // The peer's SYN occupies `initial_seq`; its first source packet is
@@ -1200,9 +1204,8 @@ mod tests {
     /// End-to-end capture validation: feed a **real Microsoft client's SYN**
     /// (V3/EUDP2, with cookie hash) into a server `RdpeudpState` configured with
     /// the **real server's** ISN/window/MTU, and assert the SYN+ACK it emits is
-    /// byte-identical to the **real server's SYN+ACK** captured in reply. This
-    /// pins the whole server handshake path (decode client SYN → negotiate V3 →
-    /// encode SYN+ACK) to the wire, not just the isolated codecs.
+    /// the **real server's SYN+ACK** captured in reply, but for the version: V2 is the
+    /// highest one that the data path has.
     #[test]
     fn server_syn_ack_matches_capture_end_to_end() {
         #[rustfmt::skip]
@@ -1217,7 +1220,7 @@ mod tests {
         #[rustfmt::skip]
         let expected_syn_ack: [u8; 20] = [
             0x64, 0x7a, 0x02, 0xbc, 0x00, 0x40, 0x10, 0x05, 0x61, 0xf7, 0xb6, 0xe3, 0x04, 0xd0,
-            0x04, 0xd0, 0x00, 0x01, 0x01, 0x01,
+            0x04, 0xd0, 0x00, 0x01, 0x00, 0x02,
         ];
 
         // The real server used ISN 0x61f7b6e3, window 64, MTU 1232.
@@ -1240,13 +1243,13 @@ mod tests {
         assert!(!server.is_established());
         assert_eq!(
             server.negotiated_version(),
-            UdpVersion::V3,
-            "client requested V3 (EUDP2) in its SYNEX"
+            UdpVersion::V2,
+            "the client offers V3, which has no data path here"
         );
         assert_eq!(out.to_send.len(), 1, "exactly one SYN+ACK, no extra acks");
         assert_eq!(
             out.to_send[0], expected_syn_ack,
-            "server SYN+ACK must be byte-identical to the captured Windows server reply"
+            "but for the version, the answer is the captured one of a Windows server"
         );
     }
 

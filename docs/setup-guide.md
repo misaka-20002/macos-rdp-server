@@ -34,7 +34,7 @@ Replace the names in the examples with your own:
 **The clients**
 
 - Windows PCs that reach a domain controller, and people who log on with domain accounts.
-- They reach TCP port 3389 of the Mac. This service doesn't use UDP.
+- They reach TCP port 3389 of the Mac. UDP port 3389 is only for "Pictures over UDP", which is a trial and off at first.
 
 Without AD this service can't be used.
 

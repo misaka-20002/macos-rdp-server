@@ -42,7 +42,7 @@ der = "0.7"
 
 # RDP protocol — ironrdp is split into many sub-crates; add only what you use.
 ironrdp = "0.17"
-ironrdp-server = { version = "0.14", features = ["egfx", "multitransport", "nscodec"] }  # from clintcan/IronRDP — see [patch.crates-io] below
+ironrdp-server = { version = "0.14", features = ["egfx", "multitransport-lossy", "nscodec"] }  # from clintcan/IronRDP — see [patch.crates-io] below
 ironrdp-acceptor = "0.12"
 # Kerberos logon (src/kerberos.rs); dns_resolver finds the domain controller from DNS SRV records.
 sspi = { version = "0.24", features = ["dns_resolver"] }
