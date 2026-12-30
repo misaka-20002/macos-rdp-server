@@ -344,7 +344,7 @@ fn system(known: &Known, found: &mut Vec<Finding>) {
     found.push(more(
         Level::Note,
         l(format!("客户端的{zh}在 Mac 上用不了"), format!("The client's {en} can't be used on the Mac")),
-        l("在 macOS RDP Server 的设置里安装它的驱动。", "Install its driver in the settings of macOS RDP Server."),
+        l("在设置窗口的“设备”里安装它的驱动。", "Install its driver under Devices in the setup window."),
     ));
 }
 
