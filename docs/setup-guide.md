@@ -36,7 +36,7 @@ Replace the names in the examples with your own:
 - Windows PCs that reach a domain controller, and people who log on with domain accounts.
 - They reach TCP port 3389 of the Mac. This service doesn't use UDP.
 
-Without AD this service can't be used. One person alone can use the older server instead: see "A separate password" in the [README](../README.md).
+Without AD this service can't be used.
 
 ## 2. DNS
 
@@ -115,7 +115,7 @@ The Mac looks after the password of this account and changes it every 30 days. A
 
 **4.2 Permissions**
 
-In System Settings → Privacy & Security, turn on **macOS RDP Server** in both of these:
+In System Settings → Privacy & Security, turn this service on in both of these. The list may call it **Session Agent** or **macOS RDP Setup**, or macOS RDP Server if the older version was installed before:
 
 - **Screen & System Audio Recording**
 - **Accessibility**. It is called Device Control & Data Access in macOS 27.0 to 27.2, and System & App Protection Override from 27.3
@@ -190,9 +190,9 @@ A yellow sign doesn't keep anyone from connecting. It says, for example, that Fi
 
 For USB sticks that are plugged in later, also tick "Drives that I plug in later" under Drives.
 
-3. Click "Connect" and log on with the domain account.
+3. Click "Connect" and log on with the domain account. Some Windows PCs don't use Kerberos this way, and the logon is refused. Use the command below then.
 
-To use the account that is logged on to Windows, also with Windows Hello for Business, and type no password:
+To use the domain account that is logged on to Windows, also with Windows Hello for Business, and type no password. This always uses Kerberos:
 
 ```bat
 mstsc /remoteGuard /v:mac.example.com
@@ -231,7 +231,7 @@ Look at "Check" in the setup window first. It says what is wrong and what to do.
 | What you see | What it may be |
 |---|---|
 | The client doesn't find the Mac | The DNS record; the Mac sleeps; it was restarted and nobody typed the FileVault password; a firewall blocks port 3389 |
-| The logon is refused, or asks for the password again and again | You used the IP address; the name isn't in "Names for clients", or the Mac didn't join again after it was added; the client doesn't reach a domain controller; the client still has an old ticket (run `klist purge` on Windows) |
+| The logon is refused, or asks for the password again and again | The client doesn't use Kerberos: use `mstsc /remoteGuard`, see step 7; you used the IP address; the name isn't in "Names for clients", or the Mac didn't join again after it was added; the client doesn't reach a domain controller; the client still has an old ticket (run `klist purge` on Windows) |
 | "No domain controller … answers" in the check | The Mac doesn't use the DNS server of the domain, or doesn't reach port 88. You can also name one under "Domain controller" |
 | "The domain … refuses this Mac's computer account" | The account was deleted, turned off or given another password, or the Mac was restored from a backup. Click "Join Again…" |
 | The name "doesn't belong to" the computer account | Another account of the domain has the name. If it isn't used any more, click "Join Again…" and choose to take the names |
