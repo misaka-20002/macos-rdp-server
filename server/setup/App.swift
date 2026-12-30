@@ -49,7 +49,7 @@ final class Delegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = menu()
         let window = NSWindow(contentViewController: NSHostingController(rootView: SetupView(service: service)))
-        window.title = "macOS RDP Server"
+        window.title = "macOS RDP Setup"
         window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
         window.setContentSize(NSSize(width: 560, height: 700))
         window.center()
