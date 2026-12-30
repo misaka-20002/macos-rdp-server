@@ -283,6 +283,11 @@ async fn serve(stream: TcpStream, security: Security, udp: Option<Arc<Udp>>, eve
     let way = Arc::new(udp.as_deref().map(Udp::way).unwrap_or_default());
     let mut server = server(address, security, &who, Arc::clone(&ready), &way, &events);
     way.measure(&mut server, &stream);
+    // The client knows from the start how good the network is, and not only after the first large picture that it answers
+    // for. Far away, this would hold up the desktop for a second or two.
+    if way.round_trip().is_some_and(|way| way < speed::NEAR) {
+        server.enable_connect_time_autodetect();
+    }
     if let Some(udp) = udp {
         udp.offer(&mut server, &way);
     }

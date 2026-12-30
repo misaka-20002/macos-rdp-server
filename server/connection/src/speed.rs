@@ -31,7 +31,7 @@ const DECODES: Duration = Duration::from_millis(40);
 /// After this many smaller bitrates that didn't help, the client is just slower than that.
 const IN_VAIN: u32 = 3;
 /// Without more pictures on the way, a client this far away can't see all of them.
-const NEAR: Duration = Duration::from_millis(33);
+pub const NEAR: Duration = Duration::from_millis(33);
 const MOST_AHEAD: usize = 10;
 
 #[derive(Clone, Copy)]

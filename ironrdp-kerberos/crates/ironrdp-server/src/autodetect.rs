@@ -458,8 +458,8 @@ impl AutoDetectManager {
                 // withholds the result (see `build_netchar_result`) instead of
                 // reporting an increasingly stale bandwidth.
                 self.bandwidth_kbps = measured_bandwidth_kbps(*time_delta_ms, *byte_count);
-                // (macrdp 35)
-                if burst {
+                // (macrdp 35) A burst of which the client counted nothing, as while its window is minimized, says nothing.
+                if burst && self.bandwidth_kbps.is_some() {
                     self.burst_bandwidth_kbps = self.bandwidth_kbps;
                 }
                 if self.bandwidth_kbps.is_some() {
