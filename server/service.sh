@@ -4,7 +4,8 @@
 #                                      installs or updates; what isn't given stays as it was
 #   sudo service.sh join <file>        makes a computer account of the domain this Mac's, and disconnects nobody. The
 #                                      file, which "--computer" takes too, has what the administrator chose, as JSON:
-#                                      name (mac.example.com), realm, account (without the $) and one-time password.
+#                                      name (mac.example.com), realm, account (without the $) and one-time password, and
+#                                      if need be kdc, the domain controller to join at.
 #                                      Beside a keytab, the account is used as soon as the name is its in the domain
 #   sudo service.sh add <Mac account> [user@REALM]    may log on from now on, as that domain user
 #   sudo service.sh allow <Mac account>               the same without naming the domain user
@@ -141,8 +142,10 @@ join_with() {
     [ -d "$D/private" ] || mkdir -m 700 "$D/private"
     chown "$uid:$uid" "$D/private"
     install -m 400 -o "$uid" -g "$uid" "$2" "$D/private/from"
+    # The domain controller that has just made the account: the others may not have heard of it.
+    what="$(plutil -extract kdc raw "$D/private/from" 2>/dev/null)" || what="${3:-}"
     # Not as root: it speaks with the network.
-    if ! (cd / && sudo -u "$ACCOUNT" "$1" join --from "$D/private/from" --computer "$D/private/computer" ${3:+--kdc "$3"}); then
+    if ! (cd / && sudo -u "$ACCOUNT" "$1" join --from "$D/private/from" --computer "$D/private/computer" ${what:+--kdc "$what"}); then
         rm -f "$D/private/from"
         exit 1
     fi
@@ -387,7 +390,7 @@ check() {
     "$D/manager" check "$RUN" "$@"
 }
 
-usage() { sed -n '2,18s/^# //p' "$0" >&2; exit 2; }
+usage() { sed -n '2,19s/^# //p' "$0" >&2; exit 2; }
 
 main() {
     local command="${1:-}"

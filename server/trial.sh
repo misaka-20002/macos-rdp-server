@@ -56,7 +56,7 @@ PLIST
     mkdir "$setup/Contents/Resources/service"
     cp service.sh "$OUT/"
     ditto "$app" "$setup/Contents/Resources/service/Session Agent.app"
-    cp "$OUT/manager" "$OUT/connection" service.sh "$setup/Contents/Resources/service/"
+    cp "$OUT/manager" "$OUT/connection" service.sh domain.sh "$setup/Contents/Resources/service/"
     codesign --force --options runtime -s "$identity" "$setup"
     codesign --verify --strict "$setup"
     echo "built $OUT"

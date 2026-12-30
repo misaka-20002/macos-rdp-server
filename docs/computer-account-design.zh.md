@@ -24,8 +24,8 @@ Linux 上的 Samba（`net ads join`）、[adcli](https://gitlab.freedesktop.org/
 | 用计算机账户自己的身份，经 `kadmin/changepw` 换密码 | 一样 |
 | 换密码报错后，再用新密码试一次：可能其实已经换成了 | 一样 |
 | 留着旧密钥，已经发出的票据还能用；每 30 天换一次 | 一样 |
-| 用管理员的账户直接在 AD 里建计算机账户 | 以后再说 |
-| 经 LDAP 改 SPN 和其他属性 | 不需要，管理员的命令里已经写好 |
+| 用管理员的账户直接在 AD 里建计算机账户（`net ads join`） | 一样，用 macOS 自带的 `kinit` 和 `ldapmodify` |
+| 经 LDAP 改 SPN 和其他属性 | 一样 |
 
 代码不照搬：Samba 和 msktutil 是 GPL，adcli 是 LGPL，而本项目是 MIT/Apache-2.0；它们还依赖 MIT Kerberos 和 LDAP 的库。换密码的协议 `sspi-kerberos` 里已经有了。也不直接叫用 msktutil：用户要另装 Homebrew 的包，而且它不处理“用新方式连不上就退回”。
 
@@ -33,14 +33,17 @@ Linux 上的 Samba（`net ads join`）、[adcli](https://gitlab.freedesktop.org/
 
 管理员在设置窗口里选“计算机账户”，填三项：Mac 的名字（`mac.example.com`）、域（`EXAMPLE.COM`）、计算机账户的短名（最多 15 个字符，默认取自 Mac 的名字）。
 
-1. 窗口生成一段 PowerShell，里面有一个随机的一次性密码。管理员复制到域控制器上运行：
+再输入一个能把电脑加入域的账户和它的密码，点“加入”。和 Windows 加入域一样，剩下的自动完成：
 
-   ```powershell
-   New-ADComputer -Name MAC-RDP -SAMAccountName 'MAC-RDP$' -DNSHostName mac.example.com -ServicePrincipalNames 'TERMSRV/mac.example.com','TERMSRV/mac' -KerberosEncryptionType AES256 -Enabled $true -AccountPassword (ConvertTo-SecureString '<一次性密码>' -AsPlainText -Force)
-   ```
-
-2. 管理员回到窗口点“继续”。服务用一次性密码登录，马上换成只有自己知道的随机密码。
+1. `server/domain.sh` 用这个账户登录域，建好计算机账户，给它一个随机的一次性密码。名字没有人用就写上 SPN；有人用就说明是谁，不动它。
+2. 服务用一次性密码登录，马上换成只有自己知道的随机密码。
 3. 窗口显示“已加入 EXAMPLE.COM”。之后不用再管。
+
+不想在 Mac 上输入高权限密码的人，可以让窗口生成一条 PowerShell 命令，在域控制器上运行，再点“继续”：
+
+```powershell
+New-ADComputer -Name MAC-RDP -SAMAccountName 'MAC-RDP$' -DNSHostName mac.example.com -ServicePrincipalNames 'TERMSRV/mac.example.com','TERMSRV/mac' -KerberosEncryptionType AES256 -Enabled $true -AccountPassword (ConvertTo-SecureString '<一次性密码>' -AsPlainText -Force)
+```
 
 | 情况 | 看到的 |
 |---|---|
@@ -54,8 +57,9 @@ Linux 上的 Samba（`net ads join`）、[adcli](https://gitlab.freedesktop.org/
 1. **任何时候断电或断网，都不会丢掉仍然有效的密码。** 新密码先写到磁盘，再发给域控制器；确认能用新密码登录之后，才删旧的。
 2. 随机密码只写在 Mac 上只有服务账户和 root 能读的文件里。不进日志，也不出现在命令行参数里。
 3. 更换密码不打断正在用的人。
-4. 从 keytab 换过来和退回去，都只在域控制器上运行一条命令，不需要碰 Mac。这样连不上 Mac 的时候也能退回。
-5. 一个名字的 SPN 在域里只能属于一个账户。换过来之前先确认，不自动删别人的 SPN。
+4. 从 keytab 换过来和退回去，都只改域里的名字。窗口里能做，在域控制器上用一条命令也能做，所以连不上 Mac 的时候也能退回。
+5. 一个名字的 SPN 在域里只能属于一个账户。加入时不动别人的 SPN；只有明确点了“移交”才动，并且加不上就还回去。
+6. 域里已有同名账户时，只有它登记的就是这台 Mac 的名字才接手，不会顶掉别的电脑。
 
 ## 从 keytab 换过来
 
@@ -107,12 +111,16 @@ Linux 上的 Samba（`net ads join`）、[adcli](https://gitlab.freedesktop.org/
 | `server/connection` | 新文件 `computer.rs`：读写状态、加入、更换。登录配置能在运行中替换，只影响新连接 |
 | `server/link`、`server/manager` | 检查里多几条：是否已加入、上次更换的时间、失败原因 |
 | `server/service.sh` | `join` 和 `on --computer`。一次性密码经由 0600 的文件传递，由 `_macrdp` 账户运行 `connection join` 去试，成功才换 |
+| `server/domain.sh` | 用管理员的登录建账户、设一次性密码、移交名字 |
 | `server/setup` | 登录方式的选择、生成命令、“继续”和“重新加入…” |
 | `docs/setup-guide*.md` | 第 2 节改成先讲这种方式，keytab 放在后面 |
 
 `macrdp-kerberos` 不改。
 
 ## 安全
+
+- 加入时输入的管理员密码只经过标准输入交给 `kinit`，不写入磁盘、日志和命令行参数，也不给 root。换来的票据只有 10 分钟，放在自己的临时文件夹里，用完就删，不影响这个人自己的票据。
+- 设置密码的连接由 Kerberos 加密；没有加密就不发送。
 
 - 拿到这个密码的人，和拿到 keytab 一样，可以冒充任何域用户登录**这台 Mac**。它还是一个普通计算机账户，有“域计算机”组的读取权限，所以不要给它别的权限。
 - 一次性密码会出现在剪贴板和域控制器的 PowerShell 记录里。服务换掉它之后就没用了；窗口要说清楚：运行完命令马上点“继续”。24 小时没有继续的，提醒管理员删掉账户重来。
@@ -139,5 +147,4 @@ Linux 上的 Samba（`net ads join`）、[adcli](https://gitlab.freedesktop.org/
 
 ## 不在这次范围
 
-- 用域管理员的密码直接从 Mac 上建账户。少复制一次命令，但要在 Mac 上输入高权限密码。
 - 不用 AD（Entra Kerberos）。现在的预览版仍要从 AD 同步密钥。

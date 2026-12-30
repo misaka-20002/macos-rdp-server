@@ -13,7 +13,7 @@ description: 通过实际运行 macOS RDP Server 的多人服务（server/）并
    - `connect bob 3 /p:wrong`：必须登录失败。
    - `restart` 再 `connect bob`：用自己存的新密码，还要能登录。
    - 同时运行 `connect alice 18` 和 `connect bob`：bob 只能看到自己的“没有权限”页（`log` 里的 `NoRight`）。
-   - 改了登录密钥时：`stop`，`start keytab`，`connect bob`；`join`；`name new` 后等 30 秒再 `connect bob`；`name old` 后等 45 秒再来一次。三次都要能登录，一直连着的 `connect alice 60` 不能断。
+   - 改了登录密钥时：`stop`，`start keytab`，`connect bob`；`join`；`name new` 后等 30 秒再 `connect bob`；`name old` 后等 45 秒再来一次。`join` 和 `name` 用的是 `domain.sh`，和设置窗口一样。三次都要能登录，一直连着的 `connect alice 60` 不能断。
    - 向 3394 端口发一段乱码，再 `connect bob`：服务要还在。
 4. **停止**：`try.sh stop`，失败时也要停。
 

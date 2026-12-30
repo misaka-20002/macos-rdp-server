@@ -34,7 +34,7 @@ private struct Done {
     let worked: Bool
 }
 
-private func run(_ program: String, _ arguments: [String]) async -> Done {
+private func run(_ program: String, _ arguments: [String], input: String? = nil) async -> Done {
     await withCheckedContinuation { done in
         DispatchQueue.global().async {
             let process = Process(), output = Pipe(), errors = Pipe()
@@ -42,6 +42,13 @@ private func run(_ program: String, _ arguments: [String]) async -> Done {
             process.arguments = arguments
             process.standardOutput = output
             process.standardError = errors
+            let typed = input.map { _ in Pipe() }
+            // It fits into the pipe. Before the program runs, which may not wait for it.
+            if let input, let typed {
+                process.standardInput = typed
+                try? typed.fileHandleForWriting.write(contentsOf: Data(input.utf8))
+                try? typed.fileHandleForWriting.close()
+            }
             do { try process.run() } catch {
                 done.resume(returning: Done(output: "", errors: error.localizedDescription, worked: false))
                 return
@@ -89,6 +96,10 @@ final class Service: ObservableObject {
     @Published var choice = Computer()
     /// The password that the administrator's command gives the account. The service replaces it at once.
     @Published private(set) var oneTime: String?
+    /// Nobody has to see the one-time password.
+    @Published private(set) var joinsItself = false
+    /// The domain controller that has just made the account.
+    private var joinsAt: String?
     /// There is a keytab too: the account is used only once the name is its.
     @Published private(set) var hasKeytab = false
 
@@ -124,7 +135,7 @@ final class Service: ObservableObject {
         (names, port, accounts) = ("mac.example.com", "3389", ["ann", "bob"])
         hasKeytab = true
         choice = Computer(name: "mac.example.com", realm: "EXAMPLE.COM", account: "MAC-RDP")
-        if sampleJoined { joined = choice } else { oneTime = "sample" }
+        if sampleJoined { joined = choice }
     }
 
     private func look() {
@@ -191,6 +202,61 @@ final class Service: ObservableObject {
         await check()
     }
 
+    /// Makes the account with the rights of `admin`, and joins with it: installs the service if there is none.
+    func join(_ computer: Computer, admin: String, password: String) async -> Bool {
+        joinsItself = true
+        defer { joinsItself = false }
+        prepare(computer)
+        guard let new = oneTime else { return false }
+        // The names stay with the keytab until somebody moves them.
+        let keeps = hasKeytab || keytab != nil
+        let services = keeps ? [] : ["--services", computer.services(names).joined(separator: ",")]
+        guard let said = await inDomain(["join", "--account", computer.account, "--name", computer.name] + services,
+                                        computer, admin, [password, new]) else {
+            oneTime = nil
+            return false
+        }
+        joinsAt = said["dc"]?.first
+        defer { joinsAt = nil }
+        if state == .missing { await install() } else { await join() }
+        guard oneTime == nil else {
+            oneTime = nil
+            return false
+        }
+        if let held = said["held"] {
+            trouble = L("已加入，但这些名字还属于别的账户，客户端暂时不能用新账户登录：\n\(held.joined(separator: "\n"))",
+                        "Joined, but other accounts still have these names, so clients can't log on with the new one yet:\n\(held.joined(separator: "\n"))")
+        }
+        return true
+    }
+
+    /// Gives the Mac's names to the computer account, or back to the account of the keytab.
+    func giveNames(to computer: Computer, takes: Bool, admin: String, password: String) async {
+        let which = takes ? ["take", "--account", computer.account] : ["give", "--name", computer.name]
+        let services = ["--services", computer.services(names).joined(separator: ",")]
+        guard await inDomain(which + services, computer, admin, [password]) != nil else { return }
+        busy = L("服务正在跟上…", "The service follows…")
+        try? await Task.sleep(for: .seconds(35))
+        busy = nil
+        await check()
+    }
+
+    /// Runs domain.sh as this person, not as root. Nil if it failed; otherwise what it printed.
+    private func inDomain(_ arguments: [String], _ computer: Computer, _ admin: String, _ secrets: [String]) async -> [String: [String]]? {
+        busy = L("正在和域控制器通信…", "Talking to the domain controller…")
+        defer { busy = nil }
+        let more = ["--realm", computer.realm, "--admin", admin] + (kdc.trimmed.isEmpty ? [] : ["--kdc", kdc.trimmed])
+        let done = await run("/bin/bash", [programs + "/domain.sh"] + arguments + more, input: secrets.map { $0 + "\n" }.joined())
+        guard done.worked else {
+            trouble = Self.explained(done.errors.trimmed)
+            return nil
+        }
+        return done.output.split(separator: "\n").reduce(into: [:]) { all, line in
+            let parts = line.split(separator: "=", maxSplits: 1).map(String.init)
+            if parts.count == 2 { all[parts[0], default: []].append(parts[1]) }
+        }
+    }
+
     /// Makes the one-time password that the command for the domain controller has. Nil takes it back.
     func prepare(_ computer: Computer?) {
         guard let computer else { return oneTime = nil }
@@ -214,7 +280,8 @@ final class Service: ObservableObject {
     /// What service.sh reads. Only this person and root can.
     private func accountFile() -> URL? {
         guard let oneTime else { return nil }
-        let account = ["name": choice.name, "realm": choice.realm, "account": choice.account, "password": oneTime]
+        var account = ["name": choice.name, "realm": choice.realm, "account": choice.account, "password": oneTime]
+        account["kdc"] = joinsAt
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         guard let json = try? JSONSerialization.data(withJSONObject: account),
               FileManager.default.createFile(atPath: file.path, contents: json, attributes: [.posixPermissions: 0o600])
@@ -270,6 +337,18 @@ final class Service: ObservableObject {
     }
 
     private static func explained(_ errors: String) -> String {
+        // As ../domain.sh says it.
+        if errors.contains("can't log on as") {
+            return L("域不接受这个账户或密码。", "The domain doesn't take this account or password.") + "\n\n" + errors
+        }
+        if errors.contains("nsufficient access") {
+            return L("这个账户没有权限这样做。用一个能把电脑加入域的账户。",
+                     "This account may not do that. Use one that may add computers to the domain.") + "\n\n" + errors
+        }
+        if errors.contains("is another computer's") {
+            return L("域里已有另一台电脑叫这个名字。换一个账户名。", "Another computer in the domain has this name. Choose another account name.")
+                + "\n\n" + errors
+        }
         // As connection/src/computer.rs says it.
         if errors.contains("the domain refuses") {
             return L("域里没有这个账户，或者密码不对。先在域控制器上运行那条命令；刚运行过的话，等几分钟再试。",

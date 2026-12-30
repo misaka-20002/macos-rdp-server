@@ -2,14 +2,16 @@
 # The connection service on Linux with a real client and a domain of its own. For SKILL.md beside this.
 #   try.sh start [keytab]     builds and starts everything: a Samba domain, the service on port 3394, a fake Mac. The
 #                             Mac has a computer account, or the keytab of a service account
-#   try.sh join               after "start keytab": makes the computer account and joins with it
-#   try.sh name new|old       gives the Mac's name to the computer account, or back to the service account
+#   try.sh join               after "start keytab": makes the computer account with domain.sh and joins with it
+#   try.sh name new|old       gives the Mac's name to the computer account, or back to the service account, the same way
+#   try.sh domain <command> [options of domain.sh]    as the domain's administrator
 #   try.sh connect <user> [seconds] [options of xfreerdp3]
 #                             logs on as alice or bob, takes a picture after 5 seconds, then presses Esc
 #   try.sh restart            the service again, with the password that it has kept
 #   try.sh log                what the service said, and the account's password changes
 #   try.sh stop               stops it all and deletes the domain
-# Needs root in a container that may be thrown away: samba-ad-dc winbind freerdp3-x11 xvfb xdotool imagemagick.
+# Needs root in a container that may be thrown away: samba-ad-dc winbind freerdp3-x11 xvfb xdotool imagemagick
+# heimdal-clients ldap-utils libsasl2-modules-gssapi-heimdal bind9-host.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 W="${TRY_DIR:-/tmp/macrdp-try}" NAME=mac-trial.example.com
@@ -41,25 +43,24 @@ db.modify_ldif(f"dn: {dn}\nchangetype: modify\nreplace: {attribute}\n{attribute}
 PY
 }
 
-new_account() {
-    tool computer create MAC-TRIAL
-    # As the setup window's command does: AES256 only.
-    set_on 'MAC-TRIAL$' msDS-SupportedEncryptionTypes 16
-    tool user setpassword 'MAC-TRIAL$' --newpassword='One-time-trial-1'
-    (umask 077; echo "{\"name\":\"$NAME\",\"realm\":\"EXAMPLE.COM\",\"account\":\"MAC-TRIAL\",\"password\":\"One-time-trial-1\"}" > "$W/private/from")
+domain() {
+    local command="$1"
+    shift
+    # Heimdal's, as on a Mac.
+    mkdir -p "$W/bin"
+    ln -sf /usr/bin/kinit.heimdal "$W/bin/kinit"
+    ln -sf /usr/bin/kdestroy.heimdal "$W/bin/kdestroy"
+    printf 'Only-a-trial-1\nOne-time-trial-1\n' | PATH="$W/bin:$PATH" ./domain.sh "$command" --realm EXAMPLE.COM --admin Administrator \
+        --name "$NAME" --account MAC-TRIAL --kdc 127.0.0.1 --services "TERMSRV/$NAME,TERMSRV/mac-trial" "$@"
 }
 
 join() {
-    [ -f "$W/private/from" ] || new_account
+    domain join
+    (umask 077; echo "{\"name\":\"$NAME\",\"realm\":\"EXAMPLE.COM\",\"account\":\"MAC-TRIAL\",\"password\":\"One-time-trial-1\"}" > "$W/private/from")
     target/debug/connection join --from "$W/private/from" --computer "$W/private/computer" --kdc 127.0.0.1
 }
 
-name() {
-    local to='MAC-TRIAL$' from=svc-mac
-    [ "$1" = new ] || { to=svc-mac from='MAC-TRIAL$'; }
-    tool spn delete "TERMSRV/$NAME" "$from" || true
-    tool spn add "TERMSRV/$NAME" "$to"
-}
+name() { if [ "$1" = new ]; then domain take; else domain give; fi; }
 
 restart() {
     kill -- "-$(cat "$W/service.pid")"
@@ -83,22 +84,22 @@ start() {
     sed -i 's/^\[global\]/[global]\n\tserver services = kdc, ldap/' "$W/dc/etc/smb.conf"
     if [ "${1:-}" = keytab ]; then
         tool user create svc-mac 'Service-trial-1'
-        name old
+        tool spn add "TERMSRV/$NAME" svc-mac
         # What ktpass does.
         set_on svc-mac userPrincipalName "TERMSRV/$NAME@EXAMPLE.COM"
         set_on svc-mac msDS-SupportedEncryptionTypes 16
         "$SAMBA_PYTHON" /usr/bin/samba-tool domain exportkeytab "$W/private/keytab" --principal="TERMSRV/$NAME" -s "$W/dc/etc/smb.conf" >> "$W/tool.log" 2>&1
         chmod 600 "$W/private/keytab"
-    else
-        new_account
-        tool spn add "TERMSRV/$NAME" 'MAC-TRIAL$'
     fi
+    # A real domain controller has it from the start.
+    tool spn add ldap/dc.example.com 'DC$'
     tool user create alice 'Alice-trial-1'
     tool user create bob 'Bob-trial-1'
     background dc samba -i -M standard -s "$W/dc/etc/smb.conf"
     printf '[libdefaults]\n default_realm = EXAMPLE.COM\n dns_lookup_kdc = false\n rdns = false\n[realms]\n EXAMPLE.COM = {\n  kdc = 127.0.0.1\n }\n' > "$W/krb5.conf"
     grep -q "$NAME" /etc/hosts || echo "127.0.0.1 $NAME" >> /etc/hosts
-    for _ in $(seq 50); do (exec 3<>/dev/tcp/127.0.0.1/88) 2>/dev/null && break; sleep 0.2; done
+    grep -q dc.example.com /etc/hosts || echo "127.0.0.1 dc.example.com" >> /etc/hosts
+    for _ in $(seq 50); do (exec 3<>/dev/tcp/127.0.0.1/88 4<>/dev/tcp/127.0.0.1/389) 2>/dev/null && break; sleep 0.2; done
     background mac target/debug/examples/fake_mac "$W/run"
     [ "${1:-}" = keytab ] || join
     service
@@ -138,7 +139,8 @@ case "${1:-}" in
     start) start "${2:-}" ;;
     name) name "${2:?new or old}" ;;
     stop | restart | join) "$1" ;;
+    domain) shift; domain "$@" ;;
     connect) shift; connect "$@" ;;
     log) cat "$W/service.log" ;;
-    *) sed -n '2,12p' "$0"; exit 1 ;;
+    *) sed -n '2,13p' "$0"; exit 1 ;;
 esac
