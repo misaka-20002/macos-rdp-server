@@ -257,7 +257,9 @@ awake() {
 listen() {
     local file="/Library/LaunchDaemons/$CONNECTION.plist" i
     gone "system/$CONNECTION"
-    plutil -replace ProgramArguments.2 -string "0.0.0.0:$1" "$file"
+    # In an array, "-replace" only inserts.
+    plutil -remove ProgramArguments.2 "$file"
+    plutil -insert ProgramArguments.2 -string "0.0.0.0:$1" "$file"
     sed -i '' "s/^port=.*/port=$1/" "$D/settings"
     launchctl bootstrap system "$file"
     for ((i = 0; i < 40; i++)); do
