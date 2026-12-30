@@ -27,10 +27,23 @@ impl Drives {
         }
     }
 
+    pub fn removed(&mut self, devices: &[u32], desktop: Option<&Agent>) {
+        let before = self.drives.len();
+        self.drives.retain(|known| !devices.contains(&known.id));
+        if let Some(desktop) = desktop.filter(|_| self.drives.len() < before) {
+            self.tell(desktop);
+        }
+    }
+
     pub fn desktop_comes(&self, desktop: &Agent) {
         if !self.drives.is_empty() {
-            let _ = desktop.send((ToAgent::Drives, serde_json::to_vec(&self.drives).unwrap_or_default()));
+            self.tell(desktop);
         }
+    }
+
+    /// Always all of them, so that the agent sees which are gone.
+    fn tell(&self, desktop: &Agent) {
+        let _ = desktop.send((ToAgent::Drives, serde_json::to_vec(&self.drives).unwrap_or_default()));
     }
 
     /// The answer goes to the desktop that asked, also if the client sees another one by then.
@@ -66,4 +79,24 @@ async fn does(client: &RdpdrHandle, drive: u32, work: Work, bytes: Vec<u8>) -> a
         Work::Resize { file, size } => client.set_len(drive, &file, size).await?,
     }
     Ok(Vec::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::mpsc::unbounded_channel;
+
+    use super::*;
+
+    #[test]
+    fn a_desktop_hears_of_a_drive_that_is_gone() {
+        let (desktop, mut told) = unbounded_channel();
+        let stick = Drive { id: 7, name: "E".into() };
+        let mut drives = Drives { client: None, drives: vec![stick] };
+        drives.removed(&[8], Some(&desktop));
+        assert!(told.try_recv().is_err(), "nothing changed");
+        drives.removed(&[7, 8], Some(&desktop));
+        assert_eq!(told.try_recv().unwrap(), (ToAgent::Drives, b"[]".to_vec()));
+        drives.desktop_comes(&desktop);
+        assert!(told.try_recv().is_err(), "it has none to begin with");
+    }
 }

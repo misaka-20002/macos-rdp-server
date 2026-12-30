@@ -24,20 +24,41 @@ impl Printers {
     pub fn opens(&mut self, client: RdpdrHandle, printers: Vec<Printer>, desktop: Option<&Agent>) {
         info!(printers = printers.len(), "the client shares printers");
         self.client = Some(client);
+        let mut again = Vec::new();
         for printer in &printers {
             self.printers.retain(|known| known.id != printer.id);
-            self.in_xps.remove(&printer.id);
+            if self.in_xps.remove(&printer.id) {
+                again.push(printer.id);
+            }
         }
         self.printers.extend(printers);
+        // The desktop says it only once, and goes on with XPS.
+        for printer in again {
+            self.use_xps(printer);
+        }
         if let Some(desktop) = desktop {
             self.desktop_comes(desktop);
         }
     }
 
+    pub fn removed(&mut self, devices: &[u32], desktop: Option<&Agent>) {
+        let before = self.printers.len();
+        self.printers.retain(|known| !devices.contains(&known.id));
+        self.in_xps.retain(|known| !devices.contains(known));
+        if let Some(desktop) = desktop.filter(|_| self.printers.len() < before) {
+            self.tell(desktop);
+        }
+    }
+
     pub fn desktop_comes(&self, desktop: &Agent) {
         if !self.printers.is_empty() {
-            let _ = desktop.send((ToAgent::Printers, serde_json::to_vec(&self.printers).unwrap_or_default()));
+            self.tell(desktop);
         }
+    }
+
+    /// Always all of them, so that the agent sees which are gone.
+    fn tell(&self, desktop: &Agent) {
+        let _ = desktop.send((ToAgent::Printers, serde_json::to_vec(&self.printers).unwrap_or_default()));
     }
 
     /// Every desktop says it, and the client hears it once.

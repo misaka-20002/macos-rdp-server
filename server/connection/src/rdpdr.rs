@@ -77,6 +77,13 @@ impl RdpdrServerHandler for Channel {
             self.events.send(FromClient::Device(Event::HasPrinters(client.clone(), printers)));
         }
     }
+
+    fn on_devices_removed(&mut self, devices: &[u32]) {
+        if let Some(client) = &self.handle {
+            devices.iter().for_each(|device| client.forget_device(*device));
+        }
+        self.events.send(FromClient::Device(Event::Removed(devices.to_vec())));
+    }
 }
 
 /// Tells the desktop that asked how it went, also if the client sees another one by then.

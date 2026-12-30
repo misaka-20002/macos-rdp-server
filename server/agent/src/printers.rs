@@ -50,9 +50,10 @@ impl Printers {
         Ok(Self { threads, queues: HashMap::new() })
     }
 
-    /// It may say again what it has, and add some later.
+    /// All that it has now. The queues of those that are gone go too.
     pub fn client_has(&mut self, printers: Vec<Printer>, client: &Client) {
         let _inside = self.threads.enter();
+        self.queues.retain(|id, _| printers.iter().any(|printer| printer.id == *id));
         for printer in printers {
             self.queues.entry(printer.id).or_insert_with(|| {
                 let Printer { id, name, driver, is_default, accepts_xps } = printer;

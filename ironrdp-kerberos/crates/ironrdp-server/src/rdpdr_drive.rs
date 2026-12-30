@@ -28,7 +28,7 @@ use ironrdp_pdu::gcc::ChannelName;
 use ironrdp_pdu::utils::CharacterSet;
 use ironrdp_pdu::{PduResult, decode_err};
 use ironrdp_rdpdr::pdu::efs::{
-    Boolean, Capabilities, ClientDeviceListAnnounce, ClientDriveQueryDirectoryResponse, ClientNameRequest,
+    Boolean, Capabilities, ClientDeviceListAnnounce, ClientDeviceListRemove, ClientDriveQueryDirectoryResponse, ClientNameRequest,
     CoreCapability, CoreCapabilityKind, CreateDisposition, CreateOptions, DesiredAccess, DeviceCloseRequest,
     DeviceCreateRequest, DeviceCreateResponse, DeviceIoRequest, DeviceIoResponse, DeviceReadRequest,
     DeviceReadResponse, DeviceType, DeviceWriteRequest, DeviceWriteResponse, FileAttributes,
@@ -71,6 +71,9 @@ pub trait RdpdrServerHandler: Send + fmt::Debug {
     fn set_handle(&mut self, _handle: RdpdrHandle) {}
     /// Called when the client announces (or re-announces) its device list.
     fn on_devices_announced(&mut self, devices: &[AnnouncedDevice]);
+    /// Called when devices are gone from the client, such as a USB drive that
+    /// was unplugged. Default no-op.
+    fn on_devices_removed(&mut self, _device_ids: &[u32]) {}
     /// Whether to offer the printer capability to the client.
     fn wants_printers(&self) -> bool {
         false
@@ -229,6 +232,13 @@ impl RdpdrHandle {
             router,
             cache: Arc::new(HandleCache::default()),
         }
+    }
+
+    /// Forgets the open files of a device that the client has removed. Its id may
+    /// stand for another device later.
+    pub fn forget_device(&self, device_id: u32) {
+        let mut map = self.cache.map.lock().unwrap();
+        map.retain(|key, _| key.device_id != device_id);
     }
 
     /// Read up to `length` bytes from `offset` of `path` on `device_id`, reusing a
@@ -1247,6 +1257,12 @@ impl SvcProcessor for RdpdrDriveServer {
                     })
                     .collect())
             }
+            PacketId::CoreDevicelistRemove => {
+                let removed = ClientDeviceListRemove::decode(&mut src).map_err(|e| decode_err!(e))?;
+                info!(device_ids = ?removed.device_list, "RDPDR: client removed devices");
+                self.backend.on_devices_removed(&removed.device_list);
+                Ok(Vec::new())
+            }
             PacketId::CoreDeviceIoCompletion => {
                 // Decode the DeviceIoResponse header to route by completion id;
                 // deliver the whole body to the waiter, which decodes the
@@ -1344,6 +1360,33 @@ impl StaticChannelFactory for RdpdrDriveChannelFactory {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn removed_devices_reach_the_backend() {
+        use std::sync::{Arc, Mutex};
+
+        use super::*;
+
+        #[derive(Debug)]
+        struct Backend(Arc<Mutex<Vec<u32>>>);
+        impl RdpdrServerHandler for Backend {
+            fn on_devices_announced(&mut self, _devices: &[AnnouncedDevice]) {}
+            fn on_devices_removed(&mut self, device_ids: &[u32]) {
+                self.0.lock().unwrap().extend(device_ids);
+            }
+        }
+
+        let removed = Arc::new(Mutex::new(Vec::new()));
+        let mut server = RdpdrDriveServer::new(
+            Box::new(Backend(Arc::clone(&removed))),
+            "mac".to_owned(),
+            IoRouter::new(),
+        );
+        // RDPDR_CTYP_CORE, PAKID_CORE_DEVICELIST_REMOVE, two ids.
+        let pdu = [0x72, 0x44, 0x4d, 0x44, 2, 0, 0, 0, 7, 0, 0, 0, 9, 0, 0, 0];
+        assert!(server.process(&pdu).unwrap().is_empty());
+        assert_eq!(*removed.lock().unwrap(), [7, 9]);
+    }
+
     /// A client that answers every directory query with one more entry, never
     /// with NO_MORE_FILES, gets cut off at MAX_DIR_ENTRIES.
     #[tokio::test]

@@ -36,3 +36,14 @@ code, and all of them were there.
 | 8 | Private files were cut off after 64 KiB | Fixed: up to 1 MiB, and an error beyond. Test added |
 | 9 | The check failed on Macs with many accounts | Fixed: answers can have 1 MiB |
 | 10 | An account made after the installation had no log of its agent | Fixed: "add" makes it, and others log in their own `~/Library/Logs/macrdp-agent.log` |
+
+## 2026-12-30: review of the rest of the main service
+
+Covers what the cloud review above left out, up to `c11e6cf`: clipboard, drives, printers, sound, microphone, camera,
+the capture, the check and the setup window, and the fixes of that review. Read in full, by Claude Code.
+
+| # | Issue | Result |
+|---|---|---|
+| 1 | After two changes of the desktop within 10 seconds, a paste could get the content of an earlier one | Fixed: answers that are still owed add up. Test added |
+| 2 | A printer that the client announced again got XPS without being told | Fixed: the client is told again. Not tried with a real client |
+| 3 | A drive that was unplugged from the client stayed on the Mac as a volume with errors | Fixed: drives and printers that the client removes go away. Tests added. Not tried with a real client |

@@ -57,9 +57,10 @@ pub struct Clipboard {
     /// What the desktop waits for.
     wanted: u32,
     wanted_files: HashSet<u32>,
-    /// What the desktop before was waiting for, and when it left.
-    late: Option<(u32, Instant)>,
-    late_files: HashSet<u32>,
+    /// What desktops before were waiting for, and when the last of them left.
+    late: u32,
+    late_files: Vec<u32>,
+    left: Option<Instant>,
 }
 
 impl Clipboard {
@@ -77,16 +78,17 @@ impl Clipboard {
         match message {
             Message::Copied => self.copied = Some(bytes.clone()),
             Message::Data { .. } | Message::Files { .. } => {
-                if let Some((late, since)) = self.late.take_if(|(late, _)| *late > 0) {
-                    if since.elapsed() < LATE {
-                        self.late = Some((late - 1, since));
-                        return;
-                    }
+                self.forget_late();
+                if self.late > 0 {
+                    self.late -= 1;
+                    return;
                 }
                 self.wanted = self.wanted.saturating_sub(1);
             }
             Message::FileData { stream, .. } => {
-                if self.late_files.remove(&stream) {
+                self.forget_late();
+                if let Some(late) = self.late_files.iter().position(|late| *late == stream) {
+                    self.late_files.swap_remove(late);
                     return;
                 }
                 self.wanted_files.remove(&stream);
@@ -131,8 +133,20 @@ impl Clipboard {
         for stream in std::mem::take(&mut self.asked_files) {
             self.tell(Message::FileData { stream, ok: false }, Vec::new());
         }
-        self.late = Some((std::mem::take(&mut self.wanted), Instant::now()));
-        self.late_files = std::mem::take(&mut self.wanted_files);
+        self.forget_late();
+        if self.wanted > 0 || !self.wanted_files.is_empty() {
+            self.left = Some(Instant::now());
+        }
+        self.late += std::mem::take(&mut self.wanted);
+        self.late_files.extend(self.wanted_files.drain());
+    }
+
+    /// Those that took too long don't come any more.
+    fn forget_late(&mut self) {
+        if self.left.take_if(|left| left.elapsed() >= LATE).is_some() {
+            self.late = 0;
+            self.late_files.clear();
+        }
     }
 }
 
@@ -203,6 +217,43 @@ mod tests {
         sent(&mut to_client);
         clipboard.desktop_says(Message::Data { ok: true }, vec![9]);
         assert_eq!(sent(&mut to_client), []);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn answers_stay_late_over_several_desktops() {
+        let ((client, _to_client), (ann, mut to_ann)) = (unbounded_channel(), unbounded_channel());
+        let mut clipboard = Clipboard::default();
+        clipboard.opens(client);
+        let answer = |clipboard: &mut Clipboard, answer| {
+            clipboard.client_says(Message::Data { ok: true }, vec![answer], Some(&ann));
+            clipboard.client_says(Message::FileData { stream: 4, ok: true }, vec![answer], Some(&ann));
+        };
+        let own = |answer| {
+            [told(Message::Data { ok: true }, &[answer]), told(Message::FileData { stream: 4, ok: true }, &[answer])]
+        };
+        // The second desktop asks too, and the third one doesn't.
+        for asks in [true, true, false] {
+            if asks {
+                clipboard.desktop_says(ASK, vec![]);
+                clipboard.desktop_says(ASK_FILE, vec![]);
+            }
+            clipboard.desktop_goes();
+        }
+        clipboard.desktop_says(ASK, vec![]);
+        clipboard.desktop_says(ASK_FILE, vec![]);
+        for number in [1, 2, 3] {
+            answer(&mut clipboard, number);
+        }
+        assert_eq!(all(&mut to_ann), own(3));
+        // One that never comes doesn't take the place of a later one.
+        clipboard.desktop_says(ASK, vec![]);
+        clipboard.desktop_says(ASK_FILE, vec![]);
+        clipboard.desktop_goes();
+        tokio::time::advance(LATE).await;
+        clipboard.desktop_says(ASK, vec![]);
+        clipboard.desktop_says(ASK_FILE, vec![]);
+        answer(&mut clipboard, 4);
+        assert_eq!(all(&mut to_ann), own(4));
     }
 
     #[tokio::test(start_paused = true)]

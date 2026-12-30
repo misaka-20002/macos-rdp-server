@@ -85,9 +85,10 @@ impl Drives {
         Ok(Self { threads, volumes: HashMap::new() })
     }
 
-    /// It may say again what it has, and add some later.
+    /// All that it has now. The volumes of those that are gone go too.
     pub fn client_has(&mut self, drives: Vec<Drive>, client: &Client) {
         let _inside = self.threads.enter();
+        self.volumes.retain(|id, _| drives.iter().any(|drive| drive.id == *id));
         for drive in drives {
             self.volumes.entry(drive.id).or_insert_with(|| {
                 info!(id = drive.id, name = drive.name, "a drive of the client");

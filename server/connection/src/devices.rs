@@ -33,6 +33,8 @@ pub enum Event {
     Minimized(Arc<AtomicBool>),
     HasDrives(RdpdrHandle, Vec<Drive>),
     HasPrinters(RdpdrHandle, Vec<Printer>),
+    /// Drives and printers that the client doesn't have any more.
+    Removed(Vec<u32>),
     Microphone { stereo: bool, sound: Vec<u8> },
     Camera { camera: u32, width: u32, height: u32, picture: Vec<u8> },
 }
@@ -59,6 +61,10 @@ impl Devices {
             Event::Minimized(minimized) => self.sound.minimized = Some(minimized),
             Event::HasDrives(client, drives) => self.drives.opens(client, drives, self.desktop.as_ref()),
             Event::HasPrinters(client, printers) => self.printers.opens(client, printers, self.desktop.as_ref()),
+            Event::Removed(devices) => {
+                self.drives.removed(&devices, self.desktop.as_ref());
+                self.printers.removed(&devices, self.desktop.as_ref());
+            }
             Event::Microphone { stereo, sound } => {
                 if let Some(desktop) = &self.desktop {
                     let _ = desktop.send((ToAgent::Microphone { stereo }, sound));
