@@ -6,6 +6,7 @@ use ironrdp_tokio::reqwest::ReqwestNetworkClient;
 use link::check::{Answer, Domain};
 use sspi::generator::GeneratorState;
 use sspi::{ErrorKind, Kerberos, KerberosServerConfig};
+use tokio::sync::watch;
 
 /// Several domain controllers may have to be tried.
 const TIME: Duration = Duration::from_secs(15);
@@ -16,7 +17,7 @@ pub struct Checker {
     pub port: u16,
     pub names: Vec<String>,
     /// None in tests, which have no domain.
-    pub config: Option<KerberosServerConfig>,
+    pub config: Option<watch::Receiver<KerberosServerConfig>>,
 }
 
 impl Checker {
@@ -25,6 +26,7 @@ impl Checker {
         let Some(config) = config else {
             return Domain { port, names, realm: None, answer: Answer::Works { ahead: 0 } };
         };
+        let config = config.borrow().clone();
         let host = config.kerberos_config.client_computer_name.clone();
         if !names.iter().any(|name| name.eq_ignore_ascii_case(&host)) {
             names.insert(0, host);
@@ -52,7 +54,7 @@ async fn ask(kerberos: &mut Kerberos) -> Answer {
                     sspi::Error::new(ErrorKind::NoAuthenticatingAuthority, error.report().to_string())
                 }));
             }
-            GeneratorState::Completed(Ok(ahead)) => return Answer::Works { ahead: ahead.whole_seconds() },
+            GeneratorState::Completed(Ok(own)) => return Answer::Works { ahead: own.clock_offset.whole_seconds() },
             GeneratorState::Completed(Err(error)) if error.error_type == ErrorKind::NoAuthenticatingAuthority => {
                 return Answer::Silent;
             }

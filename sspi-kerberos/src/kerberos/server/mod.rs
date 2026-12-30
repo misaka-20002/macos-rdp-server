@@ -138,6 +138,9 @@ impl ServerProperties {
     /// realm) and its ticket-decryption key. The acceptor will accept an
     /// AP-REQ whose ticket names this principal in addition to the primary
     /// [`service_name`](Self::service_name).
+    ///
+    /// A principal can have several keys: a ticket issued before the account's
+    /// password changed is still encrypted with the previous one.
     pub fn add_service_key(&mut self, sname: &[&str], key: SecretSlice<u8>) -> Result<()> {
         let service_names = sname
             .iter()
@@ -156,18 +159,24 @@ impl ServerProperties {
     /// the primary [`service_name`](Self::service_name) and any
     /// [`additional_service_keys`](Self::additional_service_keys), comparing
     /// name components only (ignoring the PrincipalName `name-type`, per
-    /// RFC 4120 §6.2). Returns the matching key, or `None` if no configured
+    /// RFC 4120 §6.2). Returns the first matching key, or `None` if no configured
     /// service principal matches.
     pub fn ticket_decryption_key_for(&self, ticket_sname: &PrincipalName) -> Option<&SecretSlice<u8>> {
-        if same_service(&self.service_name, ticket_sname)
-            && let Some(key) = self.ticket_decryption_key.as_ref()
-        {
-            return Some(key);
-        }
-        self.additional_service_keys
+        self.ticket_decryption_keys_for(ticket_sname).next()
+    }
+
+    /// All keys that [`ticket_decryption_key_for`](Self::ticket_decryption_key_for) chooses from.
+    fn ticket_decryption_keys_for(&self, ticket_sname: &PrincipalName) -> impl Iterator<Item = &SecretSlice<u8>> {
+        let primary = self
+            .ticket_decryption_key
+            .as_ref()
+            .filter(|_| same_service(&self.service_name, ticket_sname));
+        let additional = self
+            .additional_service_keys
             .iter()
-            .find(|(spn, _)| same_service(spn, ticket_sname))
-            .map(|(_, key)| key)
+            .filter(move |(spn, _)| same_service(spn, ticket_sname))
+            .map(|(_, key)| key);
+        primary.into_iter().chain(additional)
     }
 }
 
@@ -417,20 +426,22 @@ pub async fn accept_security_context(
             //
             // A keytab may carry keys for several host SPNs; accept whichever
             // one the ticket actually names and decrypt with its key.
-            let ticket_decryption_key =
-                server_data
-                    .ticket_decryption_key_for(ticket_service_name)
-                    .ok_or_else(|| {
-                        Error::new(
-                            ErrorKind::InvalidToken,
-                            format!(
-                                "invalid ticket service name ({:?}): no matching service key configured (primary {:?})",
-                                ticket_service_name, server_data.service_name
-                            ),
-                        )
-                    })?;
+            let ticket_enc_part = {
+                let mut keys = server_data.ticket_decryption_keys_for(ticket_service_name);
+                let first_key = keys.next().ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::InvalidToken,
+                        format!(
+                            "invalid ticket service name ({:?}): no matching service key configured (primary {:?})",
+                            ticket_service_name, server_data.service_name
+                        ),
+                    )
+                })?;
 
-            let ticket_enc_part = decrypt_ap_req_ticket(ticket_decryption_key, &ap_req)?;
+                // The checksum of the ticket tells whether the key is the right one.
+                decrypt_ap_req_ticket(first_key, &ap_req)
+                    .or_else(|error| keys.find_map(|key| decrypt_ap_req_ticket(key, &ap_req).ok()).ok_or(error))?
+            };
             let session_key = SecretSlice::from(ticket_enc_part.0.key.0.key_value.0.0.clone());
 
             // [3.2.3.  Receipt of KRB_AP_REQ Message](https://www.rfc-editor.org/rfc/rfc4120#section-3.2.3)
@@ -1504,6 +1515,28 @@ mod tests {
                 let error = accept_token(&mut kerberos, &picky_asn1_der::to_vec(&request).unwrap()).unwrap_err();
                 assert!(error.description.contains("replay"), "{error}");
             }
+        }
+
+        // A password change doesn't take back the tickets that clients already have.
+        #[test]
+        fn a_ticket_for_a_second_key_of_the_same_service_is_accepted() {
+            use secrecy::ExposeSecret as _;
+
+            let token = picky_asn1_der::to_vec(&ap_req(&Spec::default())).unwrap();
+            let mut kerberos = acceptor();
+            let server = kerberos.server.as_mut().unwrap();
+            let issued_with = server.ticket_decryption_key.take().unwrap().expose_secret().to_vec();
+            server.ticket_decryption_key = Some(vec![7; issued_with.len()].into());
+            let error = accept_token(&mut kerberos.clone(), &token).unwrap_err();
+            assert!(!error.description.contains("service name"), "{error}");
+
+            let server = kerberos.server.as_mut().unwrap();
+            let name: Vec<String> = server.service_name.name_string.0.0.iter().map(|part| part.0.to_string()).collect();
+            let name: Vec<&str> = name.iter().map(String::as_str).collect();
+            server.add_service_key(&name, vec![8; issued_with.len()].into()).unwrap();
+            server.add_service_key(&name, issued_with.into()).unwrap();
+
+            accept_token(&mut kerberos, &token).unwrap();
         }
 
         // The cache is managed by the caller, who shares it between the contexts that serve the same service.

@@ -105,6 +105,15 @@ struct DiscoveredKdcs {
     remaining_urls: Vec<Url>,
 }
 
+/// What [`Kerberos::request_own_ticket`] learns from the KDC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnTicket {
+    /// How far the KDC's clock is ahead, or zero if the KDC took this one's time.
+    pub clock_offset: Duration,
+    /// Makes the account's long-term keys from its passwords. Of use only if the credentials are a password.
+    pub salt: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct Kerberos {
     pub(crate) state: KerberosState,
@@ -205,14 +214,16 @@ impl Kerberos {
     /// Requests a ticket for the server's own account from the KDC, as a user-to-user logon does, without a client. It
     /// tells whether the KDC can be reached and takes the key.
     ///
-    /// Returns how far the KDC's clock is ahead, or zero if the KDC took this one's time.
-    pub fn request_own_ticket(&mut self) -> Generator<'_, NetworkRequest, Result<Vec<u8>>, Result<Duration>> {
+    pub fn request_own_ticket(&mut self) -> Generator<'_, NetworkRequest, Result<Vec<u8>>, Result<OwnTicket>> {
         Generator::new(move |mut yield_point| async move {
             let credentials = self.server.as_ref().and_then(|server| server.user.clone()).ok_or_else(|| {
                 Error::new(ErrorKind::NoCredentials, "the Kerberos server has no credentials of its own")
             })?;
-            server::as_exchange::request_own_tgt(self, &credentials, &mut yield_point).await?;
-            Ok(self.clock_offset)
+            let (_, salt) = server::as_exchange::request_own_tgt(self, &credentials, &mut yield_point).await?;
+            Ok(OwnTicket {
+                clock_offset: self.clock_offset,
+                salt,
+            })
         })
     }
 

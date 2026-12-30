@@ -55,15 +55,16 @@ pub(crate) async fn request_tgt(
             ),
         ));
     }
-    request_own_tgt(server, credentials, yield_point).await
+    let (ticket, _) = request_own_tgt(server, credentials, yield_point).await?;
+    Ok(ticket)
 }
 
-/// [`request_tgt`] without a client.
+/// [`request_tgt`] without a client. Also returns the salt of the account's keys.
 pub(crate) async fn request_own_tgt(
     server: &mut Kerberos,
     credentials: &CredentialsBuffers,
     yield_point: &mut YieldPointLocal,
-) -> Result<Ticket> {
+) -> Result<(Ticket, String)> {
     let (username, password, realm, cname_type) = match credentials {
         CredentialsBuffers::AuthIdentity(auth_identity) => {
             let username = auth_identity.user.to_string();
@@ -192,7 +193,7 @@ pub(crate) async fn request_own_tgt(
     }
     server_props.ticket_decryption_key = Some(session_key.key);
 
-    Ok(as_rep.0.ticket.0)
+    Ok((as_rep.0.ticket.0, salt))
 }
 
 /// Performs the AS exchange as specified in [RFC 4120, section 3.1](https://www.rfc-editor.org/rfc/rfc4120#section-3.1).

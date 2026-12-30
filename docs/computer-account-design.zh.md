@@ -1,6 +1,6 @@
 # 计算机账户方案
 
-状态：方案。第 0 步的试验程序（`server/connection/examples/computer_account.rs`）在 Samba 的测试域和真实的 Windows 域里都全部通过：登录、马上换两次密码、“用户对用户”登录。其余还没有写。确定后再译成英文。
+状态：方案。第 0 步的试验程序（`server/connection/examples/computer_account.rs`）在 Samba 的测试域和真实的 Windows 域里都全部通过：登录、马上换两次密码、“用户对用户”登录。第 1 步也写好了（`server/connection/src/computer.rs`，用 `--computer <文件>` 代替 `--keytab`），用假的域控制器和 Samba 的测试域试过；安装脚本和设置窗口还不会用它。确定后再译成英文。
 
 目标：不再需要在 AD 里手工建服务账户、运行 `ktpass`、传 keytab。Mac 在 AD 里是一台普通的计算机，和 Windows 主机一样；密钥只在 Mac 上，自己定期更换。
 
@@ -84,7 +84,7 @@ Linux 上的 Samba（`net ads join`）、[adcli](https://gitlab.freedesktop.org/
 ```
 
 - 加入时立刻换一次，之后每 30 天一次，和 Windows 一样。
-- 域控制器之间同步要时间。一次加入或更换里的所有步骤都找同一台域控制器；更换之后，新密码在别的域控制器上暂时不行时，再试旧的。
+- 域控制器之间同步要时间，所以一次加入或更换里的所有步骤都找同一台域控制器。被拒绝的新密码不丢掉，下次还发同一个：也许已经有一台收下了。
 - 随机密码用 64 个可打印 ASCII 字符。
 
 ### 谁来做

@@ -1,7 +1,7 @@
 //! The connection service: it has the clients' connections from beginning to end, and speaks RDP. What a client sees
 //! comes from here (a page) or from a session agent (a desktop), and can change without the client noticing more than a
 //! new picture. The manager decides what that is. This service runs in an account of its own, which can do nothing
-//! else than read the keytab.
+//! else than read the keytab, or keep the password of the Mac's computer account.
 //!
 //! See ../docs/main-service-design.zh.md.
 
@@ -26,7 +26,7 @@ use sspi::kerberos::ClientPrincipal;
 use sspi::KerberosServerConfig;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
-use tokio::sync::{oneshot, Notify, Semaphore};
+use tokio::sync::{oneshot, watch, Notify, Semaphore};
 use tokio_rustls::TlsAcceptor;
 use tracing::{info, warn};
 
@@ -36,6 +36,7 @@ mod allowed_user;
 mod authenticator;
 mod camera;
 mod clipboard;
+mod computer;
 mod devices;
 mod domain;
 mod drives;
@@ -72,8 +73,12 @@ struct Args {
     #[arg(long)]
     listen: SocketAddr,
     /// The Mac's keytab, a file that only this account can read.
+    #[arg(long, required_unless_present = "computer", conflicts_with = "computer")]
+    keytab: Option<PathBuf>,
+    /// In place of a keytab: the Mac's computer account, in a folder that only this account can use. Its password is
+    /// changed regularly.
     #[arg(long)]
-    keytab: PathBuf,
+    computer: Option<PathBuf>,
     /// Other names that clients connect to.
     #[arg(long, value_delimiter = ',')]
     names: Vec<String>,
@@ -184,21 +189,22 @@ impl ConnectionHandler for Watch {
 
 #[derive(Clone)]
 enum Security {
-    Kerberos(TlsAcceptor, Vec<u8>, KerberosServerConfig),
+    /// The last can change. What is there when a client connects counts for it.
+    Kerberos(TlsAcceptor, Vec<u8>, watch::Receiver<KerberosServerConfig>),
     #[cfg(test)]
     None(TlsAcceptor),
 }
 
 /// Every ticket is good for a logon. Whether that person may have a session comes after it, as on Windows, so that the
 /// client can be told.
-fn auth(config: &KerberosServerConfig, who: &Who) -> KerberosAuth {
+fn auth(config: KerberosServerConfig, who: &Who) -> KerberosAuth {
     let who = Arc::clone(who);
     let authorizer = KerberosAuthorizer::new(move |client: &ClientPrincipal| {
         let name = (client.components().to_vec(), client.realm().to_owned());
         *who.lock().unwrap_or_else(PoisonError::into_inner) = Some(name);
         true
     });
-    KerberosAuth { config: config.clone(), authorizer }
+    KerberosAuth { config, authorizer }
 }
 
 /// The RDP server of one client.
@@ -206,7 +212,7 @@ fn server(address: SocketAddr, security: Security, who: &Who, ready: Arc<Notify>
     let size = Arc::new(Mutex::new((1024, 768)));
     let builder = RdpServer::builder().with_addr(address);
     let (builder, auth) = match security {
-        Security::Kerberos(tls, public_key, config) => (builder.with_hybrid(tls, public_key), Some(auth(&config, who))),
+        Security::Kerberos(tls, public_key, config) => (builder.with_hybrid(tls, public_key), Some(auth(config.borrow().clone(), who))),
         #[cfg(test)]
         Security::None(tls) => (builder.with_tls(tls), None),
     };
@@ -337,7 +343,8 @@ fn check_agents(identifier: &str) -> Result<peers::Check> {
 
 #[cfg(not(target_os = "macos"))]
 fn check_agents(_: &str) -> Result<peers::Check> {
-    anyhow::bail!("this only works on a Mac")
+    warn!("not a Mac: clients can log on, but there are no desktops");
+    Ok(Box::new(|_| None))
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -374,13 +381,27 @@ fn with_short(names: Vec<String>) -> Vec<String> {
 }
 
 async fn start(args: Args) -> Result<()> {
-    let names = with_short(args.names);
-    let config = kerberos::server_config(&args.keytab, &names, args.kdc.as_deref())?;
+    let mut names = args.names;
+    let computer = args.computer.map(computer::Keeper::open).transpose()?;
+    if let Some(computer) = &computer {
+        names.insert(0, computer.name().to_owned());
+    }
+    let names = with_short(names);
+    let kdc = args.kdc.as_deref();
+    let (to_clients, config) = watch::channel(match (&computer, &args.keytab) {
+        (Some(computer), _) => computer.config(&names, kdc)?,
+        (None, Some(keytab)) => kerberos::server_config(keytab, &names, kdc)?,
+        (None, None) => anyhow::bail!("neither --keytab nor --computer"),
+    });
     let name = names.first().map_or("macos-rdp-server", String::as_str);
     let (tls, public_key) = tls::acceptor(&args.cert_dir, name)?;
     let check = check_agents(&args.agent_identifier)?;
     let clients = TcpListener::bind(args.listen).await.with_context(|| args.listen.to_string())?;
     info!(listen = %args.listen, "ready");
+    let local = tokio::task::LocalSet::new();
+    if let Some(computer) = computer {
+        local.spawn_local(computer.run(names.clone(), args.kdc, to_clients));
+    }
     let service = run(clients, names, Security::Kerberos(tls, public_key, config), Places::new(&args.run), ROOT, check);
-    tokio::task::LocalSet::new().run_until(service).await
+    local.run_until(service).await
 }
