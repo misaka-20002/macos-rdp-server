@@ -1,7 +1,7 @@
 //! The pages of this service: a card with a message and buttons. The manager says which one ([`Page`]); the words are here,
 //! in the two languages of the app.
 
-use link::control::{Choice, Page, Trouble};
+use link::control::{Choice, Page, Slow, Trouble};
 
 #[path = "../../../macrdp-kerberos/src/waiting_room/text.rs"]
 mod text;
@@ -10,6 +10,12 @@ pub struct Text {
     zh: String,
     en: String,
 }
+
+/// Where an administrator sees the reason.
+const ADMIN: (&str, &str) = (
+    "如果一直这样，请管理员在这台 Mac 上打开“macOS RDP Setup”查看检查结果。",
+    "If it stays like this, an administrator can look at the check in macOS RDP Setup on this Mac.",
+);
 
 fn l(zh: impl Into<String>, en: impl Into<String>) -> Text {
     Text { zh: zh.into(), en: en.into() }
@@ -101,11 +107,14 @@ pub fn words(page: Option<&Page>) -> Words {
             l("没有人在使用这台 Mac。", "Nobody is using this Mac."),
             vec![open(), cancel()],
         ),
-        Page::NoRight => words(
+        Page::NoRight { user } => words(
             l("您不能使用这台 Mac", "You can't use this Mac"),
             l(
-                "您的账户没有对应的 Mac 账户，或者没有远程登录的权限。请联系管理员。",
-                "No Mac account belongs to your account, or it may not log on remotely. Ask the administrator.",
+                format!("{user} 没有对应的 Mac 账户，或者没有远程登录的权限。管理员可以在这台 Mac 的“macOS RDP Setup”里加上。"),
+                format!(
+                    "No Mac account belongs to {user}, or it may not log on remotely. An administrator can add it in macOS \
+                     RDP Setup on this Mac."
+                ),
             ),
             vec![close()],
         ),
@@ -119,18 +128,29 @@ pub fn words(page: Option<&Page>) -> Words {
                     "刚才登录的不是您的 Mac 账户，所以没有打开那个桌面。",
                     "That wasn't your Mac account, so its desktop wasn't opened.",
                 ),
-                Trouble::TooLong => l(
-                    "这台 Mac 没有在规定时间内打开桌面。可以再试一次。",
-                    "The Mac took too long to open the desktop. You can try again.",
+                Trouble::TooLong(Slow::Screen) => l(
+                    "前一位用户的桌面没有在规定时间内让出屏幕。可以再试一次。",
+                    "The desktop of the last person didn't leave the screen in time. You can try again.",
+                ),
+                Trouble::TooLong(Slow::LoginWindow) => l(
+                    "macOS 的登录界面没有在规定时间内出现。可以再试一次。",
+                    "The Mac's login window didn't come in time. You can try again.",
+                ),
+                Trouble::TooLong(Slow::Password) => l(
+                    "没有在规定时间内登录。重试后，请选择您的 Mac 账户并输入它的密码。",
+                    "Nobody logged in in time. Try again, then choose your Mac account and enter its password.",
+                ),
+                Trouble::TooLong(Slow::Agent) => l(
+                    format!("您已登录，但是桌面没有在规定时间内准备好。可以再试一次。{}", ADMIN.0),
+                    format!("You are logged in, but the desktop wasn't ready in time. You can try again. {}", ADMIN.1),
                 ),
                 Trouble::CantLock => l(
-                    "前一位用户的桌面没能锁上，所以不能切换。请稍后再试，或联系管理员。",
-                    "The desktop of the last person can't be locked, so nobody else can have the Mac. Try again later, or ask \
-                     the administrator.",
+                    "前一位用户的桌面没能锁上，所以不能切换。请稍后再试。",
+                    "The desktop of the last person can't be locked, so nobody else can have the Mac. Try again later.",
                 ),
                 Trouble::NoPicture => l(
-                    "桌面已经打开，但是收不到画面。桌面已锁定。可以再试一次。",
-                    "The desktop was opened but sends no picture. It is locked again. You can try again.",
+                    format!("桌面已经打开，但是收不到画面，所以又锁上了。可以再试一次。{}", ADMIN.0),
+                    format!("The desktop was opened but sends no picture, so it is locked again. You can try again. {}", ADMIN.1),
                 ),
             };
             words(l("无法打开桌面", "The desktop can't be opened"), message, vec![(l("重试", "Try Again"), Choice::Open), close()])
@@ -237,7 +257,10 @@ mod tests {
         let trouble = [
             Trouble::CantAsk { name: name() },
             Trouble::WrongAccount,
-            Trouble::TooLong,
+            Trouble::TooLong(Slow::Screen),
+            Trouble::TooLong(Slow::LoginWindow),
+            Trouble::TooLong(Slow::Password),
+            Trouble::TooLong(Slow::Agent),
             Trouble::CantLock,
             Trouble::NoPicture,
         ];
@@ -250,7 +273,7 @@ mod tests {
             Page::Busy { name: name() },
             Page::Switching,
             Page::Available,
-            Page::NoRight,
+            Page::NoRight { user: name() },
         ];
         pages.extend(trouble.map(Page::Failed));
         pages.into_iter().map(Some).chain([None]).collect()

@@ -839,3 +839,9 @@ async fn two_people_change_ten_times() -> Result<()> {
 async fn manager_runs(mac: FakeMac, folder: PathBuf) {
     manager::run(mac, &Places::new(&folder)).await.unwrap();
 }
+
+#[test]
+fn clients_can_leave_out_the_domain() {
+    let names = ["mac.example.com", "MAC", "other"].map(str::to_owned).to_vec();
+    assert_eq!(crate::with_short(names), ["mac.example.com", "mac", "other"]);
+}

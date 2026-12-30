@@ -357,13 +357,28 @@ async fn main() -> Result<()> {
 /// The manager's.
 const ROOT: u32 = 0;
 
+/// Clients also use the first part of a name alone, as inside the domain of a Windows host.
+fn with_short(names: Vec<String>) -> Vec<String> {
+    let mut all: Vec<String> = Vec::new();
+    for name in &names {
+        let short = name.split('.').next().unwrap_or_default();
+        for name in [name.as_str(), short] {
+            if !all.iter().any(|known| known.eq_ignore_ascii_case(name)) {
+                all.push(name.to_owned());
+            }
+        }
+    }
+    all
+}
+
 async fn start(args: Args) -> Result<()> {
-    let config = kerberos::server_config(&args.keytab, &args.names, args.kdc.as_deref())?;
-    let name = args.names.first().map_or("macos-rdp-server", String::as_str);
+    let names = with_short(args.names);
+    let config = kerberos::server_config(&args.keytab, &names, args.kdc.as_deref())?;
+    let name = names.first().map_or("macos-rdp-server", String::as_str);
     let (tls, public_key) = tls::acceptor(&args.cert_dir, name)?;
     let check = check_agents(&args.agent_identifier)?;
     let clients = TcpListener::bind(args.listen).await.with_context(|| args.listen.to_string())?;
     info!(listen = %args.listen, "ready");
-    let service = run(clients, args.names, Security::Kerberos(tls, public_key, config), Places::new(&args.run), ROOT, check);
+    let service = run(clients, names, Security::Kerberos(tls, public_key, config), Places::new(&args.run), ROOT, check);
     tokio::task::LocalSet::new().run_until(service).await
 }

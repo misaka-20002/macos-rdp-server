@@ -248,7 +248,8 @@ impl<M: Mac> Manager<M> {
                 if let Err(error) = &person {
                     warn!(client, error = format!("{error:#}"), "logged on, but may not have a session");
                 }
-                let _ = heard.send(Heard::Turns(Event::Knows { client, person: person.ok() }));
+                let user = format!("{}@{realm}", name.join("/"));
+                let _ = heard.send(Heard::Turns(Event::Knows { client, person: person.map_err(|_| user) }));
             });
         }
         self.happens(Event::Service(message));

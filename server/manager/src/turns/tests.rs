@@ -258,7 +258,7 @@ impl Mac {
 
     fn comes(&mut self, client: u32, uid: u32) {
         self.clients.insert(client, (uid, Shows::Nothing));
-        self.says(Event::Knows { client, person: Some(person(uid)) });
+        self.says(Event::Knows { client, person: Ok(person(uid)) });
     }
 
     fn leaves(&mut self, client: u32) {
@@ -582,10 +582,10 @@ fn logging_out_ends_the_connection() {
 fn without_the_right_there_is_one_page() {
     let mut mac = Mac::new();
     mac.clients.insert(1, (0, Shows::Nothing));
-    mac.says(Event::Knows { client: 1, person: None });
+    mac.says(Event::Knows { client: 1, person: Err("eve@EXAMPLE.COM".to_owned()) });
     mac.chooses(1, Choice::Open);
     mac.runs(5.0);
-    assert_eq!(mac.page(1), Page::NoRight);
+    assert_eq!(mac.page(1), Page::NoRight { user: "eve@EXAMPLE.COM".to_owned() });
     mac.runs(60.0);
     assert_eq!(mac.ended, [(1, Reason::NoRight)]);
 }

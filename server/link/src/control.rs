@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::check::{Domain, Finding};
 
 /// All sides have to have the same.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// Where the parts meet: sockets in a folder that only root can write to.
 #[derive(Clone, Debug)]
@@ -62,8 +62,8 @@ pub enum Page {
     Switching,
     /// Nobody uses the Mac any more.
     Available,
-    /// This person may not log on.
-    NoRight,
+    /// This domain account may not log on.
+    NoRight { user: String },
     Failed(Trouble),
 }
 
@@ -73,9 +73,21 @@ pub enum Trouble {
     CantAsk { name: String },
     /// Somebody else's account was opened at the login window.
     WrongAccount,
-    TooLong,
+    TooLong(Slow),
     CantLock,
     NoPicture,
+}
+
+/// What didn't happen in time.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Slow {
+    /// The Mac's screen still belongs to somebody else, or to nobody.
+    Screen,
+    LoginWindow,
+    /// Nobody logged in at the login window.
+    Password,
+    /// The program that sends the desktop didn't start there.
+    Agent,
 }
 
 /// The buttons on the pages.

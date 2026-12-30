@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use link::control::{Choice, FromAgent, FromService, Page, Reason, ToAgent, ToService, Trouble};
+use link::control::{Choice, FromAgent, FromService, Page, Reason, Slow, ToAgent, ToService, Trouble};
 use tokio::time::Instant;
 use tracing::{error, info, warn};
 
@@ -72,8 +72,8 @@ pub enum Screen {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     Service(FromService),
-    /// The answer to [`FromService::Came`]: whose client it is, or None if they may not log on.
-    Knows { client: u32, person: Option<Person> },
+    /// The answer to [`FromService::Came`]: whose client it is, or the domain account if it may not log on.
+    Knows { client: u32, person: Result<Person, String> },
     ServiceGone,
     Agent { uid: u32, message: FromAgent },
     AgentGone { uid: u32 },
@@ -120,8 +120,8 @@ enum Wants {
 
 struct Client {
     id: u32,
-    /// None if they may not log on.
-    person: Option<Person>,
+    /// Or the domain account, if it may not log on.
+    person: Result<Person, String>,
     since: Instant,
     wants: Wants,
     /// For [`Wants::Nothing`].
@@ -290,9 +290,9 @@ impl<F: Facts> Turns<F> {
         }
     }
 
-    fn came(&mut self, id: u32, person: Option<Person>) {
-        info!(client = id, account = person.as_ref().map(|person| &person.account), "a client came");
-        let same = |client: &Client| client.person.is_some() && uid(client) == person.as_ref().map(|person| person.uid);
+    fn came(&mut self, id: u32, person: Result<Person, String>) {
+        info!(client = id, account = person.as_ref().ok().map(|person| &person.account), "a client came");
+        let same = |client: &Client| client.person.is_ok() && uid(client) == person.as_ref().ok().map(|person| person.uid);
         // The same person at another device goes on there.
         let before: Vec<u32> = self.clients.iter().filter(|client| same(client)).map(|client| client.id).collect();
         self.clients.push(Client {
@@ -337,7 +337,7 @@ impl<F: Facts> Turns<F> {
                 return;
             }
         }
-        if let Some(client) = self.clients.iter_mut().find(|client| client.id == id && client.person.is_some()) {
+        if let Some(client) = self.clients.iter_mut().find(|client| client.id == id && client.person.is_ok()) {
             if !matches!(self.state, State::InUse { client, .. } if client == id) {
                 client.wants = Wants::Desktop;
                 client.trouble = None;
@@ -631,7 +631,7 @@ impl<F: Facts> Turns<F> {
     }
 
     fn step_free(&mut self) -> bool {
-        let next = self.clients.iter().find(|client| client.person.is_some() && client.wants == Wants::Desktop);
+        let next = self.clients.iter().find(|client| client.person.is_ok() && client.wants == Wants::Desktop);
         let Some(next) = next.map(|client| client.id) else { return false };
         self.prepare(next);
         true
@@ -656,7 +656,7 @@ impl<F: Facts> Turns<F> {
             return true;
         }
         // Somebody wants the Mac, and nobody has to be asked.
-        let waits = |other: &&Client| other.id != client && other.person.is_some() && other.wants == Wants::Desktop;
+        let waits = |other: &&Client| other.id != client && other.person.is_ok() && other.wants == Wants::Desktop;
         if !self.clients.iter().any(|other| waits(&other)) {
             return false;
         }
@@ -815,7 +815,12 @@ impl<F: Facts> Turns<F> {
         };
         let limit = if matches!(step, Step::TellPassword | Step::Password) { PASSWORD_TIME } else { STEP_TIME };
         if self.waited(step) > limit {
-            self.fail(id, Trouble::TooLong);
+            self.fail(id, Trouble::TooLong(match step {
+                Step::Start | Step::OthersAgent | Step::OthersDesktop => Slow::Screen,
+                Step::LoginWindow | Step::Card => Slow::LoginWindow,
+                Step::TellPassword | Step::Password => Slow::Password,
+                Step::Agent => Slow::Agent,
+            }));
             return true;
         }
         false
@@ -890,7 +895,7 @@ impl<F: Facts> Turns<F> {
 
     /// Each client sees what is true now.
     fn pages(&mut self) {
-        let late = |client: &&Client| client.person.is_none() && self.now - client.since > NO_RIGHT_TIME;
+        let late = |client: &&Client| client.person.is_err() && self.now - client.since > NO_RIGHT_TIME;
         for id in self.clients.iter().filter(late).map(|client| client.id).collect::<Vec<_>>() {
             self.end(id, Reason::NoRight);
             self.clients.retain(|client| client.id != id);
@@ -908,7 +913,10 @@ impl<F: Facts> Turns<F> {
 
     /// None while it shows a desktop or the login window.
     fn page(&self, client: &Client) -> Option<Page> {
-        let Some(uid) = uid(client) else { return Some(Page::NoRight) };
+        let uid = match &client.person {
+            Ok(person) => person.uid,
+            Err(user) => return Some(Page::NoRight { user: user.clone() }),
+        };
         if let Some(trouble) = &client.trouble {
             return Some(Page::Failed(trouble.clone()));
         }
@@ -944,7 +952,7 @@ impl<F: Facts> Turns<F> {
     // Small things.
 
     fn person(&self, client: u32) -> Option<&Person> {
-        self.clients.iter().find(|other| other.id == client)?.person.as_ref()
+        self.clients.iter().find(|other| other.id == client)?.person.as_ref().ok()
     }
 
     fn uid_of(&self, client: u32) -> Option<u32> {
@@ -952,7 +960,7 @@ impl<F: Facts> Turns<F> {
     }
 
     fn name_of(&self, uid: u32) -> String {
-        let clients = self.clients.iter().filter_map(|client| client.person.as_ref());
+        let clients = self.clients.iter().filter_map(|client| client.person.as_ref().ok());
         let screen = self.screen.iter().filter_map(|screen| match screen {
             Screen::Person(person) => Some(person),
             Screen::LoginWindow => None,
@@ -1005,7 +1013,7 @@ impl<F: Facts> Turns<F> {
 }
 
 fn uid(client: &Client) -> Option<u32> {
-    client.person.as_ref().map(|person| person.uid)
+    client.person.as_ref().ok().map(|person| person.uid)
 }
 
 #[cfg(test)]
