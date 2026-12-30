@@ -44,10 +44,9 @@ const DAY: u64 = 24 * HOUR;
 const PASSWORD_AGE: u64 = 30 * DAY;
 /// Tickets made with the last password are good for 10 hours, unless the domain says otherwise.
 const OLD_TICKETS: u64 = DAY;
-/// How often to look at the clock: a timer stands still while the Mac sleeps.
-const LOOK: Duration = Duration::from_secs(60);
-/// The same beside a keytab: nobody can log on from when the name changes hands until this is noticed.
-const LOOK_AT_NAME: Duration = Duration::from_secs(15);
+/// How often to look at the file and the clock, since a timer stands still while the Mac sleeps, and beside a keytab
+/// at whose the name is: nobody can log on from when it changes hands until this is noticed.
+const LOOK: Duration = Duration::from_secs(15);
 /// For an answer to one message.
 const ANSWER: Duration = Duration::from_secs(20);
 
@@ -385,7 +384,7 @@ fn lock(path: &Path, wait: bool) -> Result<Option<File>> {
 }
 
 /// Takes the account over from the administrator: `from` has its names and the one-time password. The running service
-/// finds it at `path` within a minute. Returns whether the Mac's name is the account's already.
+/// finds it at `path` soon. Returns whether the Mac's name is the account's already.
 pub async fn join(from: &Path, path: &Path, kdc: Option<&str>) -> Result<bool> {
     join_with(from, path, &mut Controllers::new(kdc)?, now()).await
 }
@@ -513,8 +512,7 @@ impl Keeper {
                 Err(error) => warn!("computer account: {error:#}"),
             }
             let _ = states.send(self.state());
-            let looks_at_name = self.keytab.is_some() && self.account.is_some();
-            tokio::time::sleep(if looks_at_name { LOOK_AT_NAME } else { LOOK }).await;
+            tokio::time::sleep(LOOK).await;
         }
     }
 
