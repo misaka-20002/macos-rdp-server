@@ -150,10 +150,7 @@ impl RdpServerDisplay for Display {
 
     async fn request_initial_size(&mut self, client_size: DesktopSize) -> DesktopSize {
         let mut window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
-        // The size around several monitors comes here too, after the monitors.
-        if window.monitors().len() == 1 || window.desktop() != (client_size.width, client_size.height) {
-            *window = monitors::one((client_size.width, client_size.height));
-        }
+        monitors::starts_with(&mut window, (client_size.width, client_size.height));
         client_size
     }
 

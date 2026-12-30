@@ -17,6 +17,14 @@ pub fn one((width, height): (u16, u16)) -> Layout {
     Layout::from_client(&[monitor]).expect("one monitor always has a layout")
 }
 
+/// The size that a client gives after its monitors. If it uses several, that isn't the size around them: mstsc gives the
+/// main one's.
+pub fn starts_with(window: &mut Layout, size: (u16, u16)) {
+    if window.monitors().len() == 1 {
+        *window = one(size);
+    }
+}
+
 /// What a client changes to while it is connected. If its monitors can't be used, only the main one is.
 pub fn asked_for(entries: &[MonitorLayoutEntry]) -> Option<Layout> {
     several(entries).or_else(|| {
@@ -73,6 +81,17 @@ mod tests {
         assert_eq!((layout.desktop(), layout.primary()), ((5760, 2160), 1));
         let monitor = |left, top, width, height| link::Monitor { left, top, width, height };
         assert_eq!(for_agent(&layout), [monitor(-1920, 100, 1920, 1080), monitor(0, 0, 3840, 2160)]);
+    }
+
+    #[test]
+    fn the_size_of_the_main_monitor_doesn_t_take_the_others_away() {
+        let mut window = one((1024, 768));
+        starts_with(&mut window, (2880, 1920));
+        assert_eq!(window, one((2880, 1920)));
+        let both = asked_for(&[entry(true, (0, 0), (2880, 1920)), entry(false, (2880, 0), (3840, 2160))]).unwrap();
+        window = both.clone();
+        starts_with(&mut window, (2880, 1920));
+        assert_eq!(window, both);
     }
 
     #[test]
