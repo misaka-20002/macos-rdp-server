@@ -49,6 +49,7 @@ pub async fn change_password<'a>(
 
     let cname_type = get_client_principal_name_type(username, domain);
     let realm = &get_client_principal_realm(username, domain);
+    client.realm = Some(realm.clone());
 
     let mut rand = StdRng::try_from_rng(&mut SysRng)?;
     let nonce = generate_nonce(&mut rand);
@@ -197,6 +198,33 @@ mod tests {
     use url::Url;
 
     use super::kpasswd_url;
+    use crate::builders::ChangePasswordBuilder;
+    use crate::generator::GeneratorState;
+    use crate::{Kerberos, KerberosConfig, Sspi};
+
+    // oracle: a context that has done nothing else yet knows no realm, and so no KDC
+    #[test]
+    fn a_new_context_asks_the_kdc_of_the_accounts_domain() {
+        let config = KerberosConfig::new_with_kdc_url("tcp://dc.example.com:88", "mac.example.com".to_owned());
+        let mut kerberos = Kerberos::new_client_from_config(config).unwrap();
+        let change_password = ChangePasswordBuilder::new()
+            .with_domain_name("example.com")
+            .with_account_name("MAC$")
+            .with_old_password("old")
+            .with_new_password("new")
+            .with_output(&mut [])
+            .build()
+            .unwrap();
+
+        let mut asks = Sspi::change_password(&mut kerberos, change_password).unwrap();
+        let GeneratorState::Suspended(request) = asks.start() else {
+            panic!("it asks nobody")
+        };
+
+        assert_eq!(request.url, Url::parse("tcp://dc.example.com:88").unwrap());
+        drop(asks);
+        assert_eq!(kerberos.realm(), Some("EXAMPLE.COM"));
+    }
 
     // RFC 3244 §2: the password service listens on port 464 of the KDC host, over TCP and UDP.
     #[rstest]

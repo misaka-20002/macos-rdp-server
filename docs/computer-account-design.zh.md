@@ -1,6 +1,6 @@
 # 计算机账户方案
 
-状态：方案，还没有写代码。第 0 步的试验通过后才继续。确定后再译成英文。
+状态：方案。第 0 步的试验程序（`server/connection/examples/computer_account.rs`）写好了，在 Samba 的测试域里全部通过；在真实的 Windows 域里通过后才继续。确定后再译成英文。
 
 目标：不再需要在 AD 里手工建服务账户、运行 `ktpass`、传 keytab。Mac 在 AD 里是一台普通的计算机，和 Windows 主机一样；密钥只在 Mac 上，自己定期更换。
 
@@ -116,21 +116,27 @@ Linux 上的 Samba（`net ads join`）、[adcli](https://gitlab.freedesktop.org/
 
 | 问题 | 不行的话 |
 |---|---|
-| `sspi-kerberos` 能不能用 `MAC-RDP$` 这样的名字登录，并算对密钥（计算机账户的 salt 和用户不同） | 按域控制器返回的 salt 修 |
-| 用计算机账户领的票，mstsc 的“用户对用户”方式能不能用 | 这是 Windows 主机的做法，应该可以；不行就停在这里 |
+| 前两步和“用户对用户”登录在 Windows 的域控制器上是不是一样（Samba 上可以） | 按它的回答修 |
+| 真的 mstsc 能不能连（试验里是账户自己登录自己的服务） | 这是 Windows 主机的做法，应该可以；不行就停在这里 |
 | 名字相同但 SPN 从旧服务账户移过来时，客户端缓存的旧票据怎么办 | 说明里写上重新登录 Windows，或运行 `klist purge` |
 
 ## 分几步做
 
 | 步骤 | 做什么 | 怎样算通过 |
 |---|---|---|
-| **0. 试验** | 一个小命令行程序：加入、换密码、用新密码领票。用一个新的测试账户和新名字，不碰现在的服务和 SPN | 在真实的域里三步都成功 |
+| **0. 试验** | 一个小命令行程序：加入、换密码、用新密码登录。用一个新的测试账户和新名字，不碰现在的服务和 SPN | 在真实的域里三步都成功 |
 | **1. 状态和更换** | `computer.rs` 和 `sspi-kerberos` 的改动 | 用假的域控制器测试：在每一步断掉，重启后都还能登录 |
 | **2. 真连接** | 另起一个只到登录为止的试验程序（3394，测试名字），正式服务照常运行 | mstsc 登录成功并看到一页说明；连着的时候更换密码不断线 |
 | **3. 设置窗口** | 加入、检查、重新加入、10 分钟自动退回 | 从 keytab 换过来，再退回去 |
 | **4. 说明** | 更新配置指南 | 按指南从头做一遍 |
 
-第 0 步要管理员在域控制器上运行一条建测试账户的命令，做完再删掉它。
+第 0 步要管理员在域控制器上运行一条建测试账户的命令，做完再删掉它：
+
+```bash
+cd server && cargo build --release --locked -p connection --example computer_account
+target/release/examples/computer_account prepare --name mac-trial.example.com --realm EXAMPLE.COM --account MAC-TRIAL --state ~/mac-trial.json
+target/release/examples/computer_account try --state ~/mac-trial.json
+```
 
 ## 不在这次范围
 
