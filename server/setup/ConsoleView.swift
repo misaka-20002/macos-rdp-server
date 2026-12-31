@@ -54,10 +54,13 @@ struct ConsoleView: View {
                 .toolbar {
                     Button { Task { await service.check() } } label: { Label(L("重新检查", "Check Again"), systemImage: "arrow.clockwise") }
                         .help(L("重新检查", "Check Again"))
-                        .disabled(service.busy != nil)
+                        .disabled(service.busy != nil || service.checks)
                 }
         }
         .frame(minWidth: 680, minHeight: 440)
+        .sheet(item: $service.asks) { asks in
+            AdministratorSheet(asks: asks) { service.asks = nil }.onDisappear { asks.say(nil) }
+        }
         .alert(L("没有成功", "It didn't work"), isPresented: Binding(get: { service.trouble != nil }, set: { _ in service.trouble = nil })) {
         } message: {
             Text(service.trouble ?? "")
@@ -333,7 +336,7 @@ struct ConsoleView: View {
     }
 
     @ViewBuilder private var progress: some View {
-        if let busy = service.busy {
+        if let busy = service.busy ?? (service.checks ? L("正在检查…", "Checking…") : nil) {
             HStack {
                 ProgressView().controlSize(.small)
                 if let pin = service.pin {

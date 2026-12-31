@@ -64,15 +64,15 @@ extension Service {
         }
         return await add(account, password: password)
     }
+}
 
-    private func isMacPassword(_ password: String, of account: String) throws -> Bool {
-        let node = try ODNode(session: ODSession.default(), type: ODNodeType(kODNodeTypeLocalNodes))
-        let record = try node.record(withRecordType: kODRecordTypeUsers, name: account, attributes: nil)
-        do {
-            try record.verifyPassword(password)
-            return true
-        } catch let error as NSError where error.code == Int(kODErrorCredentialsInvalid.rawValue) {
-            return false
-        }
+func isMacPassword(_ password: String, of account: String) throws -> Bool {
+    let node = try ODNode(session: ODSession.default(), type: ODNodeType(kODNodeTypeLocalNodes))
+    let record = try node.record(withRecordType: kODRecordTypeUsers, name: account, attributes: nil)
+    do {
+        try record.verifyPassword(password)
+        return true
+    } catch let error as NSError where error.code == Int(kODErrorCredentialsInvalid.rawValue) {
+        return false
     }
 }

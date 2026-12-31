@@ -36,6 +36,11 @@ final class Service: ObservableObject {
     @Published private(set) var findings: [Finding] = []
     /// What is being done right now.
     @Published private(set) var busy: String?
+    /// The findings are being looked for, which takes a while without a domain controller. Nothing has to wait for that.
+    @Published private(set) var checks = false
+    private var lastCheck: Task<Void, Never>?
+    /// The question for the password of an administrator.
+    @Published var asks: Asks?
     @Published var trouble: String?
     /// Of the login card that is being made.
     @Published private(set) var pin: String?
@@ -175,10 +180,20 @@ final class Service: ObservableObject {
                 return parts.count == 2 && (Int(parts[1]) ?? 0) >= 500 ? String(parts[0]) : nil
             }
         }
-        guard state != .missing, busy == nil else { return }
-        busy = L("正在检查…", "Checking…")
+        guard state != .missing else { return }
+        // Whoever has just changed something wants to know how it is after that.
+        let check = Task { [lastCheck] in
+            await lastCheck?.value
+            await find()
+        }
+        lastCheck = check
+        await check.value
+    }
+
+    private func find() async {
+        checks = true
+        defer { checks = false }
         let done = await run(Self.folder + "/manager", ["check", Self.sockets, "--json"])
-        busy = nil
         if let found = try? JSONDecoder().decode([Finding].self, from: Data(done.output.utf8)) {
             findings = found
         } else {
@@ -357,21 +372,12 @@ final class Service: ObservableObject {
         pin = nil
     }
 
-    /// Runs service.sh as root. macOS asks for an administrator first.
+    /// Runs service.sh as root, once an administrator has agreed.
     func does(_ what: String, _ folder: String, _ arguments: [String], output: URL? = nil) async -> Bool {
         busy = what
         defer { busy = nil }
-        var command = (["/bin/bash", folder + "/service.sh"] + arguments).map(quoted).joined(separator: " ")
-        if let output { command += " >> " + quoted(output.path) }
-        let script = """
-            on run argv
-            do shell script (item 1 of argv) with prompt (item 2 of argv) with administrator privileges
-            end run
-            """
-        let prompt = L("macOS RDP Server 要修改这台 Mac 的远程桌面服务。", "macOS RDP Server wants to change this Mac's remote desktop service.")
-        let done = await run("/usr/bin/osascript", ["-e", script, command, prompt])
-        // -128 is Cancel.
-        if !done.worked, !done.errors.contains("(-128)") { trouble = Self.explained(done.errors.trimmed) }
+        guard let done = await asAdministrator(["/bin/bash", folder + "/service.sh"] + arguments, output: output) else { return false }
+        if !done.worked { trouble = Self.explained(done.errors.trimmed) }
         return done.worked
     }
 
@@ -409,6 +415,3 @@ final class Service: ObservableObject {
         return errors
     }
 }
-
-/// For a shell.
-private func quoted(_ text: String) -> String { "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'" }
