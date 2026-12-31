@@ -577,6 +577,7 @@ dependencies = [
  "kdc",
  "libc",
  "link",
+ "macrdp-rdpeudp",
  "manager",
  "md4",
  "picky",

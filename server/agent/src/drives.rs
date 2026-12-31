@@ -101,3 +101,21 @@ impl Drives {
         self.volumes.clear();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_app_hears_why_the_client_refused() {
+        let as_macos_has_it = |refusal| nfs_status(&anyhow::Error::new(Refused(refusal)));
+        assert!(matches!(as_macos_has_it(Refusal::Denied), nfsstat3::NFS3ERR_ACCES));
+        assert!(matches!(as_macos_has_it(Refusal::Exists), nfsstat3::NFS3ERR_EXIST));
+        assert!(matches!(as_macos_has_it(Refusal::Missing), nfsstat3::NFS3ERR_NOENT));
+        assert!(matches!(as_macos_has_it(Refusal::NotAFolder), nfsstat3::NFS3ERR_NOTDIR));
+        assert!(matches!(as_macos_has_it(Refusal::NotEmpty), nfsstat3::NFS3ERR_NOTEMPTY));
+        assert!(matches!(as_macos_has_it(Refusal::NotPossible), nfsstat3::NFS3ERR_NOTSUPP));
+        assert!(matches!(as_macos_has_it(Refusal::Failed), nfsstat3::NFS3ERR_IO));
+        assert!(matches!(nfs_status(&anyhow::anyhow!("something else")), nfsstat3::NFS3ERR_IO));
+    }
+}

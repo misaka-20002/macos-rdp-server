@@ -111,3 +111,25 @@ fn refusal(status: Option<NtStatus>) -> Refusal {
         _ => Refusal::Failed,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_desktop_hears_why_the_client_refused() {
+        let known = [
+            (NtStatus::ACCESS_DENIED, Refusal::Denied),
+            (NtStatus::OBJECT_NAME_COLLISION, Refusal::Exists),
+            (NtStatus::NO_SUCH_FILE, Refusal::Missing),
+            (NtStatus::NOT_A_DIRECTORY, Refusal::NotAFolder),
+            (NtStatus::DIRECTORY_NOT_EMPTY, Refusal::NotEmpty),
+            (NtStatus::NOT_SUPPORTED, Refusal::NotPossible),
+            (NtStatus::UNSUCCESSFUL, Refusal::Failed),
+        ];
+        for (status, reason) in known {
+            assert_eq!(refusal(Some(status)), reason);
+        }
+        assert_eq!(refusal(None), Refusal::Failed);
+    }
+}

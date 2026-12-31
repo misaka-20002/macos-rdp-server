@@ -20,6 +20,7 @@ use ironrdp_dvc::{encode_dvc_messages, DrdynvcClient, DvcClientProcessor, DvcEnc
 use ironrdp_egfx::client::{BitmapUpdate, GraphicsPipelineClient, GraphicsPipelineHandler as ClientHandler, Surface};
 use ironrdp_egfx::decode::{DecodedFrame, DecoderResult, H264Decoder};
 use ironrdp_graphics::clearcodec::ClearCodecEncoder;
+use ironrdp_pdu::rdp::autodetect::AutoDetectRequest;
 use ironrdp_pdu::PduResult;
 use ironrdp_rdpdr::pdu::efs::{self, CreateOptions, DeviceIoResponse, NtStatus, PrinterIoRequest, ServerDriveIoRequest};
 use ironrdp_rdpdr::pdu::{esc, RdpdrPdu};
@@ -41,11 +42,15 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use super::*;
 
 mod logon;
+mod protocol;
+mod udp_port;
 
 const PAGE: (u16, u16) = (1280, 800);
 const HEIGHT: u16 = 900;
 const ANN: u32 = 501;
 const BOB: u32 = 502;
+/// Of the clients' keyboards.
+const GERMAN: u32 = 0x407;
 /// A client without the graphics that the server needs.
 const BLIND: &str = "blind";
 
@@ -61,6 +66,8 @@ enum How {
     TwoMonitors,
     /// It takes pictures over UDP, until nothing gets through any more.
     Udp,
+    /// Its screen is larger than any that a Mac here can fill.
+    Huge,
     /// Its last connection broke.
     ComesBack(ServerAutoReconnect),
 }
@@ -79,6 +86,8 @@ enum Shown {
     /// It can come back with this when its connection breaks.
     MayComeBack(ServerAutoReconnect),
     OverUdp,
+    /// The server told it how fast the network is, in kbit/s.
+    Speed(u32),
     /// Whose desktop it was pasted or came from.
     Pasted(u8),
     Heard(u8),
@@ -264,11 +273,11 @@ fn config(name: &str, how: &How) -> Config {
         connection_type: ConnectionType::Lan,
         keyboard_type: KeyboardType::IBM_ENHANCED,
         keyboard_subtype: 0,
-        keyboard_layout: 0,
+        keyboard_layout: GERMAN,
         keyboard_functional_keys_count: 12,
         ime_file_name: String::new(),
         dig_product_id: String::new(),
-        desktop_size: ClientSize { width: PAGE.0, height: PAGE.1 },
+        desktop_size: if *how == How::Huge { ClientSize { width: 8000, height: 5000 } } else { ClientSize { width: PAGE.0, height: PAGE.1 } },
         bitmap: None,
         client_build: 0,
         client_name: name.into(),
@@ -539,6 +548,9 @@ async fn client(
             match output {
                 ActiveStageOutput::ResponseFrame(frame) => framed.write_all(&frame).await?,
                 ActiveStageOutput::DeactivateAll => anyhow::bail!("the server deactivated the client"),
+                ActiveStageOutput::AutoDetect(AutoDetectRequest::NetworkCharacteristicsResult { bandwidth_kbps: Some(speed), .. }) => {
+                    let _ = cookies.send(Shown::Speed(speed));
+                }
                 ActiveStageOutput::AutoReconnectCookie(cookie) => drop(cookies.send(Shown::MayComeBack(cookie))),
                 ActiveStageOutput::Terminate(reason) => anyhow::bail!("the session ended: {reason:?}"),
                 _ => {}
@@ -557,6 +569,8 @@ struct World {
     next: [VecDeque<u32>; 2],
     /// Of the client's monitors, as the last desktop was told.
     scales: Vec<Option<u16>>,
+    /// The client's keyboard, as the last desktop was told.
+    keyboard: u32,
 }
 
 impl World {
@@ -692,7 +706,10 @@ impl FakeDesktop {
 impl Desktop for FakeDesktop {
     fn show(&mut self, wanted: &Wanted, to: &Outgoing) {
         self.shown = Some((wanted.show, wanted.monitors.len() as u8, to.clone()));
-        self.mac.lock().unwrap().scales = wanted.monitors.iter().map(|monitor| monitor.scale).collect();
+        let mut mac = self.mac.lock().unwrap();
+        mac.scales = wanted.monitors.iter().map(|monitor| monitor.scale).collect();
+        mac.keyboard = wanted.keyboard.layout;
+        drop(mac);
         self.picture(true);
     }
     fn check(&mut self) -> Result<()> {
@@ -877,7 +894,7 @@ impl Someone {
                 Shown::Pasted(from) | Shown::Heard(from) | Shown::Sharp(from) => assert_eq!(u32::from(from) + 500, uid),
                 Shown::Folder(from) => assert_eq!(from, format!("\\{uid}")),
                 Shown::Printed(job) => assert_eq!(job, uid.to_le_bytes().repeat(50_000)),
-                Shown::Surface(..) | Shown::Picture | Shown::MayComeBack(_) | Shown::OverUdp => {}
+                Shown::Surface(..) | Shown::Picture | Shown::MayComeBack(_) | Shown::OverUdp | Shown::Speed(_) => {}
             }
         }
         let end = self.client.await.unwrap().unwrap_err().to_string();
@@ -900,6 +917,7 @@ async fn with_the_service(name: &str, work: impl AsyncFnOnce(&TheMac, SocketAddr
         card: None,
         next: Default::default(),
         scales: Vec::new(),
+        keyboard: 0,
     }));
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let address = listener.local_addr()?;
@@ -977,6 +995,7 @@ async fn a_client_comes_back_when_its_connection_breaks() -> Result<()> {
         now.gets_to(ANN, mac).await;
         assert_eq!(now.pages, 0);
         assert_eq!(mac.lock().unwrap().scales, [Some(125)]);
+        assert_eq!(mac.lock().unwrap().keyboard, GERMAN);
         assert!(now.cookie.take().is_some_and(|next| next != cookie));
         now.client.abort();
         before.client.abort();

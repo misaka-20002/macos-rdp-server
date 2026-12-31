@@ -58,6 +58,7 @@ core-graphics = { version = "0.24", features = ["highsierra"] }
 foreign-types = "0.5"
 
 [dev-dependencies]
+macrdp-rdpeudp = { path = "../../macrdp-kerberos/vendor/macrdp-rdpeudp" }
 agent = { path = "../agent" }
 manager = { path = "../manager" }
 ironrdp = { version = "0.17", features = ["session", "graphics"] }
