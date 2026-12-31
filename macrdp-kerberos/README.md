@@ -11,7 +11,7 @@ by path and runs their tests, and `server/trial.sh` builds the drivers.
 | `packaging-kerberos/microphone-driver` | The microphone and the speaker |
 | `packaging-kerberos/passkey-provider` | Passkeys |
 | `ifd-handler` | The reader of the login cards |
-| `packaging` | Icons, disk image, notarization, and removing the reader |
+| `packaging` | Icons, disk image, notarization, and installing or removing the reader by hand |
 | `vendor/macrdp-rdpeudp` | RDP over UDP |
 | `docs` | What macrdp's authors found out about macOS, clients and IronRDP |
 

@@ -341,7 +341,7 @@ sudo "/Library/Application Support/macrdp-main-service/manager" card unpair ann
 Then click "Remove…" under "Service" in the Admin Console, which also removes the drivers, and at last remove the reader:
 
 ```bash
-macrdp-kerberos/packaging/remove-ifd-handler.sh
+macrdp-kerberos/packaging/install-ifd-handler.sh --uninstall
 ```
 
 The logs stay. If the Mac isn't used any more, also delete the computer account `MAC-RDP` in the domain.
