@@ -310,7 +310,7 @@ async fn answer(bridge: &Bridge, message: &[u8], canceled: oneshot::Receiver<()>
         Ok(request) => request,
         Err(status) => return vec![status],
     };
-    tracing::info!(create, rp_id = ?request.rp_id, "security key: asking the client");
+    tracing::info!(create, "security key: asking the client");
     let result = bridge.ask(request, id, PROMPT_TIMEOUT, canceled).await;
     let answer = match &result {
         Ok(reply) => response(create, &reply.response),

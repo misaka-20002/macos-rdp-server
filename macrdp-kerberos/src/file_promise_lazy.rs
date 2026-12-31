@@ -203,7 +203,7 @@ declare_class!(
                 match res {
                     Ok(()) => {
                         *done = true;
-                        info!(id, path = ?state.dst, "lazy paste: bytes written");
+                        info!(id, "lazy paste: bytes written");
                     }
                     Err(e) => {
                         warn!(id, error = %e, "lazy paste: download failed; removing temp file");
@@ -300,7 +300,7 @@ pub fn spawn_lazy_paste(
         let dst = match crate::file_promise::resolve_dest(&dir, &e) {
             Some(p) => p,
             None => {
-                warn!(name = %e.name, "lazy paste: rejecting entry with unsafe relative_path");
+                warn!("lazy paste: rejecting entry with unsafe relative_path");
                 return false;
             }
         };

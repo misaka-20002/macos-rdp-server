@@ -1675,23 +1675,17 @@ impl<R: Role> Cliprdr<R> {
                 };
 
                 if file.name.is_empty() {
-                    warn!(name = %file.name, "Skipping file with empty name");
+                    warn!("Skipping file with empty name");
                     false
                 } else if MAX_FILENAME_LEN < wire_len {
                     warn!(
-                        name = %file.name,
-                        path = ?file.relative_path,
                         wire_length = wire_len,
                         max_length = MAX_FILENAME_LEN,
                         "Skipping file with wire name exceeding maximum length"
                     );
                     false
                 } else if file_clip_no_file_paths && wire_is_absolute {
-                    warn!(
-                        name = %file.name,
-                        path = ?file.relative_path,
-                        "Skipping file with absolute path (CB_FILECLIP_NO_FILE_PATHS is set)"
-                    );
+                    warn!("Skipping file with absolute path (CB_FILECLIP_NO_FILE_PATHS is set)");
                     false
                 } else {
                     true
@@ -1906,6 +1900,8 @@ impl<R: Role> SvcProcessor for Cliprdr<R> {
                                 // Sanitize file paths to prevent path traversal attacks while
                                 // preserving safe relative directory structure.
                                 // A malicious remote could send names like "../../../etc/passwd".
+                                // (macrdp 46) The names are a part of what was copied, so the log only counts them.
+                                let mut sanitized_files = 0usize;
                                 for file in &mut file_list.files {
                                     if let Some(sanitized) = sanitize_file_path(&file.name) {
                                         // Compare components directly to detect changes
@@ -1916,25 +1912,17 @@ impl<R: Role> SvcProcessor for Cliprdr<R> {
                                                 (Some(a), Some(b)) => a != b,
                                                 _ => true,
                                             };
-                                        if changed {
-                                            warn!(
-                                                original = %file.name,
-                                                sanitized_name = %sanitized.name,
-                                                sanitized_path = ?sanitized.relative_path,
-                                                "Sanitized potentially dangerous file path from remote"
-                                            );
-                                        }
+                                        sanitized_files += usize::from(changed);
                                         file.name = sanitized.name;
                                         file.relative_path = sanitized.relative_path;
                                     } else {
-                                        warn!(
-                                            original = %file.name,
-                                            "Rejecting file with invalid name from remote"
-                                        );
+                                        warn!("Rejecting file with invalid name from remote");
                                         file.name = String::from("unnamed_file");
                                         file.relative_path = None;
                                     }
                                 }
+                                // Every file in a folder counts: its path is split off here.
+                                debug!(sanitized_files, "Split or sanitized file paths from remote");
 
                                 debug!(
                                     file_count = file_list.files.len(),

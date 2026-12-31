@@ -577,7 +577,7 @@ impl Bridge {
             build_request(create, options, cancellation_id, random_id()).map_err(invalid)?;
         // Later than the client's own limit, so that normally it reports.
         let wait = Duration::from_millis(timeout_ms(options) + 5_000);
-        tracing::info!(create, rp_id = ?request.rp_id, "WebAuthn: asking the client");
+        tracing::info!(create, "WebAuthn: asking the client");
         let result = match self.ask(request, cancellation_id, wait, canceled).await {
             Ok(reply) => build_credential(&ceremony, &reply),
             Err(Refusal::Canceled) => return Err(dom("AbortError", "canceled")),

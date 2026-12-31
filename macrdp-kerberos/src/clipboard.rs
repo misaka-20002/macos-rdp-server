@@ -105,17 +105,6 @@ enum RemotePlan {
 /// degrading to an `<img>` tag: plain text, then one rich format (HTML
 /// preferred — browsers only offer HTML, and it's usually the smaller), then
 /// one image (DIBV5 preferred over DIB for colour).
-/// A short, escaped prefix of a rejected clipboard payload for the log, so a
-/// client that answers with something unexpected can be diagnosed without a
-/// packet capture. Bounded, and escaped so it can't inject log lines.
-fn payload_preview(data: &[u8]) -> String {
-    data.iter()
-        .take(64)
-        .flat_map(|&b| std::ascii::escape_default(b))
-        .map(char::from)
-        .collect()
-}
-
 fn plan_remote_fetch(formats: &[ClipboardFormat], rich: bool) -> RemotePlan {
     let named = |name: &str| {
         formats
@@ -1326,7 +1315,7 @@ fn serve_file_contents(
     request: &FileContentsRequest,
 ) -> Option<FileContentsResponse<'static>> {
     let meta = std::fs::metadata(path)
-        .map_err(|e| warn!(?path, "metadata failed: {e}"))
+        .map_err(|e| warn!("metadata of a copied file failed: {e}"))
         .ok()?;
     // Directories appear in FILEGROUPDESCRIPTORW so the client can render
     // them in the paste UI, but they aren't byte-readable. Phase 3 (if
@@ -1350,7 +1339,7 @@ fn serve_file_contents(
     }
     if request.flags.contains(FileContentsFlags::RANGE) {
         let bytes = read_file_range(path, request.position, request.requested_size)
-            .map_err(|e| warn!(?path, "read failed: {e}"))
+            .map_err(|e| warn!("reading a copied file failed: {e}"))
             .ok()?;
         debug!(
             stream = request.stream_id,
@@ -1400,8 +1389,6 @@ fn build_file_copy(entries: Vec<pb::FileEntry>) -> (Vec<FileDescriptor>, Vec<Pat
         // Skip them here instead, so both lists stay aligned.
         if !descriptor_fits_wire(&e.name, e.relative_path.as_deref()) {
             warn!(
-                name = %e.name,
-                relative_path = ?e.relative_path,
                 "not offering a file the client can't receive (empty, too long, or an absolute path)"
             );
             continue;
@@ -1981,7 +1968,6 @@ impl CliprdrBackend for MacCliprdrBackend {
                 Some(html) => self.fetch.got.html = Some(html),
                 None => warn!(
                     len = data.len(),
-                    preview = %payload_preview(data),
                     "remote HTML Format payload had no markup"
                 ),
             },
@@ -1989,7 +1975,6 @@ impl CliprdrBackend for MacCliprdrBackend {
                 Some(rtf) => self.fetch.got.rtf = Some(rtf),
                 None => warn!(
                     len = data.len(),
-                    preview = %payload_preview(data),
                     "remote Rich Text Format payload isn't RTF"
                 ),
             },
@@ -2254,7 +2239,7 @@ mod pb {
             let meta = match std::fs::symlink_metadata(&path) {
                 Ok(m) => m,
                 Err(e) => {
-                    tracing::warn!(?path, "metadata failed for pasteboard item: {e}");
+                    tracing::warn!("metadata failed for pasteboard item: {e}");
                     continue;
                 }
             };

@@ -204,7 +204,7 @@ pub fn spawn_remote_paste(
             let dst = match resolve_dest(&dir, &e) {
                 Some(p) => p,
                 None => {
-                    warn!(name = %e.name, "rejecting entry with unsafe relative_path");
+                    warn!("rejecting entry with unsafe relative_path");
                     return;
                 }
             };
@@ -260,7 +260,7 @@ pub fn spawn_remote_paste(
                     debug!(name = %e.name, dest = ?dst, "downloaded remote file");
                 }
                 Err(err) => {
-                    warn!(name = %e.name, "download failed: {err}");
+                    warn!("download failed: {err}");
                     return;
                 }
             }
@@ -499,7 +499,7 @@ pub async fn fetch_one_file(
     // it runs, as for AirDrop or a browser download. Finder carries the
     // attribute along when it copies the file to where it was pasted.
     if let Err(e) = quarantine(dst) {
-        tracing::warn!(path = ?dst, error = %e, "could not mark a pasted file as downloaded");
+        tracing::warn!(error = %e, "could not mark a pasted file as downloaded");
     }
     let file = Arc::new(file);
 
