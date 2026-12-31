@@ -4,7 +4,7 @@
 > client-redirected webcam now presents as a real macOS camera. This document is kept
 > as the original *research/scoping* record (written 2026-07-16, before any code) and
 > is **no longer the source of truth for how it works**. For that, see:
-> **camera-extension-setup.md** (setup + the four silent
+> **[camera-extension-setup.md](camera-extension-setup.md)** (setup + the four silent
 > CoreMediaIO failure modes — read this before touching the camera code),
 > features.md (what it does), architecture.md
 > (the module map), and the vendored `ironrdp-server` divergence (19) log.
