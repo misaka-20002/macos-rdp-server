@@ -514,8 +514,7 @@ on() {
     rm -rf "$D/Session Agent.app"
     for file in "Session Agent.app" manager connection service.sh; do mv -f "$D/new/$file" "$D/$file"; done
     rmdir "$D/new"
-    # Everything else is ready by now. mstsc tries to come back at once; if nobody listens for a second or so, its next try
-    # was seen to come only 8 seconds later.
+    # Everything else is ready by now, so nobody listens only for a moment.
     gone "system/$CONNECTION"
     start
     trap - EXIT
