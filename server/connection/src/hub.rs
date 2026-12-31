@@ -52,7 +52,8 @@ pub enum FromClient {
     Ready(Graphics),
     /// The size of its window, or its monitors.
     Window(Layout),
-    Seen { number: u32, silent: bool },
+    /// `arrived` is when it had got there, if that is known: the client needs time for it after that.
+    Seen { number: u32, silent: bool, arrived: Option<Instant> },
     Key(KeyboardEvent),
     Mouse(MouseEvent),
     TouchScreen { fingers: u16 },
@@ -355,8 +356,8 @@ impl Hub {
                     stage.window_changes(window);
                     None
                 }
-                FromClient::Seen { number, silent } => {
-                    stage.seen(number, silent);
+                FromClient::Seen { number, silent, arrived } => {
+                    stage.seen(number, silent, arrived);
                     None
                 }
                 FromClient::Key(event) => stage.key(&event),

@@ -368,6 +368,11 @@ impl RdpeudpState {
         ))
     }
 
+    /// How many packets the peer has not acknowledged, sent or not.
+    pub fn waiting(&self) -> usize {
+        self.out_queue.len() + self.unacked.iter().filter(|e| !e.acked).count()
+    }
+
     pub fn is_established(&self) -> bool {
         self.state == ConnState::Established
     }

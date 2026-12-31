@@ -6,6 +6,7 @@
 //! See ../docs/main-service-design.zh.md.
 
 use std::net::SocketAddr;
+use std::os::fd::AsFd as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -327,6 +328,8 @@ async fn serve(stream: TcpStream, security: Security, udp: Option<Arc<Udp>>, eve
     let way = Arc::new(udp.as_deref().map(Udp::way).unwrap_or_default());
     let mut server = server(address, security, &who, Arc::clone(&ready), &way, &events);
     way.measure(&mut server, &stream);
+    // Closed with the session, or the client would wait for its end.
+    let line = stream.as_fd().try_clone_to_owned().ok();
     // The client knows from the start how good the network is, and not only after the first large picture that it answers
     // for. Far away, this would hold up the desktop for a second or two.
     if way.round_trip().is_some_and(|way| way < speed::NEAR) {
@@ -360,6 +363,7 @@ async fn serve(stream: TcpStream, security: Security, udp: Option<Arc<Udp>>, eve
         let events = server.event_sender().clone();
         tokio::select! {
             end = server.run_connection_session(pending) => end,
+            never = way.watch(line) => match never {},
             never = measure_network(events) => match never {},
         }
     };

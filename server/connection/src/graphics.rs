@@ -98,8 +98,8 @@ impl GraphicsPipelineHandler for Handler {
 
     fn on_frame_ack(&mut self, frame_id: u32, queue_depth: u32, _total_frames_decoded: u32) {
         let silent = queue_depth == NO_MORE_CONFIRMATIONS;
-        self.way.seen(frame_id, silent);
-        self.events.send(FromClient::Seen { number: frame_id, silent });
+        let arrived = self.way.seen(frame_id, silent);
+        self.events.send(FromClient::Seen { number: frame_id, silent, arrived });
     }
 
     /// Only for the log: an mstsc that connects again from the same window can take all pictures and stay black.
@@ -291,6 +291,10 @@ impl Client for Graphics {
 
     fn round_trip(&self) -> Option<Duration> {
         self.way.round_trip()
+    }
+
+    fn has_arrived(&self, number: u32) -> bool {
+        self.way.has_arrived(number)
     }
 
     fn is_blank(&mut self) -> bool {

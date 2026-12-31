@@ -42,6 +42,10 @@ pub trait Client {
     fn is_blank(&mut self) -> bool;
     /// To the client and back, measured before the login. None if that isn't known.
     fn round_trip(&self) -> Option<Duration>;
+    /// Whether the client has got this picture, as far as that is known. It may not have shown it yet.
+    fn has_arrived(&self, _number: u32) -> bool {
+        false
+    }
     fn pointer(&mut self, pointer: Pointer);
     /// All pictures of a monitor have the same size. The number of this one, or None if it wasn't sent.
     fn picture(&mut self, monitor: usize, size: (u16, u16), areas: &[Area], h264: &[u8]) -> Option<u32>;
@@ -365,8 +369,9 @@ impl<C: Client> Stage<C> {
         }
     }
 
-    /// The client has decoded this picture and those before it. `silent` if it won't confirm the next ones.
-    pub fn seen(&mut self, number: u32, silent: bool) {
+    /// The client has decoded this picture and those before it. It `arrived` before that, if that is known. `silent` if it
+    /// won't confirm the next ones.
+    pub fn seen(&mut self, number: u32, silent: bool, arrived: Option<Instant>) {
         if self.first == Some(number) {
             self.first = None;
             // service.sh looks for this after an update.
@@ -382,7 +387,7 @@ impl<C: Client> Stage<C> {
             self.answer(unseen);
         }
         let pictures: Vec<_> = seen.iter().filter_map(|unseen| unseen.speed).collect();
-        if !silent && self.speed.seen(&pictures) {
+        if !silent && self.speed.seen(&pictures, arrived) {
             self.new_bitrate();
         }
     }
@@ -391,7 +396,7 @@ impl<C: Client> Stage<C> {
     pub fn tick(&mut self) -> Option<u32> {
         while let Some(unseen) = self.unseen.pop_front_if(|unseen| unseen.sent.elapsed() > UNSEEN) {
             self.answer(&unseen);
-            if unseen.speed.is_some_and(|picture| self.speed.lost(picture)) {
+            if !self.client.has_arrived(unseen.number) && unseen.speed.is_some_and(|picture| self.speed.lost(picture)) {
                 self.new_bitrate();
             }
         }
@@ -636,7 +641,7 @@ mod tests {
         stage.agent_says(501, &picture(1, false), &[3]);
         assert_eq!(*log.borrow(), ["desktop 800x600", "picture 2", "picture 3"]);
         assert_eq!(told(&mut agent), []);
-        stage.seen(2, false);
+        stage.seen(2, false, None);
         assert_eq!(told(&mut agent), [SEEN, SEEN]);
     }
 
@@ -718,7 +723,7 @@ mod tests {
         stage.agent_says(501, &picture(0, true), &[2]);
         stage.agent_says(501, &picture(1, false), &[3]);
         assert_eq!(*log.borrow(), ["desktop 1440x600", "picture 1 of 1", "picture 2", "picture 3 of 1"]);
-        stage.seen(2, false);
+        stage.seen(2, false, None);
         assert_eq!(told(&mut agent), [ToAgent::Seen { monitor: 1 }, ToAgent::Seen { monitor: 0 }]);
     }
 
@@ -750,7 +755,7 @@ mod tests {
         assert_eq!(*log.borrow(), ["desktop 800x600", "picture 1", "sharp 2", "picture 4"]);
         // The picture had to wait for them, whatever the network.
         assert_eq!(stage.unseen.iter().map(|unseen| unseen.speed.is_some()).collect::<Vec<_>>(), [true, false, false]);
-        stage.seen(3, false);
+        stage.seen(3, false, None);
         assert_eq!(told(&mut agent), [SEEN, SEEN, ToAgent::SeenSharp { monitor: 0 }]);
         // Without an answer, and behind a page.
         stage.agent_says(501, &sharp(1), &[5]);
@@ -774,10 +779,10 @@ mod tests {
         stage.agent_says(501, &picture(1, false), &[3]);
         stage.agent_says(501, &picture(1, false), &[4]);
         assert_eq!(told(&mut agent), []);
-        stage.seen(1, false);
+        stage.seen(1, false, None);
         assert_eq!(told(&mut agent), [SEEN]);
         // With the last ones, there is nothing left to tell twice.
-        stage.seen(4, false);
+        stage.seen(4, false, None);
         assert_eq!(told(&mut agent), [SEEN]);
     }
 
@@ -787,13 +792,13 @@ mod tests {
         let large = vec![1; 60_000];
         stage.agent_says(501, &picture(1, true), &large);
         advance(Duration::from_millis(20)).await;
-        stage.seen(1, false);
+        stage.seen(1, false, None);
         let mut bitrate = speed::START;
         // The first two seconds don't count.
         for number in 2..30 {
             stage.agent_says(501, &picture(1, false), &large);
             advance(Duration::from_millis(200)).await;
-            stage.seen(number, false);
+            stage.seen(number, false, None);
             for message in told(&mut agent) {
                 if let ToAgent::Bitrate { bitrate: new } = message {
                     assert!(new < bitrate);
@@ -832,7 +837,7 @@ mod tests {
         advance(UNSEEN * 2).await;
         stage.tick();
         assert_eq!(told(&mut agent).last(), Some(&SEEN));
-        stage.seen(1, true);
+        stage.seen(1, true, None);
         stage.agent_says(501, &picture(1, false), &[2]);
         assert_eq!(told(&mut agent), [SEEN]);
     }

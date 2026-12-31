@@ -1,4 +1,5 @@
-//! How much the pictures may take of the network, from how soon the client confirms them.
+//! How much the pictures may take of the network, from how soon they arrive, or how soon the client confirms them if
+//! nobody knows when they arrived.
 //!
 //! A picture that waits behind others comes late. What counts is how much later than the fastest one, so a long way to the
 //! client alone changes nothing. The agent never has more than a few pictures on the way ([`link::IN_FLIGHT`]), so a slow
@@ -49,6 +50,8 @@ struct Period {
     from: Option<Instant>,
     confirmations: u32,
     late: Duration,
+    /// What the client took for them after they had arrived.
+    shows: Duration,
     bytes: u64,
     /// While these were on the way.
     busy: Duration,
@@ -121,10 +124,12 @@ impl Speed {
         (self.first, self.confirmed, self.period, self.slow) = (None, None, Period::default(), 0);
     }
 
-    /// The client has confirmed these with one message. True if the bitrate changes.
-    pub fn seen(&mut self, pictures: &[Picture]) -> bool {
+    /// The client has confirmed these with one message, and the last one had `arrived` before. True if the bitrate changes.
+    pub fn seen(&mut self, pictures: &[Picture], arrived: Option<Instant>) -> bool {
         let (Some(first), Some(last)) = (pictures.first(), pictures.last()) else { return false };
-        let now = Instant::now();
+        // A client that needs long to show a picture would need as long for a smaller one.
+        let now = arrived.unwrap_or_else(Instant::now).max(last.sent);
+        let shows = now.elapsed();
         let took = now - last.sent;
         if now - self.fastest_since > FASTEST {
             (self.fastest, self.fastest_since) = ((None, self.fastest.0), now);
@@ -142,6 +147,7 @@ impl Speed {
         let from = *period.from.get_or_insert(before.map_or(first.sent, |before| before.max(first.sent)));
         period.confirmations += 1;
         period.late += took - fastest.min(took);
+        period.shows += shows;
         let on_the_way = first.sent + fastest;
         period.busy += now.saturating_duration_since(before.map_or(on_the_way, |before| before.max(on_the_way)));
         for picture in pictures {
@@ -183,7 +189,8 @@ impl Speed {
             // A quiet desktop would stay blurred otherwise.
             return self.change((f64::from(self.bitrate) * if used { 1.15 } else { 1.3 }).min(self.start.into()));
         }
-        used && self.change(f64::from(self.bitrate) * 1.15)
+        // Even larger ones may be too much for a slow client.
+        used && period.shows / period.confirmations < DECODES && self.change(f64::from(self.bitrate) * 1.15)
     }
 
     /// The client took too long for a picture. True if the bitrate changes.
@@ -217,9 +224,12 @@ mod tests {
         speed: Speed,
         round_trip: Duration,
         bits: f64,
-        /// Pictures, and when their confirmations come.
-        on_the_way: VecDeque<(Picture, Instant)>,
+        /// Pictures, when they arrive, and when their confirmations come.
+        on_the_way: VecDeque<(Picture, Instant, Instant)>,
         free: Instant,
+        /// The client takes this long for a picture, one after the other, and somebody knows when it had arrived.
+        shows: Option<Duration>,
+        shown_at: Instant,
         /// The part of the bitrate that the pictures use.
         moves: f64,
         shown: u32,
@@ -229,13 +239,15 @@ mod tests {
         fn new(bits: f64, round_trip: u64) -> Self {
             let round_trip = Duration::from_millis(round_trip);
             let speed = Speed::new(Some(round_trip));
-            Self { speed, round_trip, bits, on_the_way: VecDeque::new(), free: Instant::now(), moves: 1.0, shown: 0 }
+            Self { speed, round_trip, bits, on_the_way: VecDeque::new(), free: Instant::now(), shows: None, shown_at: Instant::now(), moves: 1.0, shown: 0 }
         }
 
         fn send(&mut self, bytes: usize, key: bool) {
             let sent = Instant::now();
             self.free = self.free.max(sent) + Duration::from_secs_f64(bytes as f64 * 8.0 / self.bits);
-            self.on_the_way.push_back((Picture { sent, bytes, key }, self.free + self.round_trip));
+            let arrives = self.free + self.round_trip;
+            self.shown_at = self.shown_at.max(arrives) + self.shows.unwrap_or_default();
+            self.on_the_way.push_back((Picture { sent, bytes, key }, arrives, self.shown_at));
         }
 
         /// The longest wait of the last second.
@@ -244,12 +256,12 @@ mod tests {
             let mut longest = Duration::ZERO;
             for tick in 0..seconds * 1000 {
                 tokio::time::advance(Duration::from_millis(1)).await;
-                while let Some((picture, _)) = self.on_the_way.pop_front_if(|(_, at)| *at <= Instant::now()) {
+                while let Some((picture, arrived, _)) = self.on_the_way.pop_front_if(|(.., at)| *at <= Instant::now()) {
                     self.shown += 1;
                     if start.elapsed() > Duration::from_secs(seconds - 1) {
                         longest = longest.max(picture.sent.elapsed());
                     }
-                    self.speed.seen(&[picture]);
+                    self.speed.seen(&[picture], self.shows.map(|_| arrived));
                 }
                 if tick % 17 == 0 && self.on_the_way.len() < link::IN_FLIGHT + self.speed.ahead() {
                     let bytes = f64::from(self.speed.bitrate()) * self.moves / 8.0 / FPS as f64;
@@ -281,6 +293,23 @@ mod tests {
         network.round_trip = Duration::from_millis(130);
         network.runs(30).await;
         assert!(network.speed.bitrate() > START, "{}", network.speed.bitrate());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_way_to_a_slow_client_counts() {
+        for shows in [30, 60, 150] {
+            let mut network = Network::new(1e8, 5);
+            network.shows = Some(Duration::from_millis(shows));
+            network.runs(30).await;
+            assert!(network.speed.bitrate() >= START, "{shows}: {}", network.speed.bitrate());
+            network.bits = 3e6;
+            network.runs(20).await;
+            // The slower the client, the fewer pictures there are, which can be larger.
+            assert!(network.speed.bitrate() < START / 2, "{shows}: {}", network.speed.bitrate());
+            network.bits = 1e8;
+            network.runs(20).await;
+            assert!(network.speed.bitrate() >= START, "{shows}: {}", network.speed.bitrate());
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -357,7 +386,7 @@ mod tests {
         let mut speed = Speed::new(None);
         let picture = Picture { sent: Instant::now(), bytes: 1000, key: false };
         assert!(!speed.lost(picture));
-        speed.seen(&[picture]);
+        speed.seen(&[picture], None);
         assert!(speed.lost(picture));
         // Those from before this change don't count again.
         tokio::time::advance(PERIOD).await;

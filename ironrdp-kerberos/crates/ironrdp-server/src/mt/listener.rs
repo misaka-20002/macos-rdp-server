@@ -37,7 +37,7 @@ use std::io::Read as _;
 use std::io::Write as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use macrdp_rdpeudp::datagram::Datagram;
 use macrdp_rdpeudp::pdu::FecFlags;
@@ -171,6 +171,7 @@ fn sniff_dtls_client_hello(datagram: &[u8]) -> Option<[u8; 2]> {
 /// task; dropping the listener aborts it (and closes the socket).
 pub struct UdpMultitransportListener {
     local_addr: SocketAddr,
+    waiting: Arc<AtomicUsize>,
     task: JoinHandle<()>,
 }
 
@@ -215,8 +216,10 @@ impl UdpMultitransportListener {
             tunnel_handoff = tunnel_rx.is_some(),
             "RDPEUDP multitransport listener bound"
         );
+        let waiting = Arc::new(AtomicUsize::new(0));
         let task = tokio::spawn(run_recv_loop(
             Arc::clone(&socket),
+            Arc::clone(&waiting),
             cfg,
             tls_config,
             cookie_registry,
@@ -224,7 +227,16 @@ impl UdpMultitransportListener {
             dtls_config,
             congestion_retransmits,
         ));
-        Ok(Self { local_addr, task })
+        Ok(Self {
+            local_addr,
+            waiting,
+            task,
+        })
+    }
+
+    /// How many packets the clients have not acknowledged, over all of them.
+    pub fn waiting(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.waiting)
     }
 
     /// The actual bound address (useful when binding to an ephemeral `:0` port).
@@ -696,6 +708,7 @@ fn handle_emt_tunnel(
 
 async fn run_recv_loop(
     socket: Arc<UdpSocket>,
+    waiting: Arc<AtomicUsize>,
     cfg: ListenerConfig,
     tls_config: Option<Arc<ServerConfig>>,
     cookie_registry: Option<CookieRegistry>,
@@ -790,6 +803,7 @@ async fn run_recv_loop(
     retransmit_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
+        waiting.store(peers.values().map(|peer| peer.sm.waiting()).sum(), Ordering::Relaxed);
         // (M5c) The recv loop is now bidirectional: it reads inbound datagrams AND
         // ships server-originated channel data (EGFX over the tunnel). When no
         // handoff channel is wired, the outbound arm is a never-ready future, so
