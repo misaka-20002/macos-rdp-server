@@ -14,7 +14,7 @@ Mac desktop, one at a time. They connect with Remote Desktop Connection (`mstsc`
 - **Changing over:** whoever comes sees a page, and can ask the person who uses the Mac for it. Programs keep running.
 - **On the desktop:** the size of the client's window, its pointer shapes, keyboard, mouse and touch screen, clipboard with
   files, sound, and the client's drives, printers, microphone, camera, passkeys and security keys.
-- **Several monitors:** with "Use all my monitors" in mstsc, the Mac has a display for each of them. Not tried on a Mac yet.
+- **Several monitors:** with "Use all my monitors" in mstsc, the Mac has a display for each of them.
 - **Not there:** the client's smart cards and USB devices.
 - **Updates:** if nobody gets to a desktop within 10 minutes, the version from before comes back by itself.
 
