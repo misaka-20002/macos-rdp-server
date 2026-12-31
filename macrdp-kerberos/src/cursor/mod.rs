@@ -11,6 +11,8 @@
 //! becomes a fully transparent image; the client then gets the hidden system
 //! pointer instead of a transparent bitmap. An app that captures the mouse
 //! (UTM) leaves the image as it is, and only `CGCursorIsVisible` tells.
+//! macOS also says so after a key, and for a second or more after the mouse
+//! moves again. Then the client keeps the pointer.
 //! While macOS asks for a password, the pointer is never hidden: its password
 //! window was seen in front with the pointer hidden for more than a minute,
 //! and nobody could find the field or the buttons.
@@ -32,6 +34,12 @@ pub mod moves;
 mod private_api;
 
 use ironrdp_server::DisplayUpdate;
+
+/// Whether a key made macOS hide the pointer, and not an app that the mouse went into. From the seconds since each.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn hidden_by_key(since_key: f64, since_move: f64) -> bool {
+    since_key < 0.5 || since_key < since_move
+}
 
 pub struct CursorState {
     #[cfg(target_os = "macos")]
@@ -100,7 +108,7 @@ mod macos {
     use core_foundation::base::{CFType, TCFType};
     use core_foundation::dictionary::CFDictionary;
     use core_foundation::string::CFString;
-    use core_graphics::event::CGEvent;
+    use core_graphics::event::{CGEvent, CGEventType};
     use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
     use core_graphics::window::{
         copy_window_info, kCGNullWindowID, kCGWindowListExcludeDesktopElements,
@@ -131,6 +139,8 @@ mod macos {
         diag_logged: bool,
         /// Whether macOS was asking for a password, and when that was looked up.
         password_window: Option<(bool, Instant)>,
+        /// While macOS says that the cursor is hidden: whether a key did that.
+        hidden_by_key: Option<bool>,
     }
 
     // CGEventSource is a CF type — thread-safe by Apple convention, single-
@@ -161,6 +171,7 @@ mod macos {
                 cursor_scale,
                 diag_logged: false,
                 password_window: None,
+                hidden_by_key: None,
             })
         }
 
@@ -236,7 +247,18 @@ mod macos {
             let Some(cursor) = (unsafe { read_cursor_bitmap() }) else {
                 return;
             };
-            let shown = unsafe { CGCursorIsVisible() } != 0;
+            let shown = if unsafe { CGCursorIsVisible() } != 0 {
+                self.hidden_by_key = None;
+                true
+            } else {
+                // What hid it doesn't change until it is shown again.
+                *self.hidden_by_key.get_or_insert_with(|| {
+                    let since = |event| unsafe {
+                        CGEventSourceSecondsSinceLastEventType(CGEventSourceStateID::CombinedSessionState, event)
+                    };
+                    super::hidden_by_key(since(CGEventType::KeyDown), since(CGEventType::MouseMoved))
+                })
+            };
             let has_image = !fully_transparent(&cursor.0);
             let cursor = match (shown && has_image) || self.password_window() {
                 true if has_image => Some(cursor),
@@ -591,6 +613,7 @@ mod macos {
         /// Deprecated without a replacement. It also knows when another
         /// process hides the cursor (measured on macOS 27.3 with UTM).
         fn CGCursorIsVisible() -> u32;
+        fn CGEventSourceSecondsSinceLastEventType(state: CGEventSourceStateID, event: CGEventType) -> f64;
     }
 
     /// SecurityAgent has a window only while it asks for something.
@@ -665,6 +688,15 @@ mod macos {
                 grown < 100 * 1024 * 1024,
                 "{READS} cursor reads left {grown} bytes allocated"
             );
+        }
+
+        #[test]
+        fn typing_does_not_hide_the_client_s_pointer() {
+            use super::super::hidden_by_key;
+            assert!(hidden_by_key(0.1, 60.0));
+            assert!(hidden_by_key(0.1, 0.0), "the mouse moves meanwhile");
+            assert!(hidden_by_key(5.0, 60.0), "looked at late");
+            assert!(!hidden_by_key(5.0, 0.0), "the mouse went into a window of UTM");
         }
 
         #[test]
