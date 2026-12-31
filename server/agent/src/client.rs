@@ -137,7 +137,7 @@ impl Client {
                     touch.touch(TouchEventPdu::new(0, vec![frame]));
                 }
             }
-            ToAgent::Show { .. } | ToAgent::Hide | ToAgent::Seen { .. } | ToAgent::SeenSharp { .. } | ToAgent::Bitrate { .. } | ToAgent::Sound | ToAgent::Clipboard(_) | ToAgent::Watch(_) | ToAgent::Microphone { .. } | ToAgent::Camera { .. } | ToAgent::Drives | ToAgent::Printers | ToAgent::Worked { .. } | ToAgent::Authenticator | ToAgent::Authenticated { .. } => {}
+            ToAgent::Show { .. } | ToAgent::Hide | ToAgent::Seen { .. } | ToAgent::SeenSharp { .. } | ToAgent::Bitrate { .. } | ToAgent::Sound { .. } | ToAgent::Clipboard(_) | ToAgent::Watch(_) | ToAgent::Microphone { .. } | ToAgent::Camera { .. } | ToAgent::Drives | ToAgent::Printers | ToAgent::Worked { .. } | ToAgent::Authenticator | ToAgent::Authenticated { .. } => {}
         }
     }
 }

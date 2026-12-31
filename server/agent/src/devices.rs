@@ -2,20 +2,22 @@
 //! device on threads of its own; this connects it with the client while the desktop is shown.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ironrdp_cliprdr::backend::{CliprdrBackend, CliprdrBackendFactory as _};
 use ironrdp_rdpsnd::pdu::{AudioFormat, WaveFormat};
-use ironrdp_server::{AudinSampleSink, CameraSampleSink, ServerEvent, ServerEventSender as _};
+use ironrdp_server::{AudinSampleSink, AudioWave, CameraSampleSink, ServerEvent, ServerEventSender as _};
 use link::clipboard::Message;
 use link::drive::Refusal;
 use link::{FromAgent, Recorder};
 use tokio::runtime::Runtime;
-use tokio::sync::mpsc::{channel, unbounded_channel};
+use tokio::sync::mpsc::{channel, unbounded_channel, Receiver};
 use tracing::{error, info, warn};
 
 use agent::serve::Outgoing;
 
+use crate::aac::AacEncoder;
 use crate::audio::Tap;
 use crate::asks::Asks;
 use crate::authenticator::Authenticator;
@@ -31,6 +33,33 @@ fn alone<T>(what: &str, work: impl FnOnce() -> T) -> Option<T> {
         error!("the {what} failed, and is off");
     }
     done.ok()
+}
+
+/// Sends the sound to the client until there is no more. What can't be compressed goes as it is.
+fn send_sound(mut sound: Receiver<AudioWave>, compress: &AtomicBool, permit: u32, to: &Outgoing) {
+    let (mut encoder, mut fails) = (None, false);
+    while let Some((pcm, ..)) = sound.blocking_recv() {
+        if fails || !compress.load(Ordering::Relaxed) {
+            encoder = None;
+        } else if encoder.is_none() {
+            encoder = AacEncoder::new(44_100, 2, link::SOUND).inspect_err(|_| fails = true).ok();
+            info!(works = !fails, "compressing the sound");
+        }
+        let (compressed, parts) = match encoder.as_mut().map(|encoder| encoder.encode(&pcm)) {
+            Some(Ok(packets)) => (true, packets),
+            Some(Err(error)) => {
+                warn!(%error, "the sound can't be compressed");
+                fails = true;
+                (false, vec![pcm])
+            }
+            None => (false, vec![pcm]),
+        };
+        for part in parts {
+            if to.send((FromAgent::Sound { permit, compressed }, part)).is_err() {
+                return;
+            }
+        }
+    }
 }
 
 /// Who gets what the desktop's clipboard says.
@@ -102,7 +131,8 @@ impl Clipboard {
 
 pub struct Devices {
     clipboard: Option<Clipboard>,
-    sound: Option<Tap>,
+    /// With whether it has to be compressed.
+    sound: Option<(Tap, Arc<AtomicBool>)>,
     asks: Asks,
     drives: Option<Drives>,
     printers: Option<Printers>,
@@ -182,20 +212,16 @@ impl Devices {
     }
 
     /// The Mac's sound goes to the client from now on. `display` is the one that is shown.
-    pub fn sound(&mut self, display: u32, permit: u32, to: &Outgoing) {
-        if self.sound.is_some() {
+    pub fn sound(&mut self, display: u32, compressed: bool, permit: u32, to: &Outgoing) {
+        if let Some((_, compress)) = &self.sound {
+            compress.store(compressed, Ordering::Relaxed);
             return;
         }
-        let (out, mut sound) = channel(50);
-        self.sound = alone("sound", || Tap::new(display, out));
-        let to = to.clone();
-        tokio::spawn(async move {
-            while let Some((sound, ..)) = sound.recv().await {
-                if to.send((FromAgent::Sound { permit }, sound)).is_err() {
-                    return;
-                }
-            }
-        });
+        let (out, sound) = channel(50);
+        let compress = Arc::new(AtomicBool::new(compressed));
+        let (wanted, to) = (Arc::clone(&compress), to.clone());
+        self.sound = alone("sound", || Tap::new(display, out)).map(|tap| (tap, compress));
+        std::thread::spawn(move || send_sound(sound, &wanted, permit, &to));
     }
 
     /// The client may have it, and wants to know when it is used.

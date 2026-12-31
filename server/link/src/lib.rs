@@ -20,7 +20,10 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 /// Both sides have to have the same.
-pub const VERSION: u32 = 16;
+pub const VERSION: u32 = 17;
+
+/// Bits per second of the compressed sound, which mstsc takes only at certain rates.
+pub const SOUND: u32 = 128_000;
 
 /// A check of a Mac with many accounts has a long answer.
 const MAX_VALUE: usize = 1024 * 1024;
@@ -121,8 +124,9 @@ pub enum ToAgent {
     Fingers(Vec<Finger>),
     /// 120 is one notch. Up and right are positive.
     Wheel { x: i16, y: i16 },
-    /// Send the sound too, instead of playing it on the Mac, until [`Self::Hide`].
-    Sound,
+    /// Send the sound too, instead of playing it on the Mac, until [`Self::Hide`]. It can come again to change
+    /// `compressed`.
+    Sound { compressed: bool },
     /// For as long as the desktop is shown.
     Clipboard(clipboard::Message),
     /// The client may have one of these. Say with [`FromAgent::InUse`] when an app starts or stops using the Mac's, for as
@@ -163,8 +167,9 @@ pub enum FromAgent {
     Pointer { show: u32, shape: Option<PointerShape> },
     /// The desktop can't be shown.
     Failed { show: u32, reason: String },
-    /// About 20 ms of sound come with this: 44.1 kHz, two channels, 16 bits. Silence isn't sent.
-    Sound { permit: u32 },
+    /// About 20 ms of sound come with this: 44.1 kHz, two channels, 16 bits. If `compressed`, it is one packet of AAC-LC
+    /// without a header, with 1024 samples of each channel. Silence isn't sent.
+    Sound { permit: u32, compressed: bool },
     Clipboard { permit: u32, message: clipboard::Message },
     /// For a drive of the client. `ask` is new each time.
     Work { permit: u32, ask: u32, drive: u32, work: drive::Work },

@@ -136,7 +136,7 @@ impl<D: Desktop> Agent<D> {
                     }
                 }
                 _ if !self.shown => {}
-                ToAgent::Sound | ToAgent::Clipboard(_) | ToAgent::Watch(_) | ToAgent::Microphone { .. } | ToAgent::Camera { .. } | ToAgent::Drives | ToAgent::Printers | ToAgent::Worked { .. } | ToAgent::Authenticator | ToAgent::Authenticated { .. } => {
+                ToAgent::Sound { .. } | ToAgent::Clipboard(_) | ToAgent::Watch(_) | ToAgent::Microphone { .. } | ToAgent::Camera { .. } | ToAgent::Drives | ToAgent::Printers | ToAgent::Worked { .. } | ToAgent::Authenticator | ToAgent::Authenticated { .. } => {
                     if let (Some(permit), Some(service)) = (self.permit, &self.service) {
                         self.desktop.device(message, bytes, permit, service);
                     }
@@ -451,16 +451,16 @@ mod tests {
         let mut s = setup(true);
         s.agent.handle(show(5));
         s.agent.handle(says(INPUT));
-        s.agent.handle(says(ToAgent::Sound));
+        s.agent.handle(says(ToAgent::Sound { compressed: false }));
         s.agent.handle(Event::Orders(control::ToAgent::Permit { permit: 4 }));
         assert!(s.did.borrow().is_empty());
         // Whichever comes first.
         s.agent.handle(Event::Orders(control::ToAgent::Permit { permit: 5 }));
         s.agent.handle(says(INPUT));
-        s.agent.handle(says(ToAgent::Sound));
+        s.agent.handle(says(ToAgent::Sound { compressed: false }));
         s.agent.handle(Event::Orders(control::ToAgent::Withdraw));
         s.agent.handle(says(INPUT));
-        s.agent.handle(says(ToAgent::Sound));
+        s.agent.handle(says(ToAgent::Sound { compressed: false }));
         s.agent.handle(show(5));
         assert_eq!(*s.did.borrow(), ["show", "input", "device"]);
     }

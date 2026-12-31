@@ -167,6 +167,7 @@ impl<C: Client> Stage<C> {
         let bitrate = self.speed.bitrate();
         info!(bitrate, "the pictures follow the network");
         self.tell(ToAgent::Bitrate { bitrate });
+        self.devices.borrow_mut().network(bitrate);
     }
 
     fn tell(&self, message: ToAgent) {
@@ -292,7 +293,7 @@ impl<C: Client> Stage<C> {
                 warn!(uid, reason, "the desktop can't be shown");
                 return Some(desktop.permit);
             }
-            FromAgent::Sound { permit }
+            FromAgent::Sound { permit, .. }
             | FromAgent::Clipboard { permit, .. }
             | FromAgent::Work { permit, .. }
             | FromAgent::UseXps { permit, .. }

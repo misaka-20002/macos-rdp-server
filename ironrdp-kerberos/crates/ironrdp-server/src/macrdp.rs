@@ -297,7 +297,8 @@ impl<'a> AudioDispatch<'a> {
             debug!("Dropping wave: rdpsnd channel not negotiated yet");
             return Ok(());
         }
-        let msgs = match rdpsnd.wave(data, ts) {
+        // (macrdp 45) Only a compressed wave says how long it is.
+        let msgs = match rdpsnd.wave_as(duration_ms.is_some(), data, ts) {
             Ok(msgs) => msgs,
             Err(error) => {
                 warn!(?error, "rdpsnd.wave failed");

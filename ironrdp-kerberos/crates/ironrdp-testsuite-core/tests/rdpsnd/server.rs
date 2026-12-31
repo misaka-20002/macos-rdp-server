@@ -339,6 +339,46 @@ fn wave_carries_the_capture_timestamp_the_client_echoes() {
 }
 
 #[test]
+fn a_stream_changes_between_pcm_and_a_compressed_format() {
+    let formats = vec![fmt(WaveFormat::PCM, 44100), fmt(WaveFormat::AAC_MS, 44100)];
+    let server = |formats| {
+        RdpsndServer::new(Box::new(FakeHandler {
+            formats,
+            rec: Arc::new(Mutex::new(Recording::default())),
+            start_ok: true,
+        }))
+    };
+    let mut both = server(formats.clone());
+    assert!(both.wave_as(false, vec![0; 8], 0).is_err());
+    // wFormatNo addresses the client's list.
+    drive_to_ready(
+        &mut both,
+        vec![
+            fmt(WaveFormat::PCM, 22050),
+            fmt(WaveFormat::AAC_MS, 44100),
+            fmt(WaveFormat::PCM, 44100),
+        ],
+    );
+    for (compressed, format_no) in [(false, 2u16), (true, 1), (false, 2)] {
+        let messages = both.wave_as(compressed, vec![0; 8], 0x55AA).expect("wave");
+        let chunks = StaticVirtualChannel::chunkify(messages.into()).expect("chunkify wave");
+        // WaveInfo has wTimeStamp and wFormatNo side by side.
+        let [lo, hi] = format_no.to_le_bytes();
+        let expected = [0xAA, 0x55, lo, hi];
+        assert!(
+            chunks
+                .iter()
+                .any(|chunk| chunk.filled().windows(4).any(|w| w == expected))
+        );
+    }
+
+    let mut only_pcm = server(formats);
+    drive_to_ready(&mut only_pcm, vec![fmt(WaveFormat::PCM, 44100)]);
+    assert!(only_pcm.wave_as(true, vec![0; 8], 0).is_err());
+    assert!(only_pcm.wave_as(false, vec![0; 8], 0).is_ok());
+}
+
+#[test]
 fn wave_confirm_reaches_the_handler() {
     let rec = Arc::new(Mutex::new(Recording::default()));
     let mut server = RdpsndServer::new(Box::new(FakeHandler {

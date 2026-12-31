@@ -256,6 +256,16 @@ pub trait RdpsndServerHandler: Send + fmt::Debug {
     /// [`start`]: RdpsndServerHandler::start
     fn choose_format<'a>(&mut self, common: &'a [NegotiatedFormat]) -> Option<&'a NegotiatedFormat>;
 
+    /// (macrdp 45) The quality the client asked for ([MS-RDPEA] 2.2.2.3), told before [`choose_format`].
+    ///
+    /// Clients below version 6 have none to ask for.
+    ///
+    /// [`choose_format`]: RdpsndServerHandler::choose_format
+    /// [MS-RDPEA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpea/bea2d5cf-e3b9-4419-92e5-0e074ff9bc5b
+    fn quality_mode(&mut self, quality_mode: QualityMode) {
+        let _ = quality_mode;
+    }
+
     /// Begin streaming with the `format` just selected by [`choose_format`].
     ///
     /// Called once per session, immediately after a successful
@@ -388,6 +398,8 @@ struct AudioOutputServer {
     quality_mode: Option<QualityMode>,
     block_no: u8,
     format_no: Option<u16>,
+    /// (macrdp 45) The formats a wave can be in, for [`RdpsndServer::wave_as`].
+    common: Vec<NegotiatedFormat>,
     sent_blocks: SentBlocks,
     stats: StreamStats,
     /// Channel the negotiation runs on, once one has started.
@@ -408,6 +420,7 @@ impl AudioOutputServer {
             client_format: None,
             quality_mode: None,
             format_no: None,
+            common: Vec::new(),
             block_no: 0,
             sent_blocks: SentBlocks::default(),
             stats: StreamStats::default(),
@@ -475,6 +488,7 @@ impl AudioOutputServer {
         self.client_format = None;
         self.quality_mode = None;
         self.format_no = None;
+        self.common.clear();
         self.state = RdpsndState::WaitingForClientFormats;
         vec![ServerOutput::Pdu(pdu)]
     }
@@ -500,6 +514,21 @@ impl AudioOutputServer {
         };
         debug!(timestamp = pdu.timestamp, "Sending RDPSND training PDU");
         vec![ServerOutput::Pdu(pdu::ServerAudioOutputPdu::Training(pdu))]
+    }
+
+    /// (macrdp 45) The next waves are PCM, or compressed.
+    fn set_compressed(&mut self, compressed: bool) -> PduResult<()> {
+        // Without a chosen format, the handler declined all of them.
+        if self.format_no.is_none() {
+            return Err(pdu_other_err!("invalid state - no format"));
+        }
+        let format = self
+            .common
+            .iter()
+            .find(|common| (common.format.format != pdu::WaveFormat::PCM) == compressed)
+            .ok_or_else(|| pdu_other_err!("the client doesn't take this format"))?;
+        self.format_no = Some(format.wformat_no);
+        Ok(())
     }
 
     fn wave(&mut self, carrier: Carrier, data: Vec<u8>, ts: u32) -> PduResult<Vec<ServerOutput>> {
@@ -659,6 +688,7 @@ impl AudioOutputServer {
                 };
                 debug!(quality_mode = ?pdu.quality_mode, "Received client quality mode");
                 self.quality_mode = Some(pdu.quality_mode);
+                self.handler.quality_mode(pdu.quality_mode);
                 self.state = RdpsndState::WaitingForTrainingConfirm;
                 Self::training_pdu()
             }
@@ -719,6 +749,7 @@ impl AudioOutputServer {
                         "Handler declined every common audio format; audio disabled"
                     );
                 }
+                self.common = common;
                 vec![]
             }
             RdpsndState::Ready => {
@@ -861,6 +892,16 @@ impl RdpsndServer {
 
     pub fn wave(&mut self, data: Vec<u8>, ts: u32) -> PduResult<RdpsndSvcMessages> {
         Ok(svc_messages(self.lock().wave(Carrier::Static, data, ts)?))
+    }
+
+    /// (macrdp 45) As [`Self::wave`], in the first common format that is PCM or, if `compressed`, any other.
+    ///
+    /// Every wave names its format, so a stream can change from one to another ([MS-RDPEA] 2.2.3.10).
+    ///
+    /// [MS-RDPEA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpea/bea2d5cf-e3b9-4419-92e5-0e074ff9bc5b
+    pub fn wave_as(&mut self, compressed: bool, data: Vec<u8>, ts: u32) -> PduResult<RdpsndSvcMessages> {
+        self.lock().set_compressed(compressed)?;
+        self.wave(data, ts)
     }
 
     pub fn set_volume(&mut self, volume_left: u16, volume_right: u16) -> PduResult<RdpsndSvcMessages> {

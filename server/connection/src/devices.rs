@@ -19,7 +19,7 @@ use crate::clipboard::Clipboard;
 use crate::drives::Drives;
 use crate::microphone::Microphone;
 use crate::printers::Printers;
-use crate::sound::Sound;
+use crate::sound::{Compress, Sound};
 use crate::ToHub;
 
 /// The way to an agent, with the bytes that belong to a message.
@@ -31,7 +31,9 @@ pub enum Event {
     HasChannels(Client, ToHub),
     HasClipboard(Client),
     Clipboard(Message, Vec<u8>),
-    HasSound(Sender<AudioWave>),
+    HasSound(Sender<AudioWave>, Compress),
+    /// The client doesn't get it in time, or does again.
+    SoundIsLate(bool),
     /// Is set while the client's window is minimized.
     Minimized(Arc<AtomicBool>),
     HasDrives(RdpdrHandle, Vec<Drive>),
@@ -71,7 +73,8 @@ impl Devices {
             }
             Event::HasClipboard(client) => self.clipboard.opens(client),
             Event::Clipboard(message, bytes) => self.clipboard.client_says(message, bytes, self.desktop.as_ref()),
-            Event::HasSound(client) => self.sound.opens(client, self.desktop.as_ref()),
+            Event::HasSound(client, compress) => self.sound.opens(client, compress, self.desktop.as_ref()),
+            Event::SoundIsLate(late) => self.sound.is_late(late),
             Event::Minimized(minimized) => self.sound.minimized = Some(minimized),
             Event::HasDrives(client, drives) => self.drives.opens(client, drives, self.desktop.as_ref()),
             Event::HasPrinters(client, printers) => self.printers.opens(client, printers, self.desktop.as_ref()),
@@ -116,12 +119,17 @@ impl Devices {
         }
     }
 
+    /// The pictures may take this many bits a second from now on.
+    pub fn network(&mut self, bitrate: u32) {
+        self.sound.network(bitrate);
+    }
+
     /// From the desktop that has them.
     pub fn desktop_says(&mut self, message: &FromAgent, bytes: &[u8]) {
         let Some(desktop) = &self.desktop else { return };
         match message {
             FromAgent::Clipboard { message, .. } => self.clipboard.desktop_says(message.clone(), bytes.to_vec()),
-            FromAgent::Sound { .. } => self.sound.plays(bytes),
+            FromAgent::Sound { compressed, .. } => self.sound.plays(bytes, *compressed, desktop),
             FromAgent::Work { ask, drive, work, .. } => {
                 self.drives.desktop_asks(*ask, *drive, work.clone(), bytes.to_vec(), desktop);
             }

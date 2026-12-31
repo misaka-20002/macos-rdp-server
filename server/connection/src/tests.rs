@@ -25,7 +25,7 @@ use ironrdp_rdpdr::pdu::efs::{self, CreateOptions, DeviceIoResponse, NtStatus, P
 use ironrdp_rdpdr::pdu::{esc, RdpdrPdu};
 use ironrdp_rdpdr::{Rdpdr, RdpdrBackend, RdpdrPrinter};
 use ironrdp_rdpsnd::client::{Rdpsnd, RdpsndClientHandler};
-use ironrdp_rdpsnd::pdu::{AudioFormat, PitchPdu, VolumePdu, WaveFormat};
+use ironrdp_rdpsnd::pdu::{AudioFormat, PitchPdu, QualityMode, VolumePdu, WaveFormat};
 use ironrdp_tokio::{FramedWrite as _, TokioFramed};
 use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
 use link::clipboard::{Format, Message};
@@ -152,13 +152,15 @@ impl RdpdrBackend for Holds {
 }
 
 #[derive(Debug)]
-struct Listens(UnboundedSender<Shown>, [AudioFormat; 1]);
+struct Listens(UnboundedSender<Shown>, [AudioFormat; 2], QualityMode);
 
 impl RdpsndClientHandler for Listens {
     fn get_formats(&self) -> &[AudioFormat] {
         &self.1
     }
-    fn wave(&mut self, _: &AudioFormat, _: u32, sound: Cow<'_, [u8]>) {
+    fn wave(&mut self, format: &AudioFormat, _: u32, sound: Cow<'_, [u8]>) {
+        let wanted = if self.2 == QualityMode::Medium { WaveFormat::AAC_MS } else { WaveFormat::PCM };
+        assert_eq!(format.format, wanted);
         let _ = self.0.send(Shown::Heard(sound[0]));
     }
     fn set_volume(&mut self, _: VolumePdu) {}
@@ -411,7 +413,10 @@ async fn client(
         bits_per_sample: 16,
         data: None,
     };
-    let sound = Rdpsnd::new(Box::new(Listens(shown.clone(), [pcm])));
+    // Windows clients have many more, in an order of their own.
+    let aac = AudioFormat { format: WaveFormat::AAC_MS, n_avg_bytes_per_sec: 16_000, ..pcm.clone() };
+    let quality = if name == "bob" { QualityMode::Medium } else { QualityMode::High };
+    let sound = Rdpsnd::new(Box::new(Listens(shown.clone(), [aac, pcm], quality))).with_quality_mode(quality);
     let (to, mut clipboard) = unbounded_channel();
     let channel = CliprdrClient::new(Box::new(clip::Forward(move |message, bytes| {
         let _ = to.send((message, bytes));
@@ -737,7 +742,7 @@ impl Desktop for FakeDesktop {
     fn device(&mut self, message: ToAgent, bytes: Vec<u8>, permit: u32, to: &Outgoing) {
         let whose = vec![(self.uid - 500) as u8; 4];
         let (answer, bytes) = match message {
-            ToAgent::Sound => (FromAgent::Sound { permit }, whose),
+            ToAgent::Sound { compressed } => (FromAgent::Sound { permit, compressed }, whose),
             ToAgent::Clipboard(message) => {
                 let (message, bytes) = match message {
                     Message::Copied => (Message::Ask { format: 13 }, vec![]),
