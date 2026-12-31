@@ -88,6 +88,16 @@ sign_drivers() {
     plutil -insert 'com\.apple\.application-identifier' -string "$2" "$OUT/entitlements"
 }
 
+# Makes $OUT a link to a folder that Spotlight leaves out because of its name. It would find each app twice otherwise.
+hidden() {
+    if [ -d "$OUT" ] && [ ! -L "$OUT" ]; then
+        rm -rf "$OUT.noindex"
+        mv "$OUT" "$OUT.noindex"
+    fi
+    mkdir -p "$OUT.noindex"
+    ln -sfn "$(basename "$OUT").noindex" "$OUT"
+}
+
 build() {
     local identity team app="$OUT/Session Agent.app" app_id
     # macOS gives it the permissions for Screen Recording and Accessibility, and shows them under its name.
@@ -97,6 +107,7 @@ build() {
     [ -n "$identity" ] || identity="$(own)"
     [ -n "$identity" ] || { echo "no Apple developer certificate, and none of your own: see trial.sh certificate" >&2; exit 1; }
     cargo build --release --locked
+    hidden
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
     cp target/release/agent "$app/Contents/MacOS/agent"
     cp target/release/connection target/release/manager "$OUT/"

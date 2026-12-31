@@ -545,10 +545,15 @@ pub(super) fn prioritize_batch(events: &mut [ServerEvent]) {
     }
 }
 
-/// (macrdp 35) How long the connect-time auto-detect waits for each
-/// reply (the RTT Measure Response, the Bandwidth Measure Results). A client
-/// that doesn't answer still logs on; the wait only delays it.
+/// (macrdp 35) How long the connect-time auto-detect waits for the
+/// Bandwidth Measure Results. A client that doesn't answer still logs on; the
+/// wait only delays it.
 const CONNECT_TIME_AUTODETECT_REPLY_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(2);
+
+/// (macrdp 35) The same for the RTT Measure Response, which has nothing to
+/// transfer first. An mstsc that reconnects by itself never sends it, though it
+/// does answer the bandwidth measurement. A later answer still counts.
+const CONNECT_TIME_RTT_REPLY_TIMEOUT: core::time::Duration = core::time::Duration::from_millis(250);
 
 /// (macrdp 35) The connect-time bandwidth burst: this many Bandwidth
 /// Measure Payload PDUs of [`CONNECT_TIME_BW_PAYLOAD_LEN`] bytes (256 KiB). Each
@@ -588,7 +593,8 @@ where
 /// report (see `AutoDetectManager::burst_bandwidth_kbps`).
 ///
 /// Starts the connection with a fresh `AutoDetectManager`, so no figure from a
-/// previous client is reported to this one. Each reply is awaited for at most
+/// previous client is reported to this one. The replies are awaited for at most
+/// [`CONNECT_TIME_RTT_REPLY_TIMEOUT`] and
 /// [`CONNECT_TIME_AUTODETECT_REPLY_TIMEOUT`]. Anything else the client sends in
 /// this window is skipped, not treated as an error: the measurement may only
 /// ever delay a logon, never fail it. Only a failed write (the connection is
@@ -625,7 +631,10 @@ where
     if !send(framed, rtt_request).await? {
         return Ok(());
     }
-    let rtt = await_autodetect_reply(framed, channel, ad, |o| matches!(o, AutoDetectOutcome::Rtt(_))).await;
+    let rtt = await_autodetect_reply(framed, channel, ad, CONNECT_TIME_RTT_REPLY_TIMEOUT, |o| {
+        matches!(o, AutoDetectOutcome::Rtt(_))
+    })
+    .await;
 
     let (sequence, start) = ad.connect_time_bandwidth_start();
     if !send(framed, start).await? {
@@ -669,7 +678,10 @@ where
         ad.abandon_connect_time_bandwidth();
         return Ok(());
     }
-    let bandwidth = await_autodetect_reply(framed, channel, ad, |o| matches!(o, AutoDetectOutcome::Bandwidth(_))).await;
+    let bandwidth = await_autodetect_reply(framed, channel, ad, CONNECT_TIME_AUTODETECT_REPLY_TIMEOUT, |o| {
+        matches!(o, AutoDetectOutcome::Bandwidth(_))
+    })
+    .await;
     if bandwidth.is_none() {
         ad.abandon_connect_time_bandwidth();
     }
@@ -690,13 +702,13 @@ where
 }
 
 /// (macrdp 35) Read frames until an Auto-Detect Response on the
-/// message channel produces an outcome `done` accepts, or
-/// [`CONNECT_TIME_AUTODETECT_REPLY_TIMEOUT`] passes. Returns `None` on timeout
+/// message channel produces an outcome `done` accepts, or `timeout` passes. Returns `None` on timeout
 /// or a read error. Other frames are skipped (see [`connect_time_autodetect`]).
 async fn await_autodetect_reply<S>(
     framed: &mut Framed<S>,
     message_channel_id: u16,
     ad: &mut AutoDetectManager,
+    timeout: core::time::Duration,
     done: impl Fn(AutoDetectOutcome) -> bool,
 ) -> Option<AutoDetectOutcome>
 where
@@ -707,7 +719,7 @@ where
     use ironrdp_core::decode;
     use ironrdp_pdu::x224::X224;
 
-    let deadline = tokio::time::Instant::now() + CONNECT_TIME_AUTODETECT_REPLY_TIMEOUT;
+    let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let (_action, frame) = match tokio::time::timeout_at(deadline, framed.read_pdu()).await {
             Ok(Ok(frame)) => frame,
