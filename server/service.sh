@@ -89,28 +89,46 @@ anyone() {
 gone() {
     launchctl print "$1" > /dev/null 2>&1 || return 0
     launchctl bootout "$1" 2> /dev/null || true
-    for ((i = 0; i < 20; i++)); do launchctl print "$1" > /dev/null 2>&1 || return 0; sleep 0.5; done
+    for ((i = 0; i < 100; i++)); do launchctl print "$1" > /dev/null 2>&1 || return 0; sleep 0.1; done
     echo "$1 doesn't stop" >&2
     return 1
 }
 
-stop() {
+# launchd runs the job in the file $2 in its domain $1. It doesn't always take one right after it ended.
+begin() {
+    local label i
+    label="$(basename "$2" .plist)"
+    for ((i = 0; i < 50; i++)); do
+        ! launchctl print "$1/$label" > /dev/null 2>&1 || return 0
+        ! launchctl bootstrap "$1" "$2" 2> /dev/null || return 0
+        sleep 0.1
+    done
+    launchctl bootstrap "$1" "$2"
+}
+
+# All but the connection service.
+stop_desktops() {
     # First the manager: agents then lock a desktop that is shown.
     gone "system/$MANAGER"
-    gone "system/$CONNECTION"
     sleep 1
-    rm -f "/Library/LaunchDaemons/$MANAGER.plist" "/Library/LaunchDaemons/$CONNECTION.plist" "/Library/LaunchAgents/$AGENT.plist"
     for uid in $(people); do gone "gui/$uid/$AGENT"; done
     # The one at a login window that is there right now.
     pkill -U 0 -f "^$D/Session Agent.app/Contents/MacOS/agent " || true
     rm -rf "$RUN"
 }
 
+stop() {
+    stop_desktops
+    gone "system/$CONNECTION"
+    rm -f "/Library/LaunchDaemons/$MANAGER.plist" "/Library/LaunchDaemons/$CONNECTION.plist" "/Library/LaunchAgents/$AGENT.plist"
+}
+
+# First the connection service, which lets clients wait until the manager is there.
 start() {
-    launchctl bootstrap system "/Library/LaunchDaemons/$MANAGER.plist"
-    launchctl bootstrap system "/Library/LaunchDaemons/$CONNECTION.plist"
+    begin system "/Library/LaunchDaemons/$CONNECTION.plist"
+    begin system "/Library/LaunchDaemons/$MANAGER.plist"
     for uid in $(people); do
-        ! launchctl print "gui/$uid" > /dev/null 2>&1 || launchctl bootstrap "gui/$uid" "/Library/LaunchAgents/$AGENT.plist" || true
+        ! launchctl print "gui/$uid" > /dev/null 2>&1 || begin "gui/$uid" "/Library/LaunchAgents/$AGENT.plist" || true
     done
 }
 
@@ -452,13 +470,8 @@ on() {
         keep
         trap 'say "the update failed"; back' EXIT
     fi
-    stop
-    [ ! -d "$BEFORE" ] || shown > "$BEFORE/shown"
     uid="$(private)"
     dscl . -read "/Groups/$GROUP" > /dev/null 2>&1 || dseditgroup -o create -r "Remote Desktop Users" "$GROUP"
-    rm -rf "$D/Session Agent.app"
-    for file in "Session Agent.app" manager connection service.sh; do mv -f "$D/new/$file" "$D/$file"; done
-    rmdir "$D/new"
     [ -f "$D/users" ] || (umask 077; : > "$D/users")
     printf 'logon=%s\nport=%s\nnames=%s\nkdc=%s\nudp=%s\nidle=%s\nlongest=%s\ncertificate=%s\n' "$logon" "$port" "$names" "$kdc" "$udp" "$idle" "$longest" "$certificate" > "$D/settings"
     chmod 644 "$D/settings" "$D/team"
@@ -495,6 +508,15 @@ on() {
     plutil -insert LimitLoadToSessionType -json '["Aqua", "LoginWindow"]' "$file"
     plutil -insert EnvironmentVariables -json "{\"MACRDP_LOGS\": \"$LOGS\"}" "$file"
 
+    stop_desktops
+    # Nobody gets to a desktop now, until the new ones run.
+    [ ! -d "$BEFORE" ] || shown > "$BEFORE/shown"
+    rm -rf "$D/Session Agent.app"
+    for file in "Session Agent.app" manager connection service.sh; do mv -f "$D/new/$file" "$D/$file"; done
+    rmdir "$D/new"
+    # Everything else is ready by now. mstsc tries to come back at once; if nobody listens for a second or so, its next try
+    # was seen to come only 8 seconds later.
+    gone "system/$CONNECTION"
     start
     trap - EXIT
     echo "The main service is on, on port $port. Logs: $LOGS"
