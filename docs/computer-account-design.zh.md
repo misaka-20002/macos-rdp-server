@@ -1,12 +1,12 @@
 # 计算机账户方案
 
-状态：已经写好，并在真实的 Windows 域里用上了：设置窗口用管理员的登录加入，mstsc（`/remoteGuard`）用这个账户登录并进入桌面。确定后再译成英文。
+状态：已经写好，并在真实的 Windows 域里用上了：Admin Console 用管理员的登录加入，mstsc（`/remoteGuard`）用这个账户登录并进入桌面。确定后再译成英文。
 
 目标：不再需要在 AD 里手工建服务账户、运行 `ktpass`、传 keytab。Mac 在 AD 里是一台普通的计算机，和 Windows 主机一样；密钥只在 Mac 上，自己定期更换。
 
 **macOS 本身不加入域。** 用计算机账户的只有连接服务。登录窗口、本地账户、Platform SSO、`/etc/krb5.keytab` 和系统钥匙串都不碰。
 
-这是唯一的方式。以前的服务账户和 keytab 不再支持，也没有退回去的办法。
+用域账户登录时，这是唯一的方式（不用域的“本地认证”不需要它）。以前的服务账户和 keytab 不再支持，也没有退回去的办法。
 
 ## 为什么不让 macOS 加入域
 
@@ -31,7 +31,7 @@ Linux 上的 Samba（`net ads join`）、[adcli](https://gitlab.freedesktop.org/
 
 ## 用起来应该是什么样
 
-管理员在设置窗口里选“计算机账户”，填三项：Mac 的名字（`mac.example.com`）、域（`EXAMPLE.COM`）、计算机账户的短名（最多 15 个字符，默认取自 Mac 的名字）。
+管理员在 Admin Console 的“登录”里填三项：Mac 的名字（`mac.example.com`）、域（`EXAMPLE.COM`）、计算机账户的短名（最多 15 个字符，默认取自 Mac 的名字）。
 
 再输入一个能把电脑加入域的账户和它的密码，点“加入”。和 Windows 加入域一样，剩下的自动完成：
 
@@ -39,7 +39,7 @@ Linux 上的 Samba（`net ads join`）、[adcli](https://gitlab.freedesktop.org/
 2. 服务用一次性密码登录，马上换成只有自己知道的随机密码。
 3. 窗口显示“已加入 EXAMPLE.COM”。之后不用再管。
 
-不想在 Mac 上输入高权限密码的人，可以让窗口生成一条 PowerShell 命令，在域控制器上运行，再点“继续”：
+不想在 Mac 上输入高权限密码的人，可以让窗口生成一条 PowerShell 命令，在域控制器上运行，再点“继续…”（第一次安装时是“安装…”）：
 
 ```powershell
 New-ADComputer -Name MAC-RDP -SAMAccountName 'MAC-RDP$' -DNSHostName mac.example.com -ServicePrincipalNames 'TERMSRV/mac.example.com','TERMSRV/mac' -KerberosEncryptionType AES256 -Enabled $true -AccountPassword (ConvertTo-SecureString '<一次性密码>' -AsPlainText -Force)
@@ -94,27 +94,26 @@ New-ADComputer -Name MAC-RDP -SAMAccountName 'MAC-RDP$' -DNSHostName mac.example
 
 连接服务。它已经负责 Kerberos，也只有它连网络；主管不碰网络的规则不变。代价是：连接服务若被攻破，攻击者还能改掉这个密码。管理员重设账户就能收回。
 
-### 要改的地方
+### 改了哪些地方
 
-| 部分 | 改什么 |
+| 部分 | 改了什么 |
 |---|---|
-| `sspi-kerberos` | 用 `MAC-RDP$` 这样的计算机账户登录；同一个服务名可以有两个密钥（现在只认第一个）；让外面能用 salt 算出密钥 |
+| `sspi-kerberos` | 用 `MAC-RDP$` 这样的计算机账户登录；同一个服务名可以有两个密钥；让外面能用 salt 算出密钥 |
 | `server/connection` | 新文件 `computer.rs`：读写状态、加入、更换。登录配置能在运行中替换，只影响新连接 |
-| `server/link`、`server/manager` | 检查里多几条：是否已加入、上次更换的时间、失败原因 |
+| `server/link`、`server/manager` | 检查里多了几条：是否已加入、上次更换的时间、失败原因 |
 | `server/service.sh` | `join` 和 `on --computer`。一次性密码经由 0600 的文件传递，由 `_macrdp` 账户运行 `connection join` 去试，成功才换 |
 | `server/domain.sh` | 用管理员的登录建账户、设一次性密码、移交名字 |
 | `server/setup` | 加入、生成命令、“继续”和“重新加入…” |
 | `docs/setup-guide*.md` | 只讲这种方式 |
 
-`macrdp-kerberos` 不改。
+`macrdp-kerberos` 没有改。
 
 ## 安全
 
 - 加入时输入的管理员密码只经过标准输入交给 `kinit`，不写入磁盘、日志和命令行参数，也不给 root。换来的票据只有 10 分钟，放在自己的临时文件夹里，用完就删，不影响这个人自己的票据。
 - 设置密码的连接由 Kerberos 加密；没有加密就不发送。
-
 - 拿到这个密码的人可以冒充任何域用户登录**这台 Mac**。它还是一个普通计算机账户，有“域计算机”组的读取权限，所以不要给它别的权限。
-- 一次性密码会出现在剪贴板和域控制器的 PowerShell 记录里。服务换掉它之后就没用了；窗口要说清楚：运行完命令马上点“继续”。24 小时没有继续的，提醒管理员删掉账户重来。
+- 一次性密码会出现在剪贴板和域控制器的 PowerShell 记录里。服务换掉它之后就没用了；窗口要说清楚：运行完命令马上点“继续…”。原来打算 24 小时没有继续就提醒管理员删掉账户重来，这个提醒没有做。
 - 从备份恢复的 Mac 可能带着过期的密码，要重新加入。
 
 ## 不在这次范围
