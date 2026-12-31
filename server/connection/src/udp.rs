@@ -263,10 +263,10 @@ mod tests {
             ours.try_write(&[1; 1000]).unwrap();
             tokio::time::sleep(LOOK * 6).await;
             assert!(way.has_arrived(1), "nobody has to read it for that");
-            // More than the other side takes before it reads.
+            // More than the other side takes before it reads. macOS lets it take more after a while.
             let mut bytes = 0;
-            while let Ok(more) = ours.try_write(&[2; 100_000]) {
-                bytes += more;
+            while tokio::time::timeout(LOOK * 20, ours.writable()).await.is_ok() {
+                bytes += ours.try_write(&[2; 100_000]).unwrap_or(0);
             }
             way.sent(2);
             tokio::time::sleep(LOOK * 20).await;
