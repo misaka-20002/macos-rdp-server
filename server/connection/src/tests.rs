@@ -891,7 +891,7 @@ async fn with_the_service(name: &str, work: impl AsyncFnOnce(&TheMac, SocketAddr
     let folder = std::env::temp_dir().join(format!("connection-test-{}-{name}", std::process::id()));
     let places = Places::new(&folder);
     std::fs::create_dir_all(places.service_folder())?;
-    let tls::Tls { acceptor: tls, for_udp, certificate, .. } = tls::open(&folder, "localhost", None)?;
+    let tls::Tls { acceptor: tls, certificate, .. } = tls::open(&folder, "localhost", None)?;
     let mac: TheMac = Arc::new(Mutex::new(World {
         screen: LOGIN_WINDOW,
         locked: HashMap::from([(ANN, true), (BOB, true)]),
@@ -901,7 +901,7 @@ async fn with_the_service(name: &str, work: impl AsyncFnOnce(&TheMac, SocketAddr
     }));
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let address = listener.local_addr()?;
-    let udp = Udp::listen(address, for_udp).await?;
+    let udp = Udp::listen(address, Arc::clone(tls.config())).await?;
     // SAFETY: it can't fail.
     let me = unsafe { libc::geteuid() };
     let work = async {

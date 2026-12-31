@@ -9,8 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, Result};
-use rustls::server::{ClientHello, NoServerSessionStorage, ResolvesServerCert, ServerConfig};
-use rustls::sign::{CertifiedKey, SingleCertAndKey};
+use rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
 use x509_cert::der::Decode as _;
 
@@ -60,7 +59,6 @@ fn make(cert_file: &Path, key_file: &Path, name: &str, now: SystemTime) -> Resul
 
 pub struct Tls {
     pub acceptor: TlsAcceptor,
-    pub for_udp: Arc<ServerConfig>,
     /// CredSSP binds the logon to it.
     pub public_key: Vec<u8>,
     pub certificate: link::check::Certificate,
@@ -82,33 +80,8 @@ pub fn open(folder: &Path, name: &str, chosen: Option<&str>) -> Result<Tls> {
     let shown = certificate::describe(&leaf, chosen.is_some() && trouble.is_none(), trouble)?;
     let parsed = x509_cert::Certificate::from_der(&leaf)?;
     let public_key = parsed.tbs_certificate.subject_public_key_info.subject_public_key.raw_bytes().to_vec();
-    let for_udp = Arc::new(for_udp(&own)?);
     let config = ServerConfig::builder().with_no_client_auth().with_single_cert(own.chain, own.key)?;
-    Ok(Tls { acceptor: TlsAcceptor::from(Arc::new(config)), for_udp, public_key, certificate: shown })
-}
-
-/// Some mstsc end the encrypted connection over UDP at the server's first answer. MS-RDPEMT only knows TLS up to 1.2, so
-/// there is no newer one, and nobody can go on with the session that they have over TCP, for which they would get no
-/// certificate.
-/// UNTESTED: which of the two such an mstsc doesn't take.
-fn for_udp(own: &Own) -> Result<ServerConfig> {
-    let builder = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS12]);
-    let key = CertifiedKey::from_der(own.chain.clone(), own.key.clone_key(), builder.crypto_provider())?;
-    let mut config = builder.with_no_client_auth().with_cert_resolver(Arc::new(OverUdp(SingleCertAndKey::from(key))));
-    config.session_storage = Arc::new(NoServerSessionStorage {});
-    Ok(config)
-}
-
-#[derive(Debug)]
-struct OverUdp(SingleCertAndKey);
-
-impl ResolvesServerCert for OverUdp {
-    fn resolve(&self, client: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        // All those of TLS 1.3 are numbered like this, and no others.
-        let knows_tls_1_3 = client.cipher_suites().iter().any(|suite| u16::from(*suite) >> 8 == 0x13);
-        tracing::info!(knows_tls_1_3, "the client begins to encrypt over UDP");
-        self.0.resolve(client)
-    }
+    Ok(Tls { acceptor: TlsAcceptor::from(Arc::new(config)), public_key, certificate: shown })
 }
 
 fn self_signed(folder: &Path, name: &str) -> Result<Own> {
@@ -142,46 +115,6 @@ mod tests {
         assert_eq!(open(&folder, "mac", None).unwrap().public_key, key);
         assert_ne!(fs::read(&cert).unwrap(), old);
         assert!(is_good(&cert, SystemTime::now()));
-        fs::remove_dir_all(folder).unwrap();
-    }
-
-    /// Both ends in memory, until both can send.
-    fn connects(client: &Arc<rustls::ClientConfig>, server: &Arc<ServerConfig>) -> rustls::ClientConnection {
-        let mut client = rustls::ClientConnection::new(Arc::clone(client), "mac".try_into().unwrap()).unwrap();
-        let mut server = rustls::ServerConnection::new(Arc::clone(server)).unwrap();
-        while client.wants_write() || server.wants_write() {
-            let (mut to_server, mut to_client) = (Vec::new(), Vec::new());
-            client.write_tls(&mut to_server).unwrap();
-            server.read_tls(&mut to_server.as_slice()).unwrap();
-            server.process_new_packets().unwrap();
-            while server.wants_write() {
-                server.write_tls(&mut to_client).unwrap();
-            }
-            client.read_tls(&mut to_client.as_slice()).unwrap();
-            client.process_new_packets().unwrap();
-        }
-        assert!(!client.is_handshaking());
-        client
-    }
-
-    #[test]
-    fn over_udp_everybody_gets_the_certificate_in_tls_1_2() {
-        use rustls::{HandshakeKind, ProtocolVersion};
-
-        let folder = std::env::temp_dir().join(format!("tls-udp-test-{}", std::process::id()));
-        let tls = open(&folder, "mac", None).unwrap();
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(rustls_pemfile::certs(&mut fs::read(folder.join("cert.pem")).unwrap().as_slice()).next().unwrap().unwrap()).unwrap();
-        let client = Arc::new(rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth());
-        connects(&client, tls.acceptor.config());
-        let again = connects(&client, tls.acceptor.config());
-        assert_eq!(again.handshake_kind(), Some(HandshakeKind::Resumed), "the client keeps its session");
-        for _ in 0..2 {
-            let over_udp = connects(&client, &tls.for_udp);
-            assert_eq!(over_udp.handshake_kind(), Some(HandshakeKind::Full));
-            assert_eq!(over_udp.protocol_version(), Some(ProtocolVersion::TLSv1_2));
-            assert_eq!(over_udp.peer_certificates().unwrap().len(), 1);
-        }
         fs::remove_dir_all(folder).unwrap();
     }
 }
