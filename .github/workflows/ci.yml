@@ -1,4 +1,4 @@
-# Linux only: GitHub has few Macs. packaging-kerberos/check.sh does the rest on your own.
+# Linux only: GitHub has few Macs. "server/trial.sh build" on your own compiles the rest.
 name: ci
 
 on:
@@ -19,7 +19,7 @@ env:
 
 defaults:
   run:
-    working-directory: macrdp-kerberos
+    working-directory: server
 
 jobs:
   linux:
@@ -31,9 +31,5 @@ jobs:
           persist-credentials: false
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
-          workspaces: |
-            macrdp-kerberos
-            server
-      - run: cargo test --locked --bin macrdp
+          workspaces: server
       - run: cargo test --locked --workspace
-        working-directory: server

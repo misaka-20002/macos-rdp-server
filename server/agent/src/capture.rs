@@ -43,6 +43,7 @@ impl SuppressedFlag {
 }
 
 /// For the sound, which macOS only gives together with a display.
+#[cfg(target_os = "macos")]
 pub async fn shareable_content_for_displays(
 ) -> Result<screencapturekit::shareable_content::SCShareableContent, screencapturekit::error::SCError> {
     screencapturekit::async_api::AsyncSCShareableContent::create()

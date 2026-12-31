@@ -5,23 +5,24 @@ use std::path::PathBuf;
 use anyhow::{Context as _, Result};
 use clap::Parser;
 
-// The parts of macrdp that this shares, under the names that they know each other by.
-#[cfg(target_os = "macos")]
+// The parts of macrdp that this shares, under the names that they know each other by. Elsewhere than on a Mac they are
+// there for their tests only.
+#[cfg(any(target_os = "macos", test))]
 #[path = "../../../macrdp-kerberos/src/allowed_user.rs"]
 mod allowed_user;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/console.rs"]
 mod console;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[allow(dead_code)]
 #[path = "../../../macrdp-kerberos/src/local_socket.rs"]
 mod local_socket;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[allow(dead_code)]
 #[path = "../../../macrdp-kerberos/src/login_card/mod.rs"]
 mod login_card;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[allow(dead_code)]
 #[path = "../../../macrdp-kerberos/src/login_sessions.rs"]
 mod login_sessions;
@@ -31,22 +32,22 @@ mod mac;
 #[allow(dead_code)]
 #[path = "../../../macrdp-kerberos/src/peer_signature.rs"]
 mod peer_signature;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[allow(dead_code)]
 #[path = "../../../macrdp-kerberos/src/rights.rs"]
 mod rights;
 
 /// For [`login_card`].
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 mod takeover {
     pub use link::control::Pin;
 }
 /// For [`login_card`].
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 mod unlock {
     pub use manager::Card;
 }
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 use link::read_private_file;
 
 #[derive(Parser)]

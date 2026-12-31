@@ -1,21 +1,14 @@
 /target
 # Build output + lock of vendored crates built STANDALONE (e.g. macrdp-rdpeudp,
-# tested via `cargo test --manifest-path …`); the in-macrdp build uses the root.
+# tested via `cargo test --manifest-path …`).
 vendor/*/target/
 vendor/*/Cargo.lock
 **/*.rs.bk
-Cargo.lock.bak
 
-# Self-signed dev certs that the server generates on first run
+# Certificates and keys
 /dev-certs/
 *.pem
 *.key
 
 # macOS
 .DS_Store
-
-# SwiftPM build output for the menu-bar controller (gui/)
-/gui/.build/
-
-# Soak run logs (scripts/soak-lossy.sh)
-/soak-lossy-*.log

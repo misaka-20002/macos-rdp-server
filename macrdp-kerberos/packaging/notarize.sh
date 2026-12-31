@@ -4,8 +4,7 @@
 #
 # Prereqs:
 #   * Signed with a Developer ID identity + secure timestamp + hardened runtime
-#     (make-app.sh / make-tray-app.sh / make-dmg.sh do this when CODESIGN_IDENTITY
-#     is not "-").
+#     (server/trial.sh and make-dmg.sh do this).
 #   * A notarytool keychain profile created once with:
 #       xcrun notarytool store-credentials "<profile>" \
 #         --apple-id you@example.com --team-id TEAMID --password <app-specific-pw>

@@ -4394,7 +4394,6 @@ dependencies = [
 [[package]]
 name = "macrdp-rdpeudp"
 version = "0.1.0"
-source = "git+https://github.com/clintcan/macrdp?rev=cfaf8042f590eaf46e5d2b7738b72f6068c4fad3#cfaf8042f590eaf46e5d2b7738b72f6068c4fad3"
 dependencies = [
  "bitflags 2.13.2",
  "ironrdp-core 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",

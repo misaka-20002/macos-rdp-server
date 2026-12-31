@@ -1,7 +1,7 @@
 //! Mic feed for the app's own microphone driver
-//! (`packaging-kerberos/microphone-driver`, installed by `system_extension`).
-//! Unlike the plug-in that `shm_sink` feeds, the driver is inside the app, needs
-//! no administrator's password, and takes sound from this app only.
+//! (`packaging-kerberos/microphone-driver`, installed by the app "macOS RDP").
+//! The driver is inside the app, needs no administrator's password, and takes
+//! sound from this app only.
 
 use ironrdp_rdpsnd::pdu::AudioFormat;
 use ironrdp_server::AudinSampleSink;

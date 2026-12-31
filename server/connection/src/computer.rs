@@ -30,7 +30,7 @@ use tracing::{info, warn};
 use zeroize::Zeroizing;
 
 const SERVICE: &str = "TERMSRV";
-/// As in ../../../macrdp-kerberos/src/kerberos.rs.
+/// The skew that Active Directory allows by default.
 const MAX_TIME_SKEW: Duration = Duration::from_secs(5 * 60);
 
 const MINUTE: u64 = 60;

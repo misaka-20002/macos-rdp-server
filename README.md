@@ -25,7 +25,7 @@ What it protects and how is in [SECURITY.md](docs/SECURITY.md) (Chinese).
 | Folder | What it is | Based on |
 | --- | --- | --- |
 | `server` | The service for several people | This project, with code from `macrdp-kerberos` |
-| `macrdp-kerberos` | The [older server for one person](macrdp-kerberos/docs/single-user-server.md), whose code and drivers `server` uses | [clintcan/macrdp](https://github.com/clintcan/macrdp) `125e4fb` |
+| `macrdp-kerberos` | Code and drivers for the Mac that `server` uses | [clintcan/macrdp](https://github.com/clintcan/macrdp) `125e4fb` |
 | `ironrdp-kerberos` | The RDP protocol | [clintcan/IronRDP](https://github.com/clintcan/IronRDP) `85e4fa1d`, a fork of [Devolutions/IronRDP](https://github.com/Devolutions/IronRDP) |
 | `sspi-kerberos` | CredSSP and Kerberos | [Devolutions/sspi-rs](https://github.com/Devolutions/sspi-rs) `53467da` |
 
@@ -39,7 +39,6 @@ developers. GitHub runs the tests on Linux.
 
 ```bash
 (cd server && cargo test --locked --workspace)
-(cd macrdp-kerberos && cargo test --locked --bin macrdp)
 (cd sspi-kerberos && cargo test -p sspi --features network_client,__test-data)
 ```
 

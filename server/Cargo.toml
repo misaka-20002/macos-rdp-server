@@ -9,7 +9,7 @@ edition = "2021"
 license = "GPL-3.0-only"
 publish = false
 
-# As in ../macrdp-kerberos/Cargo.toml.
+# The changed ones in this repository.
 [patch.crates-io]
 # Kerberos-only CredSSP acceptor, see set_kerberos_auth.
 sspi = { path = "../sspi-kerberos" }
@@ -42,7 +42,6 @@ ironrdp-rdpeudp-tokio  = { path = "../ironrdp-kerberos/crates/ironrdp-rdpeudp-to
 ironrdp-tls            = { path = "../ironrdp-kerberos/crates/ironrdp-tls" }
 ironrdp-usb            = { path = "../ironrdp-kerberos/crates/ironrdp-usb" }
 
-# As in ../macrdp-kerberos/Cargo.toml.
 [patch."https://github.com/clintcan/macrdp"]
 macrdp-rdpeudp = { path = "../macrdp-kerberos/vendor/macrdp-rdpeudp" }
 

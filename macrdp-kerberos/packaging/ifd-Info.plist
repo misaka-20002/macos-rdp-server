@@ -1,16 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  Info.plist for ifd-macrdp.bundle — macrdp's PC/SC IFD handler, loaded by macOS
-  SmartCardServices (com.apple.ifdreader.slotd). make-app.sh fills __BUNDLE_ID__
-  and embeds the signed bundle in macrdp.app/Contents/Resources; install-ifd-handler.sh
-  copies it to /usr/local/libexec/SmartCardServices/drivers and can rewrite the
-  ifdVendorID/ifdProductID to match the USB device that triggers its load.
-
-  IMPORTANT: macOS loads a third-party IFD driver only on a USB *hotplug* whose
-  VID/PID match the values below. A headless server therefore needs a USB device
-  permanently attached; set ifdVendorID/ifdProductID to that device (or pass
-  IFD_VID=0x.. IFD_PID=0x.. to install-ifd-handler.sh). The defaults below are a
-  Transcend ESD310C SSD used during development.
+  Info.plist for ifd-macrdp.bundle: the PC/SC IFD handler that macOS SmartCardServices (com.apple.ifdreader.slotd)
+  loads as the reader of the login cards. server/trial.sh fills in __BUNDLE_ID__, and server/service.sh installs the
+  bundle and names it in /etc/reader.conf, so that it loads without a USB device.
 -->
 <plist version="1.0"><dict>
   <key>CFBundleExecutable</key><string>libifd_macrdp.dylib</string>
@@ -18,12 +10,9 @@
   <key>CFBundleName</key><string>ifd-macrdp</string>
   <key>CFBundlePackageType</key><string>BNDL</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-  <key>CFBundleVersion</key><string>__VERSION__</string>
-  <key>CFBundleShortVersionString</key><string>__VERSION__</string>
-  <!-- How the handler reaches macrdp: 2 = the Unix socket scard.sock with
-       peer-user checks (1, or no key, = the old 127.0.0.1:40242 TCP port).
-       The controller compares this with the installed bundle to tell the
-       user the handler must be updated. -->
+  <key>CFBundleVersion</key><string>0.19.6</string>
+  <key>CFBundleShortVersionString</key><string>0.19.6</string>
+  <!-- How the handler reaches the service: 2 = a Unix socket with checks of the peer's user. -->
   <key>MacrdpBridgeProtocol</key><integer>2</integer>
   <key>ifdCapabilities</key><string>0x00000000</string>
   <key>ifdProtocolSupport</key><string>0x00000001</string>

@@ -11,26 +11,26 @@ use anyhow::{Context as _, Result};
 use link::control::Places;
 
 // The parts of macrdp that this shares, under the names that they know each other by. `input` is a link to a file, and
-// not a path here, because it has modules of its own.
-#[cfg(target_os = "macos")]
+// not a path here, because it has modules of its own. Elsewhere than on a Mac they are there for their tests only.
+#[cfg(any(target_os = "macos", test))]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/aac.rs"]
 mod aac;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/alert.rs"]
 mod alert;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/ask_dialog.rs"]
 mod ask_dialog;
 #[cfg(target_os = "macos")]
 mod asks;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/audin/mod.rs"]
 mod audin;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/audio.rs"]
 mod audio;
@@ -38,39 +38,40 @@ mod audio;
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/audio_driver.rs"]
 mod audio_driver;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/audio_stale.rs"]
 mod audio_stale;
 #[cfg(target_os = "macos")]
 mod authenticator;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/camera/mod.rs"]
 mod camera;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod capture;
 #[cfg(target_os = "macos")]
 mod choices;
 #[cfg(target_os = "macos")]
 mod client;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/clipboard.rs"]
 mod clipboard;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/clipboard_rich.rs"]
 mod clipboard_rich;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/command.rs"]
 mod command;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/config_bool.rs"]
 mod config_bool;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/console.rs"]
 mod console;
@@ -78,7 +79,7 @@ mod console;
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/core_audio.rs"]
 mod core_audio;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[allow(dead_code)]
 #[path = "../../../macrdp-kerberos/src/cursor/mod.rs"]
 mod cursor;
@@ -94,34 +95,34 @@ mod file_promise;
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/file_promise_lazy.rs"]
 mod file_promise_lazy;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/h264_sps.rs"]
 mod h264_sps;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[allow(dead_code, unused_imports)]
 mod input;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/input_source.rs"]
 mod input_source;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/keyboard_layout.rs"]
 mod keyboard_layout;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/local_socket.rs"]
 mod local_socket;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/login_sessions.rs"]
 mod login_sessions;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/main_display.rs"]
 mod main_display;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/monitor_layout.rs"]
 mod monitor_layout;
@@ -137,7 +138,7 @@ mod printers;
 
 #[cfg(target_os = "macos")]
 mod recorders;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/reaper.rs"]
 mod reaper;
@@ -147,13 +148,13 @@ mod reaper;
 mod runloop_thread;
 #[cfg(target_os = "macos")]
 mod screen;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/security_key/mod.rs"]
 mod security_key;
 #[cfg(target_os = "macos")]
 mod show;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/side_thread.rs"]
 mod side_thread;
@@ -161,42 +162,49 @@ mod side_thread;
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/speaker.rs"]
 mod speaker;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/switcher_hud.rs"]
 mod switcher_hud;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/touch.rs"]
 mod touch;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/type_pin.rs"]
 mod type_pin;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/videotoolbox.rs"]
 mod videotoolbox;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/virtual_display/mod.rs"]
 mod virtual_display;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/virtual_hid.rs"]
 mod virtual_hid;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[allow(dead_code, unused_imports)]
 #[path = "../../../macrdp-kerberos/src/webauthn.rs"]
 mod webauthn;
-#[cfg(target_os = "macos")]
+/// In [`printers`] on a Mac.
+#[cfg(all(test, not(target_os = "macos")))]
+#[allow(dead_code)]
+#[path = "../../../macrdp-kerberos/src/rdpdr/xps.rs"]
+mod xps;
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 use for_macrdp::{
     boost_thread_qos, multi_monitor, permissions, shield, time_limits, AUDIO_STREAM_BUILDS, REBIND_AUDIO, RESYNC_AUDIO,
     RESYNC_VIDEO,
 };
 
 /// What the shared parts want of the rest of macrdp.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod for_macrdp {
     use std::sync::atomic::{AtomicBool, AtomicU64};
 

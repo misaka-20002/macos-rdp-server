@@ -138,7 +138,7 @@ pub fn scale_wants_hidpi(desktop_scale_factor: u32) -> bool {
 /// The pixel size a HiDPI panel's millimetre geometry is derived from, when
 /// it shouldn't follow the creation size: macrdp sets it to the configured
 /// `VD_WIDTH`x`VD_HEIGHT` because the display is created at the last client's
-/// size (src/last_size.rs), and a portrait or unusual-aspect client would
+/// size, and a portrait or unusual-aspect client would
 /// otherwise fix a panel shape that keeps later Retina clients out of the 2x
 /// pixel-density band for the whole process.
 static PANEL_SIZE_PX: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();

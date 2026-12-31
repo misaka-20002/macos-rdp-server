@@ -30,12 +30,10 @@ SIGN=(--force) AGENT_OPTIONS=library AGENT_ENTITLEMENTS=''
 
 # Builds the reader of the login cards as the bundle $1, signed as $2.
 reader() {
-    local version
-    version="$(sed -n 's/^version = "\(.*\)"/\1/p' ../macrdp-kerberos/Cargo.toml | head -n 1)"
     cargo build --release --locked --manifest-path ../macrdp-kerberos/ifd-handler/Cargo.toml
     mkdir -p "$1/Contents/MacOS"
     cp ../macrdp-kerberos/ifd-handler/target/release/libifd_macrdp.dylib "$1/Contents/MacOS/"
-    sed -e "s/__VERSION__/$version/g" -e "s/__BUNDLE_ID__/$ID.reader/g" ../macrdp-kerberos/packaging/ifd-Info.plist > "$1/Contents/Info.plist"
+    sed -e "s/__BUNDLE_ID__/$ID.reader/g" ../macrdp-kerberos/packaging/ifd-Info.plist > "$1/Contents/Info.plist"
     codesign "${SIGN[@]}" --options runtime -s "$2" "$1"
 }
 

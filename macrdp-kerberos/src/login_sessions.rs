@@ -45,23 +45,6 @@ pub async fn end(uid: u32) -> Result<()> {
     Ok(())
 }
 
-/// Starts the server there as the login does (front-door.sh), for a session that began before that was set up, or whose
-/// server has quit.
-pub async fn start_server(uid: u32) -> Result<()> {
-    let Some(app) = app_id() else { return Ok(()) };
-    let started = tokio::task::spawn_blocking(move || {
-        let session = format!("gui/{uid}");
-        // An account's own login item comes first there.
-        launchctl(&["kickstart", &format!("{session}/{app}.login")])
-            || launchctl(&["bootstrap", &session, &format!("/Library/LaunchAgents/{app}.server.plist")])
-            || launchctl(&["kickstart", &format!("{session}/{app}.server")])
-    })
-    .await?;
-    ensure!(started, "launchd doesn't start the server of user {uid}");
-    info!(uid, "started the server in a login session that had none");
-    Ok(())
-}
-
 /// Whether the desktop of a user has started. macOS says that someone is logged in some time before that. True if it
 /// can't be known.
 #[cfg(target_os = "macos")]
@@ -92,22 +75,6 @@ pub fn has_desktop(uid: u32) -> bool {
 #[cfg(not(target_os = "macos"))]
 pub fn has_desktop(_uid: u32) -> bool {
     true
-}
-
-/// The identifier of this app, which the names of its launchd jobs start with.
-#[cfg(target_os = "macos")]
-fn app_id() -> Option<String> {
-    use core_foundation::bundle::CFBundle;
-    use core_foundation::string::CFString;
-
-    let info = CFBundle::main_bundle().info_dictionary();
-    let id = info.find(CFString::from_static_string("CFBundleIdentifier"))?.downcast::<CFString>()?;
-    Some(id.to_string())
-}
-
-#[cfg(not(target_os = "macos"))]
-fn app_id() -> Option<String> {
-    None
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 #!/bin/bash
-# Build the passkey provider that make-app.sh puts inside "macOS RDP Server.app", and print the path of a stub app
+# Build the passkey provider that server/trial.sh puts inside "macOS RDP.app", and print the path of a stub app
 # that holds it. macOS lists the provider only if the app itself has the AutoFill entitlement too, which needs a
-# provisioning profile: make-app.sh takes both from the stub.
+# provisioning profile: trial.sh takes both from the stub.
 # Xcode registers the two App IDs and this Mac in the developer account when needed.
 #   build.sh <Apple team ID> <app's bundle ID> <version>
 # With SELFSIGNED as the team, it stays unsigned and needs no developer account: the caller signs it.

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build the camera extension that make-app.sh puts inside "macOS RDP Server.app", and print its path. It is
+# Build the camera extension that server/trial.sh puts inside "macOS RDP.app", and print its path. It is
 # macrdp's (gui/Sources/macrdpcamera), signed for a Mac registered in the developer account like the driver is.
 # Xcode registers its App ID when needed.
 #   build.sh <Apple team ID> <app's bundle ID>

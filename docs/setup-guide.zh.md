@@ -351,7 +351,7 @@ sudo "/Library/Application Support/macrdp-main-service/manager" card unpair ann
 再在 Admin Console 的“服务”里点“移除…”（驱动也会一起移除），最后移除读卡器：
 
 ```bash
-macrdp-kerberos/packaging/install-ifd-handler.sh --uninstall
+macrdp-kerberos/packaging/remove-ifd-handler.sh
 ```
 
 日志会留下。不再用这台 Mac 时，把域里的 `MAC-RDP` 计算机账户也删掉。

@@ -260,7 +260,7 @@ impl Devices {
         let channels = if stereo { 2 } else { 1 };
         if self.microphone.as_ref().is_none_or(|(_, now)| *now != channels) {
             // The installed app brings the driver.
-            let mut microphone = self.microphone.take().map(|(microphone, _)| microphone).or_else(|| crate::audin::sink(true));
+            let mut microphone = self.microphone.take().map(|(microphone, _)| microphone).or_else(|| crate::audin::sink());
             if let Some(microphone) = &mut microphone {
                 microphone.on_format(&AudioFormat {
                     format: WaveFormat::PCM,

@@ -40,6 +40,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::*;
 
+mod logon;
+
 const PAGE: (u16, u16) = (1280, 800);
 const HEIGHT: u16 = 900;
 const ANN: u32 = 501;

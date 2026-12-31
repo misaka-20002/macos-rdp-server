@@ -59,7 +59,7 @@ GROUP=macrdp_remote_users
 # As in macrdp-kerberos/src/login_card/mod.rs. Nothing here reads what is in it.
 CARDS='/Library/Application Support/macOS RDP Server/login-cards'
 # macOS takes readers only from there. It keeps its reader service running while the second file exists. The first line of
-# that is the one of macrdp-kerberos/packaging/install-ifd-handler.sh.
+# that is also in macrdp-kerberos/packaging/remove-ifd-handler.sh.
 READER=/usr/local/libexec/SmartCardServices/drivers/ifd-macrdp.bundle READERS=/etc/reader.conf
 READER_MARK='# Written by install-ifd-handler.sh of macrdp'
 
