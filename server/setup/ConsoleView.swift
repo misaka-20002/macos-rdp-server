@@ -58,9 +58,6 @@ struct ConsoleView: View {
                 }
         }
         .frame(minWidth: 680, minHeight: 440)
-        .sheet(item: $service.asks) { asks in
-            AdministratorSheet(asks: asks) { service.asks = nil }.onDisappear { asks.say(nil) }
-        }
         .alert(L("没有成功", "It didn't work"), isPresented: Binding(get: { service.trouble != nil }, set: { _ in service.trouble = nil })) {
         } message: {
             Text(service.trouble ?? "")

@@ -11,6 +11,9 @@
 //! becomes a fully transparent image; the client then gets the hidden system
 //! pointer instead of a transparent bitmap. An app that captures the mouse
 //! (UTM) leaves the image as it is, and only `CGCursorIsVisible` tells.
+//! While macOS asks for a password, the pointer is never hidden: its password
+//! window was seen in front with the pointer hidden for more than a minute,
+//! and nobody could find the field or the buttons.
 //!
 //! Fallback path: `NSCursor.currentSystemCursor` rendered via
 //! `NSBitmapImageRep`. It also returns cursors set by other processes
@@ -91,10 +94,18 @@ impl CursorState {
 mod macos {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
+    use std::time::{Duration, Instant};
 
     use anyhow::{anyhow, Result};
+    use core_foundation::base::{CFType, TCFType};
+    use core_foundation::dictionary::CFDictionary;
+    use core_foundation::string::CFString;
     use core_graphics::event::CGEvent;
     use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
+    use core_graphics::window::{
+        copy_window_info, kCGNullWindowID, kCGWindowListExcludeDesktopElements,
+        kCGWindowListOptionOnScreenOnly, kCGWindowOwnerName,
+    };
     use ironrdp_pdu::pointer::PointerPositionAttribute;
     use ironrdp_server::{DisplayUpdate, RGBAPointer};
     use objc2::rc::{autoreleasepool, Retained};
@@ -118,6 +129,8 @@ mod macos {
         cursor_scale: f64,
         /// one-shot guard for the cursor-size diagnostic log.
         diag_logged: bool,
+        /// Whether macOS was asking for a password, and when that was looked up.
+        password_window: Option<(bool, Instant)>,
     }
 
     // CGEventSource is a CF type — thread-safe by Apple convention, single-
@@ -147,7 +160,20 @@ mod macos {
                 display_id,
                 cursor_scale,
                 diag_logged: false,
+                password_window: None,
             })
+        }
+
+        /// Only looked up while the cursor is hidden, and not each time.
+        fn password_window(&mut self) -> bool {
+            match self.password_window {
+                Some((open, at)) if at.elapsed() < Duration::from_millis(500) => open,
+                _ => {
+                    let open = password_window_is_open();
+                    self.password_window = Some((open, Instant::now()));
+                    open
+                }
+            }
         }
 
         pub fn set_scale(&mut self, cursor_scale: f64) {
@@ -211,7 +237,13 @@ mod macos {
                 return;
             };
             let shown = unsafe { CGCursorIsVisible() } != 0;
-            let cursor = (shown && !fully_transparent(&cursor.0)).then_some(cursor);
+            let has_image = !fully_transparent(&cursor.0);
+            let cursor = match (shown && has_image) || self.password_window() {
+                true if has_image => Some(cursor),
+                // The last shape stays.
+                true => return,
+                false => None,
+            };
 
             // Size and hotspot are hashed too, so identical pixels at different
             // dimensions still register as a shape change.
@@ -559,6 +591,26 @@ mod macos {
         /// Deprecated without a replacement. It also knows when another
         /// process hides the cursor (measured on macOS 27.3 with UTM).
         fn CGCursorIsVisible() -> u32;
+    }
+
+    /// SecurityAgent has a window only while it asks for something.
+    fn password_window_is_open() -> bool {
+        let windows = copy_window_info(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            kCGNullWindowID,
+        );
+        let owner = unsafe { CFString::wrap_under_get_rule(kCGWindowOwnerName) };
+        windows.is_some_and(|windows| {
+            windows.iter().any(|window| {
+                let window = unsafe {
+                    CFDictionary::<CFString, CFType>::wrap_under_get_rule((*window).cast())
+                };
+                window
+                    .find(&owner)
+                    .and_then(|name| name.downcast::<CFString>())
+                    .is_some_and(|name| name == "SecurityAgent")
+            })
+        })
     }
 
     /// Some apps that hide the cursor leave WindowServer a cursor image with every alpha at 0.

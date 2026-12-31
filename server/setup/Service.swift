@@ -39,8 +39,6 @@ final class Service: ObservableObject {
     /// The findings are being looked for, which takes a while without a domain controller. Nothing has to wait for that.
     @Published private(set) var checks = false
     private var lastCheck: Task<Void, Never>?
-    /// The question for the password of an administrator.
-    @Published var asks: Asks?
     @Published var trouble: String?
     /// Of the login card that is being made.
     @Published private(set) var pin: String?
@@ -372,11 +370,13 @@ final class Service: ObservableObject {
         pin = nil
     }
 
-    /// Runs service.sh as root, once an administrator has agreed.
+    /// Runs service.sh as root, once an administrator has agreed in macOS's window.
     func does(_ what: String, _ folder: String, _ arguments: [String], output: URL? = nil) async -> Bool {
         busy = what
         defer { busy = nil }
-        guard let done = await asAdministrator(["/bin/bash", folder + "/service.sh"] + arguments, output: output) else { return false }
+        let why = L("macOS RDP 要修改这台 Mac 的远程桌面服务。", "macOS RDP wants to change this Mac's remote desktop service.")
+        let command = ["/bin/bash", folder + "/service.sh"] + arguments
+        guard let done = await Administrator.run(command, output: output, why: why) else { return false }
         if !done.worked { trouble = Self.explained(done.errors.trimmed) }
         return done.worked
     }

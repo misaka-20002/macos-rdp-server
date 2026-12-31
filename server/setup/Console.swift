@@ -12,6 +12,7 @@ enum Main {
     static func main() {
         let arguments = CommandLine.arguments
         if arguments.count > 2, arguments[1] == "--render" { exit(render(to: arguments[2])) }
+        if arguments.count > 1, arguments[1] == Administrator.option { exit(Administrator.work(Array(arguments.dropFirst(2)))) }
         let service = Service()
         OneWindow(name, size, ConsoleView(service: service)) { await service.check() }.run()
     }
@@ -38,7 +39,6 @@ enum Main {
                                                                                                               (.logon, newLocal, "new-local"), (.logon, local, "local"), (.people, local, "local-people")] {
             guard OneWindow(name, size, ConsoleView(service: service, page: page)).render(to: "\(folder)/\(file).png") else { return 1 }
         }
-        let asks = AdministratorSheet(asks: Asks(L("要修改这台 Mac 的远程桌面服务。", "This changes the remote desktop service of this Mac."))) {}
-        return OneWindow(name, NSSize(width: 420, height: 220), asks).render(to: "\(folder)/administrator.png") ? 0 : 1
+        return 0
     }
 }

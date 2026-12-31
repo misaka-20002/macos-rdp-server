@@ -1,110 +1,97 @@
-// What only an administrator may do. The window asks for the password itself: macOS's own password window takes the
-// keyboard away from everything else, and over a remote connection it can stay behind without a pointer.
-import SwiftUI
+// What only an administrator may do. macOS asks for one in its own window, on behalf of this app, which never sees the
+// password. The app then starts itself as root for this one thing.
+import AppKit
+import Security
 
-/// Waits for the password of the person at this console.
-@MainActor
-final class Asks: Identifiable {
-    let why: String
-    private var answer: CheckedContinuation<String?, Never>?
+enum Administrator {
+    static let option = "--as-root"
 
-    init(_ why: String, _ answer: CheckedContinuation<String?, Never>? = nil) { (self.why, self.answer) = (why, answer) }
-
-    /// Nil is Cancel. Only the first answer counts.
-    func say(_ password: String?) {
-        answer?.resume(returning: password)
-        answer = nil
+    /// Runs this as root once an administrator agrees, with what it prints added to `output`. Nil is Cancel.
+    static func run(_ command: [String], output: URL?, why: String) async -> Done? {
+        let done = await withCheckedContinuation { done in
+            DispatchQueue.global().async { done.resume(returning: ask(command, output, why)) }
+        }
+        return done
     }
-}
 
-struct AdministratorSheet: View {
-    let asks: Asks
-    let done: () -> Void
-    @State private var password = ""
-    @State private var wrong: String?
-    @State private var checks = false
-    @FocusState private var types: Bool
+    private static func ask(_ command: [String], _ output: URL?, _ why: String) -> Done? {
+        var reference: AuthorizationRef?
+        var status = AuthorizationCreate(nil, nil, [], &reference)
+        guard status == errAuthorizationSuccess, let reference else { return failed(status) }
+        // The next thing asks again.
+        defer { AuthorizationFree(reference, [.destroyRights]) }
+        status = allow(reference, why)
+        // The keyboard goes back to the console.
+        DispatchQueue.main.async { NSApp.activate(ignoringOtherApps: true) }
+        if status == errAuthorizationCanceled { return nil }
+        guard status == errAuthorizationSuccess else { return failed(status) }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .top, spacing: 12) {
-                Image(systemName: "lock.fill").font(.largeTitle).foregroundStyle(.secondary)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(L("需要管理员权限", "This needs an administrator")).font(.headline)
-                    Text(asks.why)
-                    Text(L("输入 \(NSUserName()) 的 Mac 密码。只用这一次，不会保存。", "Type the Mac password of \(NSUserName()). It is used this once, and not kept."))
-                        .foregroundStyle(.secondary)
+        // Deprecated, but the other way is a helper that stays on the Mac, and that people have to allow in System
+        // Settings before the first installation. Swift doesn't have it.
+        typealias Execute = @convention(c) (AuthorizationRef, UnsafePointer<CChar>, AuthorizationFlags,
+                                            UnsafePointer<UnsafeMutablePointer<CChar>?>, UnsafeMutablePointer<UnsafeMutablePointer<FILE>?>) -> OSStatus
+        guard let symbol = dlsym(dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_NOW), "AuthorizationExecuteWithPrivileges"),
+              let program = Bundle.main.executablePath else { return failed(errAuthorizationToolExecuteFailure) }
+        var arguments = ([option, output?.path ?? "/dev/null"] + command).map { strdup($0) } + [nil]
+        defer { arguments.forEach { free($0) } }
+        var pipe: UnsafeMutablePointer<FILE>?
+        status = unsafeBitCast(symbol, to: Execute.self)(reference, program, [], &arguments, &pipe)
+        guard status == errAuthorizationSuccess, let pipe else { return failed(status) }
+        defer { fclose(pipe) }
+        var said = Data(), part = [UInt8](repeating: 0, count: 4096)
+        while case let count = fread(&part, 1, part.count, pipe), count > 0 { said.append(contentsOf: part[..<count]) }
+        // The exit code is in the last line.
+        let lines = String(decoding: said, as: UTF8.self).split(separator: "\n", omittingEmptySubsequences: false)
+        let code = lines.last.flatMap { Int32($0) }
+        return Done(output: "", errors: lines.dropLast(code == nil ? 0 : 1).joined(separator: "\n"), code: code ?? 1)
+    }
+
+    private static func allow(_ reference: AuthorizationRef, _ why: String) -> OSStatus {
+        kAuthorizationRightExecute.withCString { right in
+            kAuthorizationEnvironmentPrompt.withCString { prompt in
+                why.withCString { text in
+                    var right = AuthorizationItem(name: right, valueLength: 0, value: nil, flags: 0)
+                    var prompt = AuthorizationItem(name: prompt, valueLength: strlen(text), value: UnsafeMutableRawPointer(mutating: text), flags: 0)
+                    return withUnsafeMutablePointer(to: &right) { right in
+                        withUnsafeMutablePointer(to: &prompt) { prompt in
+                            var rights = AuthorizationRights(count: 1, items: right)
+                            var environment = AuthorizationEnvironment(count: 1, items: prompt)
+                            return AuthorizationCopyRights(reference, &rights, &environment, [.interactionAllowed, .extendRights, .preAuthorize], nil)
+                        }
+                    }
                 }
-                .fixedSize(horizontal: false, vertical: true)
-            }
-            SecureField(L("Mac 密码", "Mac password"), text: $password)
-                .textFieldStyle(.roundedBorder)
-                .focused($types)
-                .disabled(checks)
-            if let wrong { Text(wrong).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
-            HStack {
-                if checks { ProgressView().controlSize(.small) }
-                Spacer()
-                Button(L("取消", "Cancel"), role: .cancel) { finish(nil) }.keyboardShortcut(.cancelAction)
-                Button(L("继续", "Continue")) { Task { await check() } }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(password.isEmpty || checks)
             }
         }
-        .padding(20)
-        .frame(width: 420)
-        .onAppear { types = true }
     }
 
-    private func finish(_ password: String?) {
-        asks.say(password)
-        done()
+    private static func failed(_ status: OSStatus) -> Done {
+        let why = SecCopyErrorMessageString(status, nil) as String? ?? ""
+        return Done(output: "", errors: L("macOS 没有给管理员权限：", "macOS didn't give the rights of an administrator: ") + "\(why) (\(status))", code: 1)
     }
 
-    private func check() async {
-        (checks, wrong) = (true, nil)
-        let typed = password
+    /// The part that is root: `arguments` are the file for the output, and the command.
+    static func work(_ arguments: [String]) -> Int32 {
+        // macOS makes only the effective user root, and bash gives that up.
+        guard geteuid() == 0, arguments.count > 1, initgroups("root", 0) == 0, setgid(0) == 0, setuid(0) == 0,
+              let output = FileHandle(forWritingAtPath: arguments[0]) else { return 1 }
+        _ = try? output.seekToEnd()
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: arguments[1])
+        process.arguments = Array(arguments[2...])
+        process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = output
+        // The console reads this end.
+        process.standardError = FileHandle.standardOutput
+        var code: Int32 = 1
         do {
-            if try await Task.detached(operation: { try isMacPassword(typed, of: NSUserName()) }).value { return finish(typed) }
-            wrong = L("密码不对。", "The password is wrong.")
+            try process.run()
+            process.waitUntilExit()
+            code = process.terminationStatus
         } catch {
-            wrong = error.localizedDescription
+            FileHandle.standardOutput.write(Data(error.localizedDescription.utf8))
         }
-        (checks, password) = (false, "")
-        // The field can take the keyboard again only once it isn't disabled any more.
-        DispatchQueue.main.async { types = true }
+        FileHandle.standardOutput.write(Data("\n\(code)".utf8))
+        return code
     }
 }
-
-extension Service {
-    /// Runs this as root. Nil if the person changed their mind.
-    func asAdministrator(_ command: [String], output: URL?) async -> Done? {
-        let why = L("要修改这台 Mac 的远程桌面服务。", "This changes the remote desktop service of this Mac.")
-        // sudo is for administrators only.
-        guard await run("/usr/bin/id", ["-G"]).output.split(whereSeparator: \.isWhitespace).contains("80") else {
-            return await asSomebodyElse(command, output, why)
-        }
-        let password = await withCheckedContinuation { asks = Asks(why, $0) }
-        guard let password else { return nil }
-        var command = ["/usr/bin/env", "PATH=/usr/bin:/bin:/usr/sbin:/sbin"] + command
-        if let output { command = ["/bin/sh", "-c", "exec \"$@\" >> \"$0\"", output.path] + command }
-        return await run("/usr/bin/sudo", ["-k", "-S", "-p", "", "--"] + command, input: password + "\n")
-    }
-
-    /// For people who aren't administrators, macOS asks for the name and password of one.
-    private func asSomebodyElse(_ command: [String], _ output: URL?, _ why: String) async -> Done? {
-        var command = command.map(quoted).joined(separator: " ")
-        if let output { command += " >> " + quoted(output.path) }
-        let script = """
-            on run argv
-            do shell script (item 1 of argv) with prompt (item 2 of argv) with administrator privileges
-            end run
-            """
-        let done = await run("/usr/bin/osascript", ["-e", script, command, why])
-        // Cancel.
-        return !done.worked && done.errors.contains("(-128)") ? nil : done
-    }
-}
-
-/// For a shell.
-private func quoted(_ text: String) -> String { "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'" }
