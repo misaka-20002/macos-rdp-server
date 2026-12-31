@@ -352,7 +352,8 @@ fn layout(monitors: &[link::Monitor]) -> Result<Layout> {
         bottom: monitor.top + i32::from(monitor.height) - 1,
         flags: if (monitor.left, monitor.top) == (0, 0) { MonitorFlags::PRIMARY } else { MonitorFlags::empty() },
     };
-    Layout::from_client(&monitors.iter().map(monitor).collect::<Vec<_>>()).context("no monitors")
+    let layout = Layout::from_client(&monitors.iter().map(monitor).collect::<Vec<_>>()).context("no monitors")?;
+    Ok(layout.with_scales(monitors.iter().map(|monitor| monitor.scale)))
 }
 
 /// Sends the displays of these monitors. Only the main one has to work.
@@ -446,13 +447,16 @@ fn only_main(layout: &Layout, display: u32) -> Vec<Option<u32>> {
 fn own_displays(screen: &Screen, asked: u32, layout: &Layout, login_window: bool) -> Result<Vec<Option<u32>>> {
     let main = layout.primary();
     let sizes: Vec<_> = layout.monitors().iter().map(|monitor| picture_size((monitor.width, monitor.height))).collect();
-    let mut wanted = places(layout, &sizes);
-    // The main one is the first there.
-    wanted[..=main].rotate_right(1);
-    if login_window {
-        wanted.truncate(1);
-    }
-    let mut displays = fit_or_main(screen, asked, &wanted, !login_window)?;
+    let wanted = || {
+        let mut wanted = places(layout, &sizes);
+        // The main one is the first there.
+        wanted[..=main].rotate_right(1);
+        if login_window {
+            wanted.truncate(1);
+        }
+        wanted
+    };
+    let mut displays = fit_or_main(screen, asked, wanted, !login_window)?;
     displays.resize(sizes.len(), None);
     displays[..=main].rotate_left(1);
     Ok(displays)

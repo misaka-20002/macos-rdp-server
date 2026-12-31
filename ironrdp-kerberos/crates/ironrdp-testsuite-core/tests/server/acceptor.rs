@@ -26,8 +26,9 @@ use ironrdp_dvc::DrdynvcServer;
 use ironrdp_dvc::pdu::{CreateResponsePdu, CreationStatus, DrdynvcClientPdu};
 use ironrdp_echo::server::EchoServer;
 use ironrdp_pdu::gcc::{
-    ClientCoreOptionalData, ClientEarlyCapabilityFlags, ClientMessageChannelData, ClientMonitorData, Monitor,
-    MonitorFlags, MultiTransportChannelData, MultiTransportFlags,
+    ClientCoreOptionalData, ClientEarlyCapabilityFlags, ClientMessageChannelData, ClientMonitorData,
+    ClientMonitorExtendedData, ExtendedMonitorInfo, Monitor, MonitorFlags, MonitorOrientation,
+    MultiTransportChannelData, MultiTransportFlags,
 };
 use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent, KeyboardFlags as FastPathKeyboardFlags};
 use ironrdp_pdu::input::scan_code::KeyboardFlags as ScanCodeFlags;
@@ -1189,6 +1190,47 @@ fn client_monitor_data_is_kept_in_the_order_sent() {
     ];
 
     assert_eq!(client_monitors_after_accepting(Some(monitors.clone())), monitors);
+}
+
+/// Returns the monitors' scales in the acceptor's result for a client that sends one monitor and `factors`, each for the
+/// desktop and the device.
+fn scales_after_accepting(factors: &[(u32, u32)]) -> Vec<Option<u32>> {
+    let mut client_blocks = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
+    client_blocks.network = None;
+    client_blocks.monitor = Some(ClientMonitorData {
+        monitors: vec![Monitor {
+            left: 0,
+            top: 0,
+            right: 1279,
+            bottom: 799,
+            flags: MonitorFlags::PRIMARY,
+        }],
+    });
+    client_blocks.monitor_extended = Some(ClientMonitorExtendedData {
+        extended_monitors_info: factors
+            .iter()
+            .map(|&(desktop_scale_factor, device_scale_factor)| ExtendedMonitorInfo {
+                physical_width: 300,
+                physical_height: 200,
+                orientation: MonitorOrientation::Landscape,
+                desktop_scale_factor,
+                device_scale_factor,
+            })
+            .collect(),
+    });
+    accepted(client_blocks, &CLIENT_INFO_PDU_BUFFER).1.client_monitor_scales
+}
+
+#[test]
+fn a_monitor_has_a_scale_only_with_valid_factors() {
+    assert_eq!(scales_after_accepting(&[(150, 140)]), [Some(150)]);
+    assert_eq!(scales_after_accepting(&[(150, 0)]), [None]);
+    assert_eq!(scales_after_accepting(&[(600, 180)]), [None]);
+}
+
+#[test]
+fn scales_that_do_not_fit_the_monitors_are_left_out() {
+    assert!(scales_after_accepting(&[(150, 140), (100, 100)]).is_empty());
 }
 
 #[test]

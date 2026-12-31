@@ -248,7 +248,7 @@ impl rustls::client::danger::ServerCertVerifier for AnyCertificate {
 }
 
 fn config(name: &str, how: &How) -> Config {
-    use ironrdp_pdu::gcc::{ClientMonitorData, ConnectionType, KeyboardType, Monitor, MonitorFlags, MultiTransportFlags, RdpVersion};
+    use ironrdp_pdu::gcc::{ClientMonitorData, ClientMonitorExtendedData, ExtendedMonitorInfo, MonitorOrientation, ConnectionType, KeyboardType, Monitor, MonitorFlags, MultiTransportFlags, RdpVersion};
     use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
     use ironrdp_pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
 
@@ -281,7 +281,7 @@ fn config(name: &str, how: &How) -> Config {
         multitransport_flags: (*how == How::Udp)
             .then_some(MultiTransportFlags::TRANSPORT_TYPE_UDP_FECR | MultiTransportFlags::SOFT_SYNC_TCP_TO_UDP),
         performance_flags: PerformanceFlags::default(),
-        desktop_scale_factor: 0,
+        desktop_scale_factor: 125,
         hardware_id: None,
         license_cache: None,
         timezone_info: TimezoneInfo::default(),
@@ -301,7 +301,16 @@ fn config(name: &str, how: &How) -> Config {
         desktop_physical_size: None,
         desktop_orientation: None,
         device_scale_factor: None,
-        monitor_extended_layout: None,
+        monitor_extended_layout: (*how == How::TwoMonitors).then(|| {
+            let info = |desktop_scale_factor, device_scale_factor| ExtendedMonitorInfo {
+                physical_width: 300,
+                physical_height: 200,
+                orientation: MonitorOrientation::Landscape,
+                desktop_scale_factor,
+                device_scale_factor,
+            };
+            ClientMonitorExtendedData { extended_monitors_info: vec![info(100, 100), info(150, 140)] }
+        }),
         relative_mouse_input: false,
         rdp_version: RdpVersion::V5_PLUS,
     }
@@ -539,6 +548,8 @@ struct World {
     card: Option<(u32, bool)>,
     /// The agents that connect next, by the socket that they connect to.
     next: [VecDeque<u32>; 2],
+    /// Of the client's monitors, as the last desktop was told.
+    scales: Vec<Option<u16>>,
 }
 
 impl World {
@@ -674,6 +685,7 @@ impl FakeDesktop {
 impl Desktop for FakeDesktop {
     fn show(&mut self, wanted: &Wanted, to: &Outgoing) {
         self.shown = Some((wanted.show, wanted.monitors.len() as u8, to.clone()));
+        self.mac.lock().unwrap().scales = wanted.monitors.iter().map(|monitor| monitor.scale).collect();
         self.picture(true);
     }
     fn check(&mut self) -> Result<()> {
@@ -880,6 +892,7 @@ async fn with_the_service(name: &str, work: impl AsyncFnOnce(&TheMac, SocketAddr
         locked: HashMap::from([(ANN, true), (BOB, true)]),
         card: None,
         next: Default::default(),
+        scales: Vec::new(),
     }));
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let address = listener.local_addr()?;
@@ -956,6 +969,7 @@ async fn a_client_comes_back_when_its_connection_breaks() -> Result<()> {
         let mut now = Someone::comes_with("ann", How::ComesBack(cookie.clone()), address);
         now.gets_to(ANN, mac).await;
         assert_eq!(now.pages, 0);
+        assert_eq!(mac.lock().unwrap().scales, [Some(125)]);
         assert!(now.cookie.take().is_some_and(|next| next != cookie));
         now.client.abort();
         before.client.abort();
@@ -985,6 +999,7 @@ async fn every_kind_of_client_gets_what_it_can_show() -> Result<()> {
             }
         }
         assert_eq!(screen, Some((640 + u32::from(PAGE.0), PAGE.1.into())));
+        assert_eq!(mac.lock().unwrap().scales, [Some(100), Some(150)]);
         wide.client.abort();
         all_leave(mac).await;
         // One gets the pictures over UDP, and over TCP again when nothing gets through. Unlike mstsc, this client doesn't

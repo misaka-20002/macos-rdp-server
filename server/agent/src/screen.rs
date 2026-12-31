@@ -29,6 +29,13 @@ const ARRANGES: Duration = Duration::from_secs(6);
 const ARRANGE_AGAIN: Duration = Duration::from_millis(500);
 /// Orders come in pairs: the one after "withdraw" may need the display still.
 const STAYS: Duration = Duration::from_millis(500);
+/// macOS has room for so few points at least on its own displays. With less, some windows don't fit.
+const FEWEST_POINTS: (f64, f64) = (1024.0, 640.0);
+/// How wide macOS draws what is on a display, in pixels, at most: two for each point. Until it is found to draw less,
+/// that is the largest that a display can be created with.
+static DRAWS: AtomicU32 = AtomicU32::new(8192);
+/// What macOS 26 drew.
+const DRAWS_LESS: u32 = 4096;
 /// For a login window that no client sees yet.
 const ANY_SIZE: (u16, u16) = (1920, 1080);
 
@@ -45,13 +52,24 @@ pub struct Place {
 
 impl Place {
     pub fn main(size: (u16, u16)) -> Self {
-        Self { size, scale: fit_scale(size.0.into(), size.1.into(), false), at: (0, 0) }
+        Self { size, scale: scale(size, None, DRAWS_LESS), at: (0, 0) }
     }
+}
+
+/// Things are as large as Windows draws them there. But macOS draws two pixels for each point: with a larger scale they
+/// would have to be blown up. If the client doesn't say how large they are, it depends on the size.
+fn scale((width, height): (u16, u16), percent: Option<u16>, draws: u32) -> f64 {
+    let Some(percent) = percent else { return fit_scale(width.into(), height.into(), false) };
+    let (width, height) = (f64::from(width), f64::from(height));
+    let most = (width / FEWEST_POINTS.0).min(height / FEWEST_POINTS.1).min(2.0);
+    let least = (2.0 * width / f64::from(draws)).max(1.0);
+    (f64::from(percent) / 100.0).min(most).max(least)
 }
 
 /// The displays for a client's monitors, whose pictures have these sizes.
 pub fn places(layout: &Layout, sizes: &[(u16, u16)]) -> Vec<Place> {
-    let scales: Vec<_> = sizes.iter().map(|size| Place::main(*size).scale).collect();
+    let draws = DRAWS.load(Ordering::Relaxed);
+    let scales: Vec<_> = sizes.iter().zip(layout.scales()).map(|(size, percent)| scale(*size, *percent, draws)).collect();
     // If they can't touch as the client's monitors do, everything is equally large on all of them.
     let (scales, places) = match layout.origins_in_points(&scales) {
         Some(places) => (scales, places),
@@ -118,6 +136,17 @@ fn pixels(place: &Place) -> (u32, u32) {
     (place.size.0.into(), place.size.1.into())
 }
 
+/// An error if macOS doesn't draw as many pixels as such a scale takes. Then [`places`] uses larger ones.
+fn draws_finely(display: &VirtualDisplay, place: &Place) -> Result<()> {
+    let drawn = CGDisplay::new(display.display_id()).display_mode().map_or(0, |mode| mode.pixel_width());
+    let needed = 2.0 * f64::from(place.size.0) / place.scale;
+    if drawn == 0 || drawn >= u64::from(place.size.0) || needed <= f64::from(DRAWS_LESS) {
+        return Ok(());
+    }
+    DRAWS.store(DRAWS_LESS, Ordering::Relaxed);
+    anyhow::bail!("macOS draws only {drawn} pixels for {place:?}")
+}
+
 impl Screen {
     /// Before [`Screen::fit`]. What was asked for earlier isn't wanted any more.
     pub fn ask(&self) -> u32 {
@@ -157,6 +186,9 @@ impl Screen {
                 }),
             };
             changed = true;
+            if let (Ok(()), Some(display)) = (&done, displays.get(number)) {
+                draws_finely(display, place)?;
+            }
             match done {
                 Ok(()) => {}
                 Err(error) if number == 0 => return Err(error),
@@ -219,10 +251,51 @@ impl Screen {
 }
 
 /// The displays to show: the client's own if they work.
-pub fn fit_or_main(screen: &Screen, asked: u32, places: &[Place], windows: bool) -> Result<Vec<Option<u32>>> {
-    screen.fit(asked, places, windows).or_else(|error| {
+pub fn fit_or_main(
+    screen: &Screen,
+    asked: u32,
+    places: impl Fn() -> Vec<Place>,
+    windows: bool,
+) -> Result<Vec<Option<u32>>> {
+    let drew = DRAWS.load(Ordering::Relaxed);
+    let mut done = screen.fit(asked, &places(), windows);
+    if let (Err(error), true) = (&done, DRAWS.load(Ordering::Relaxed) != drew) {
+        info!(error = format!("{error:#}"), "using larger scales");
+        done = screen.fit(asked, &places(), windows);
+    }
+    done.or_else(|error| {
         screen.still_wanted(asked)?;
         warn!(error = format!("{error:#}"), "no display of the client's own; showing the main one");
         Ok(vec![Some(CGDisplay::main().id)])
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn things_are_as_large_as_windows_draws_them() {
+        let scale = |size, percent| scale(size, Some(percent), 8192);
+        assert_eq!(scale((2880, 1920), 200), 2.0);
+        assert_eq!(scale((3840, 2160), 150), 1.5);
+        assert_eq!(scale((2560, 1440), 100), 1.0);
+        // macOS draws no more pixels for a point.
+        assert_eq!(scale((3840, 2160), 300), 2.0);
+        // A small window still has room for the windows of macOS.
+        assert_eq!(scale((1280, 800), 200), 1.25);
+        assert_eq!(scale((800, 600), 200), 1.0);
+    }
+
+    #[test]
+    fn it_depends_on_the_size_if_the_client_doesn_t_say() {
+        assert_eq!(scale((3840, 2160), None, 8192), 2.0);
+        assert_eq!(scale((1920, 1080), None, 8192), 1.0);
+    }
+
+    #[test]
+    fn a_macos_that_draws_less_gets_a_larger_scale() {
+        assert_eq!(scale((3840, 2160), Some(150), DRAWS_LESS), 1.875);
+        assert_eq!(scale((2880, 1920), Some(150), DRAWS_LESS), 1.5);
+    }
 }

@@ -282,6 +282,8 @@ pub struct ConnectionInfo {
     /// empty when the client sent none. It doesn't change the Monitor Layout PDU
     /// the acceptor sends, which still describes one monitor.
     pub client_monitors: Vec<ironrdp_pdu::gcc::Monitor>,
+    /// (macrdp 44) See [`ironrdp_acceptor::AcceptorResult::client_monitor_scales`].
+    pub client_monitor_scales: Vec<Option<u32>>,
     /// (macrdp) See [`ironrdp_acceptor::AcceptorResult::monitor_layout`]: the
     /// client's multi-monitor layout when the session adopted it (with
     /// [`RdpServerBuilder::with_honor_client_monitor_layout`](crate::RdpServerBuilder::with_honor_client_monitor_layout)),
@@ -339,6 +341,7 @@ impl ConnectionInfo {
             timezone_info: None,
             auto_reconnect: false,
             client_monitors: Vec::new(),
+            client_monitor_scales: Vec::new(), // (macrdp 44)
             monitor_layout: None,
             routing_token: None,
             redirected_session_id: None,
@@ -7115,6 +7118,7 @@ impl RdpServer {
                     timezone_info: result.timezone_info.clone(),
                     auto_reconnect: is_auto_reconnect,
                     client_monitors: result.client_monitors,
+                    client_monitor_scales: result.client_monitor_scales, // (macrdp 44)
                     monitor_layout: result.monitor_layout,
                     routing_token: result.routing_token.clone(),
                     redirected_session_id: result

@@ -436,7 +436,7 @@ mod tests {
     }
 
     fn show(permit: u32) -> Event {
-        let monitors = vec![Monitor { left: 0, top: 0, width: 800, height: 600 }];
+        let monitors = vec![Monitor { left: 0, top: 0, width: 800, height: 600, scale: None }];
         says(ToAgent::Show { show: 1, permit, monitors, keyboard: Keyboard::default(), fingers: 0, bitrate: 1 })
     }
 

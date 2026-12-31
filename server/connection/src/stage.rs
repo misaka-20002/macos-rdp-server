@@ -257,7 +257,8 @@ impl<C: Client> Stage<C> {
 
     fn resize(&mut self, window: Layout) {
         if window != self.window {
-            info!(now = ?window.monitors(), before = ?self.window.monitors(), "the client's window has a new size");
+            let scales = window.scales();
+            info!(now = ?window.monitors(), ?scales, before = ?self.window.monitors(), "the client's window has a new size");
             self.window = window;
             self.speed.set_pixels(pixels(&self.window));
             self.show_again();

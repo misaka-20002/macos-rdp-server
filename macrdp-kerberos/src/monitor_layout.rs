@@ -60,6 +60,8 @@ pub struct Layout {
     /// The client's rectangles as it sent them, for the messages that carry
     /// them unchanged (Monitor Layout PDU, EGFX `RESET_GRAPHICS`).
     client: Vec<Monitor>,
+    /// See [`Self::with_scales`]. One for each monitor.
+    scales: Vec<Option<u16>>,
 }
 
 impl Layout {
@@ -87,6 +89,7 @@ impl Layout {
             })
             .collect::<Option<Vec<_>>>()?;
         Some(Self {
+            scales: vec![None; monitors.len()],
             monitors,
             desktop,
             client: monitors_in.to_vec(),
@@ -130,6 +133,20 @@ impl Layout {
             }
         }
         Some(layout)
+    }
+
+    /// The same with the client's scale of each monitor, in percent. Only
+    /// `server/` uses it. Monitors without one have `None`.
+    #[allow(dead_code)]
+    pub fn with_scales(mut self, scales: impl IntoIterator<Item = Option<u16>>) -> Self {
+        let none = std::iter::repeat(None);
+        self.scales = scales.into_iter().chain(none).take(self.monitors.len()).collect();
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn scales(&self) -> &[Option<u16>] {
+        &self.scales
     }
 
     pub fn monitors(&self) -> &[SessionMonitor] {

@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 /// Both sides have to have the same.
-pub const VERSION: u32 = 15;
+pub const VERSION: u32 = 16;
 
 /// A check of a Mac with many accounts has a long answer.
 const MAX_VALUE: usize = 1024 * 1024;
@@ -72,6 +72,8 @@ pub struct Monitor {
     pub top: i32,
     pub width: u16,
     pub height: u16,
+    /// How large Windows draws things on it, in percent, if the client says so.
+    pub scale: Option<u16>,
 }
 
 /// A part of a monitor, in pixels from its top left corner.

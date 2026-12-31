@@ -17,7 +17,8 @@ use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
 use ironrdp_server::{
     ConnectionHandler, ConnectionInfo, DesktopSize, DisplayContext, KeyboardEvent, MouseEvent, RdpServer,
-    RdpServerDisplay, RdpServerDisplayUpdates, RdpServerInputHandler, ServerAutoReconnect, ServerError, ServerErrorExt as _, ServerEvent, ServerResult,
+    RdpServerDisplay, RdpServerDisplayUpdates, RdpServerInputHandler, ServerAutoReconnect,
+    ServerError, ServerErrorExt as _, ServerEvent, ServerResult,
 };
 use link::control::Places;
 use sspi::credssp::KerberosAuthorizer;
@@ -195,7 +196,11 @@ impl ConnectionHandler for Watch {
         // It comes before the graphics.
         if let Some(window) = info.monitor_layout.as_deref().and_then(Layout::from_client) {
             info!(client = self.events.client, monitors = ?window.monitors(), "the client uses several monitors");
-            *self.window.lock().unwrap_or_else(PoisonError::into_inner) = window;
+            let scales = info.client_monitor_scales.iter().map(|percent| monitors::scale(*percent));
+            *self.window.lock().unwrap_or_else(PoisonError::into_inner) = window.with_scales(scales);
+        } else {
+            let mut window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
+            *window = window.clone().with_scales([monitors::scale(info.desktop_scale_factor)]);
         }
         self.events.send(FromClient::Keyboard(link::Keyboard { layout: info.keyboard_layout, mac }));
         self.ready.notify_one();

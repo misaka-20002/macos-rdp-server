@@ -142,6 +142,8 @@ pub struct Acceptor {
     multitransport_flags: Option<gcc::MultiTransportFlags>,
     early_capability_flags: gcc::ClientEarlyCapabilityFlags,
     client_monitors: Vec<gcc::Monitor>,
+    /// (macrdp 44)
+    client_monitor_scales: Vec<Option<u32>>,
     routing_token: Option<String>,
     client_cluster_data: Option<gcc::ClientClusterData>,
     password_cookie: Option<PasswordCookie>,
@@ -529,6 +531,10 @@ pub struct AcceptorResult {
     /// server's session and still lists one monitor spanning the desktop size,
     /// whatever the server presents.
     pub client_monitors: Vec<gcc::Monitor>,
+    /// (macrdp 44) The desktop scale factor of each of [`client_monitors`](Self::client_monitors), in percent, from the
+    /// client's GCC `ClientMonitorExtendedData` block (section 2.2.1.3.9). `None` for one that the client gave no valid
+    /// factor. Empty when the client did not send the block, or one that doesn't fit the monitors.
+    pub client_monitor_scales: Vec<Option<u32>>,
     /// (macrdp) The monitor layout the session adopted from the client, in the
     /// client's coordinates (primary at (0,0), others possibly negative), when
     /// `set_honor_client_monitor_layout()` is on and the client sent a usable
@@ -631,6 +637,7 @@ impl Acceptor {
             multitransport_flags: None,
             early_capability_flags: gcc::ClientEarlyCapabilityFlags::empty(),
             client_monitors: Vec::new(),
+            client_monitor_scales: Vec::new(), // (macrdp 44)
             routing_token: None,
             client_cluster_data: None,
             password_cookie: None,
@@ -980,6 +987,7 @@ impl Acceptor {
             multitransport_flags: consumed.multitransport_flags,
             early_capability_flags: consumed.early_capability_flags,
             client_monitors: consumed.client_monitors,
+            client_monitor_scales: consumed.client_monitor_scales, // (macrdp 44)
             routing_token: consumed.routing_token,
             client_cluster_data: consumed.client_cluster_data,
             password_cookie: consumed.password_cookie,
@@ -1312,6 +1320,7 @@ impl Acceptor {
                 multitransport_response_success: self.received_multitransport_response,
                 client_early_capability_flags: self.early_capability_flags,
                 client_monitors: self.client_monitors.clone(),
+                client_monitor_scales: self.client_monitor_scales.clone(), // (macrdp 44)
                 monitor_layout: self.monitor_layout.clone(),
                 reactivation: self.reactivation,
                 credentials: self.credentials_for_result(),
@@ -1639,6 +1648,16 @@ impl Sequence for Acceptor {
                 self.early_capability_flags = early_capability.unwrap_or(gcc::ClientEarlyCapabilityFlags::empty());
                 let client_wants_message_channel = gcc_blocks.message_channel.is_some();
                 self.client_monitors = gcc_blocks.monitor.map_or_else(Vec::new, |data| data.monitors);
+                // (macrdp 44)
+                self.client_monitor_scales = gcc_blocks
+                    .monitor_extended
+                    .filter(|data| data.extended_monitors_info.len() == self.client_monitors.len())
+                    .map_or_else(Vec::new, |data| {
+                        let scale = |info: &gcc::ExtendedMonitorInfo| {
+                            validate_scale_factors(Some(info.desktop_scale_factor), Some(info.device_scale_factor)).0
+                        };
+                        data.extended_monitors_info.iter().map(scale).collect()
+                    });
                 self.client_cluster_data.clone_from(&gcc_blocks.cluster);
                 self.client_name.clone_from(&gcc_blocks.core.client_name);
                 self.client_version = gcc_blocks.core.version;
