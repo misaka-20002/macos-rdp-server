@@ -16,5 +16,18 @@
       "Read(**/mac-trial.json)",
       "Read(**/login-cards/**)"
     ]
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/.claude/skills/decision-review/decision_review.py\" start",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
   }
 }
