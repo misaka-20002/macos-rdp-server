@@ -33,12 +33,25 @@ pub mod moves;
 #[cfg(target_os = "macos")]
 mod private_api;
 
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
 use ironrdp_server::DisplayUpdate;
 
-/// Whether a key made macOS hide the pointer, and not an app that the mouse went into. From the seconds since each.
+/// When the client's newest key came. macOS's own time since a key is up to a
+/// second behind, and it hides the pointer at once.
+static LAST_KEY: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// The input handler got a key from the client, also one like Ctrl alone.
+pub fn note_client_key() {
+    *LAST_KEY.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+}
+
+/// Whether a pointer that macOS hides `now` is hidden because of a key, and not
+/// by an app that the mouse went into.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn hidden_by_key(since_key: f64, since_move: f64) -> bool {
-    since_key < 0.5 || since_key < since_move
+fn hidden_by_key(last_key: Option<Instant>, now: Instant) -> bool {
+    last_key.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(1))
 }
 
 pub struct CursorState {
@@ -108,7 +121,7 @@ mod macos {
     use core_foundation::base::{CFType, TCFType};
     use core_foundation::dictionary::CFDictionary;
     use core_foundation::string::CFString;
-    use core_graphics::event::{CGEvent, CGEventType};
+    use core_graphics::event::CGEvent;
     use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
     use core_graphics::window::{
         copy_window_info, kCGNullWindowID, kCGWindowListExcludeDesktopElements,
@@ -253,10 +266,8 @@ mod macos {
             } else {
                 // What hid it doesn't change until it is shown again.
                 *self.hidden_by_key.get_or_insert_with(|| {
-                    let since = |event| unsafe {
-                        CGEventSourceSecondsSinceLastEventType(CGEventSourceStateID::CombinedSessionState, event)
-                    };
-                    super::hidden_by_key(since(CGEventType::KeyDown), since(CGEventType::MouseMoved))
+                    let last_key = *super::LAST_KEY.lock().unwrap_or_else(|e| e.into_inner());
+                    super::hidden_by_key(last_key, Instant::now())
                 })
             };
             let has_image = !fully_transparent(&cursor.0);
@@ -613,7 +624,6 @@ mod macos {
         /// Deprecated without a replacement. It also knows when another
         /// process hides the cursor (measured on macOS 27.3 with UTM).
         fn CGCursorIsVisible() -> u32;
-        fn CGEventSourceSecondsSinceLastEventType(state: CGEventSourceStateID, event: CGEventType) -> f64;
     }
 
     /// SecurityAgent has a window only while it asks for something.
@@ -692,11 +702,11 @@ mod macos {
 
         #[test]
         fn typing_does_not_hide_the_client_s_pointer() {
-            use super::super::hidden_by_key;
-            assert!(hidden_by_key(0.1, 60.0));
-            assert!(hidden_by_key(0.1, 0.0), "the mouse moves meanwhile");
-            assert!(hidden_by_key(5.0, 60.0), "looked at late");
-            assert!(!hidden_by_key(5.0, 0.0), "the mouse went into a window of UTM");
+            use super::super::{hidden_by_key, Duration, Instant};
+            let key = Instant::now();
+            assert!(hidden_by_key(Some(key), key + Duration::from_millis(100)));
+            assert!(!hidden_by_key(Some(key), key + Duration::from_secs(5)), "an app hides it");
+            assert!(!hidden_by_key(None, key));
         }
 
         #[test]

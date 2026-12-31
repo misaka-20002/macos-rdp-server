@@ -235,6 +235,8 @@ impl RdpServerInputHandler for MacInputHandler {
         {
             return;
         }
+        // macOS hides the pointer for some of them.
+        crate::cursor::note_client_key();
         #[cfg(target_os = "macos")]
         objc2::rc::autoreleasepool(|_| lock_inner(&self.inner).keyboard(event));
         #[cfg(not(target_os = "macos"))]
