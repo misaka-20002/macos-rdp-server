@@ -1322,13 +1322,12 @@ fn serve_file_contents(
     // we ever do recursive directory copy) would generate per-entry
     // descriptors with relative_path set instead.
     if meta.is_dir() {
-        debug!(?path, "file contents requested on a directory; refusing");
+        debug!("file contents requested on a directory; refusing");
         return None;
     }
     if request.flags.contains(FileContentsFlags::SIZE) {
         debug!(
             stream = request.stream_id,
-            ?path,
             size = meta.len(),
             "SIZE response"
         );
@@ -1343,7 +1342,6 @@ fn serve_file_contents(
             .ok()?;
         debug!(
             stream = request.stream_id,
-            ?path,
             position = request.position,
             returned = bytes.len(),
             "RANGE response",
@@ -2244,7 +2242,7 @@ mod pb {
                 }
             };
             if meta.file_type().is_symlink() {
-                tracing::debug!(?path, "skipping symlink on pasteboard");
+                tracing::debug!("skipping symlink on pasteboard");
                 continue;
             }
             let is_dir = meta.is_dir();

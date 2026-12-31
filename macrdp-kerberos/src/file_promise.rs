@@ -225,7 +225,7 @@ pub fn spawn_remote_paste(
         dirs.sort_by_key(|p| p.components().count());
         for d in dirs {
             if let Err(err) = std::fs::create_dir_all(d) {
-                warn!(?d, "create_dir_all failed: {err}");
+                warn!("create_dir_all failed: {err}");
                 return;
             }
         }
@@ -241,7 +241,7 @@ pub fn spawn_remote_paste(
             // parent exists in that case.
             if let Some(parent) = dst.parent() {
                 if let Err(err) = std::fs::create_dir_all(parent) {
-                    warn!(?parent, "create_dir_all for file parent failed: {err}");
+                    warn!("create_dir_all for file parent failed: {err}");
                     return;
                 }
             }
@@ -257,7 +257,7 @@ pub fn spawn_remote_paste(
             .await
             {
                 Ok(()) => {
-                    debug!(name = %e.name, dest = ?dst, "downloaded remote file");
+                    debug!("downloaded remote file");
                 }
                 Err(err) => {
                     warn!("download failed: {err}");

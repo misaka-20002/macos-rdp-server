@@ -187,7 +187,7 @@ declare_class!(
             // "Preparing to paste" progress UI).
             let mut done = state.downloaded.lock().unwrap();
             if !*done {
-                debug!(id, path = ?state.dst, "lazy presenter: downloading on read");
+                debug!(id, "lazy presenter: downloading on read");
                 let res = state.rt.block_on(crate::file_promise::fetch_one_file(
                     crate::file_promise::RemoteFile {
                         index: state.index,
@@ -216,7 +216,7 @@ declare_class!(
                         // coordination cycle.
                         if let Err(rm_err) = std::fs::remove_file(&state.dst) {
                             debug!(
-                                id, path = ?state.dst, error = %rm_err,
+                                id, error = %rm_err,
                                 "lazy paste: cleanup remove_file failed (already gone?)"
                             );
                         }
@@ -271,10 +271,7 @@ pub fn spawn_lazy_paste(
     // it is cleaner than pessimizing the common path.
     for e in &entries {
         if !e.is_dir && e.size.is_none() {
-            debug!(
-                name = %e.name,
-                "lazy paste: entry missing size hint — falling back to eager"
-            );
+            debug!("lazy paste: entry missing size hint — falling back to eager");
             return false;
         }
     }
@@ -318,7 +315,7 @@ pub fn spawn_lazy_paste(
         dirs.sort_by_key(|p| p.components().count());
         for d in dirs {
             if let Err(err) = std::fs::create_dir_all(d) {
-                warn!(?d, "lazy paste: create_dir_all failed: {err}");
+                warn!("lazy paste: create_dir_all failed: {err}");
                 return false;
             }
         }
@@ -353,17 +350,14 @@ pub fn spawn_lazy_paste(
         // ensure the parent dir exists before File::create.
         if let Some(parent) = dst.parent() {
             if let Err(err) = std::fs::create_dir_all(parent) {
-                warn!(
-                    ?parent,
-                    "lazy paste: create_dir_all for file parent failed: {err}"
-                );
+                warn!("lazy paste: create_dir_all for file parent failed: {err}");
                 return false;
             }
         }
         match std::fs::File::create(&dst).and_then(|f| f.set_len(size)) {
             Ok(()) => {}
             Err(err) => {
-                warn!(?dst, "lazy paste: pre-allocate failed: {err}");
+                warn!("lazy paste: pre-allocate failed: {err}");
                 return false;
             }
         }
