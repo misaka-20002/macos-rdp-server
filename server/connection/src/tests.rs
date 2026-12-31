@@ -891,7 +891,7 @@ async fn with_the_service(name: &str, work: impl AsyncFnOnce(&TheMac, SocketAddr
     let folder = std::env::temp_dir().join(format!("connection-test-{}-{name}", std::process::id()));
     let places = Places::new(&folder);
     std::fs::create_dir_all(places.service_folder())?;
-    let (tls, _) = tls::acceptor(&folder, "localhost")?;
+    let tls::Tls { acceptor: tls, certificate, .. } = tls::open(&folder, "localhost", None)?;
     let mac: TheMac = Arc::new(Mutex::new(World {
         screen: LOGIN_WINDOW,
         locked: HashMap::from([(ANN, true), (BOB, true)]),
@@ -908,7 +908,7 @@ async fn with_the_service(name: &str, work: impl AsyncFnOnce(&TheMac, SocketAddr
         tokio::task::spawn_local(manager_runs(FakeMac(Arc::clone(&mac)), folder.clone()));
         let agents = Arc::clone(&mac);
         let check: peers::Check = Box::new(move |_| agents.lock().unwrap().next[1].pop_front());
-        tokio::task::spawn_local(run(listener, Some(udp), crate::limits::Limits::default(), vec![], Security::None(tls), Places::new(&folder), me, check));
+        tokio::task::spawn_local(run(listener, Some(udp), crate::limits::Limits::default(), vec![], Some(certificate), Security::None(tls), Places::new(&folder), me, check));
         while !places.agents().exists() || !places.desktops().exists() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -926,7 +926,7 @@ async fn with_the_service(name: &str, work: impl AsyncFnOnce(&TheMac, SocketAddr
         }
         // The service is there, and so are the agents.
         let found = manager::check::ask(&places, me).await.unwrap();
-        assert_eq!(found.len(), 5, "{found:?}");
+        assert_eq!(found.len(), 6, "{found:?}");
         assert!(found.iter().all(|found| found.level == link::check::Level::Good), "{found:?}");
         work(&mac, address).await;
     };

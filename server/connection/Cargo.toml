@@ -32,6 +32,7 @@ ironrdp-tokio = { version = "0.12", features = ["reqwest"] }
 libc = "0.2"
 link = { path = "../link" }
 md4 = "0.11"
+picky = { version = "=7.0.0-rc.31", default-features = false, features = ["pkcs12"] }
 picky-krb = "0.13"
 rcgen = "0.13"
 rustls = "0.23"
@@ -39,6 +40,8 @@ rustls-pemfile = "2"
 secrecy = "0.10"
 serde = "1"
 serde_json = "1"
+sha1 = "0.11"
+sha2 = "0.11"
 sspi = { version = "0.24", features = ["dns_resolver"] }
 time = "0.3"
 tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }

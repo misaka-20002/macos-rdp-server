@@ -35,6 +35,7 @@ compile_error!("\"verify\" leaves out a check of logons, so nobody may use such 
 
 mod authenticator;
 mod camera;
+mod certificate;
 mod channel;
 mod clipboard;
 mod computer;
@@ -103,9 +104,12 @@ struct Args {
     /// Disconnects every client after so many minutes. 0 is never.
     #[arg(long, default_value_t = 0)]
     session_minutes: u32,
-    /// Where the certificate is kept.
+    /// Where the certificates are kept.
     #[arg(long)]
     cert_dir: PathBuf,
+    /// The one to use, as `connection certificate` called it. Without this, the Mac signs one itself.
+    #[arg(long)]
+    certificate: Option<String>,
     /// Where the manager's sockets are.
     #[arg(long)]
     run: PathBuf,
@@ -391,6 +395,7 @@ async fn run(
     udp: Option<Udp>,
     limits: limits::Limits,
     names: Vec<String>,
+    certificate: Option<link::check::Certificate>,
     security: Security,
     places: Places,
     manager: u32,
@@ -409,7 +414,7 @@ async fn run(
         #[cfg(test)]
         Security::None(_) => (None, None),
     };
-    let checker = domain::Checker { port: clients.local_addr()?.port(), names, domain, local };
+    let checker = domain::Checker { port: clients.local_addr()?.port(), names, domain, local, certificate };
     tokio::task::spawn_local(Hub::new(checker, limits).run(received));
     tokio::task::spawn_local(peers::agents(agents, check, events.clone()));
     tokio::task::spawn_local(peers::manager(places.service(), manager, events.clone()));
@@ -480,6 +485,21 @@ struct ChangePassword {
     set: bool,
 }
 
+/// `connection certificate`: takes a certificate from standard input, after a line with the password of its file, and
+/// prints what it is called here; or prints a request for one.
+#[derive(Parser)]
+#[command(bin_name = "connection certificate")]
+struct ChangeCertificate {
+    #[arg(long)]
+    cert_dir: PathBuf,
+    /// These certificates may still be needed.
+    #[arg(long, value_delimiter = ',')]
+    keep: Vec<String>,
+    /// Asks for a certificate with these names.
+    #[arg(long, value_delimiter = ',')]
+    request: Vec<String>,
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -491,6 +511,16 @@ async fn main() -> Result<()> {
         let ChangePassword { passwords, account, set } = ChangePassword::parse_from(std::env::args_os().skip(1));
         // For service.sh.
         local::change(&passwords, &account, set.then(std::io::stdin))?.iter().for_each(|account| println!("{account}"));
+        return Ok(());
+    }
+    if std::env::args_os().nth(1).is_some_and(|first| first == "certificate") {
+        let ChangeCertificate { cert_dir, keep, request } = ChangeCertificate::parse_from(std::env::args_os().skip(1));
+        let now = std::time::SystemTime::now();
+        if request.is_empty() {
+            println!("{}", certificate::import(&cert_dir, std::io::stdin(), &keep, now)?);
+        } else {
+            print!("{}", certificate::request(&cert_dir, &request)?);
+        }
         return Ok(());
     }
     if std::env::args_os().nth(1).is_some_and(|first| first == "join") {
@@ -529,7 +559,7 @@ async fn start(args: Args) -> Result<()> {
     let computer = args.computer.map(|path| computer::Keeper::open(path, args.names.clone(), args.kdc)).transpose()?;
     let names = computer.as_ref().map_or_else(|| with_short(args.names), computer::Keeper::names);
     let name = names.first().map_or("macos-rdp-server", String::as_str);
-    let (tls, public_key) = tls::acceptor(&args.cert_dir, name)?;
+    let tls::Tls { acceptor: tls, public_key, certificate } = tls::open(&args.cert_dir, name, args.certificate.as_deref())?;
     let check = check_agents(&args.agent_identifier)?;
     let clients = TcpListener::bind(args.listen).await.with_context(|| args.listen.to_string())?;
     // Clients do without it.
@@ -551,6 +581,6 @@ async fn start(args: Args) -> Result<()> {
     };
     let minutes = |minutes: u32| (minutes > 0).then(|| Duration::from_secs(u64::from(minutes) * 60));
     let limits = limits::Limits { idle: minutes(args.idle_minutes), session: minutes(args.session_minutes) };
-    let service = run(clients, udp, limits, names, security, Places::new(&args.run), ROOT, check);
+    let service = run(clients, udp, limits, names, Some(certificate), security, Places::new(&args.run), ROOT, check);
     local.run_until(service).await
 }

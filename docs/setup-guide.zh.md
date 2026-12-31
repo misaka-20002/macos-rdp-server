@@ -287,11 +287,21 @@ server/trial.sh check
 mstsc /remoteGuard /v:mac.example.com
 ```
 
-Mac 的证书是自签名的。如果第一次连接时有证书警告，先核对指纹再接受。在 Mac 上查看：
+Mac 的证书一开始是它自己签名的。如果第一次连接时有证书警告，先核对指纹再接受：Admin Console 的“状态”里有。
 
-```bash
-sudo openssl x509 -noout -fingerprint -sha256 -in "/Library/Application Support/macrdp-main-service/private/cert/cert.pem"
-```
+### 换成自己的证书
+
+不想看到警告的话，可以换上客户端本来就相信的证书，例如域的证书颁发机构（AD CS）签发的。在 Admin Console 的“服务 → 证书”里，两种办法选一种：
+
+- **请求**（私钥不离开这台 Mac）：点“生成请求…”存成文件，拿到装有 AD CS 工具的 Windows 电脑上，用能申请这个模板的账户运行下面的命令，再在 Admin Console 里选它发回来的 `mac.cer`。模板要允许在请求里写名字，例如“Web 服务器”。
+
+  ```bat
+  certreq -submit -attrib "CertificateTemplate:WebServer" "macOS RDP.csr" mac.cer
+  ```
+
+- **.pfx 文件**：在别处导出的证书，带私钥和密码。
+
+证书的用途里要有“服务器身份验证”，名字要和客户端用的一样。换证书会断开正在用的人，换上以后要在 10 分钟内有人连进桌面，不然自动换回原来的。它不会自己续期：到期前 30 天“状态”里会提醒，那时再走一遍。到期以后服务下次启动时，先用 Mac 自己签名的顶上，还能连接，只是警告又会出现。
 
 ## 8. 日常使用
 

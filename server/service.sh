@@ -1,7 +1,8 @@
 #!/bin/bash
 # Installs the main service on this Mac, and changes who may use it. For the Admin Console, and for the Terminal:
 #   sudo service.sh on --from <folder> [--logon domain|local] [--computer file] [--names a,b] [--kdc host] [--port 3389]
-#                   [--udp on|off] [--idle 0] [--longest 0] [--keys a,b]
+#                   [--udp on|off] [--idle 0] [--longest 0] [--keys a,b] [--certificate file|self]
+#                   [--certificate-password file]
 #                                      installs or updates; what isn't given stays as it was. People log on with
 #                                      "domain", as at first, with their accounts in Active Directory and Kerberos; with
 #                                      "local", without a domain, as their Mac accounts, with a password that "password"
@@ -10,7 +11,12 @@
 #                                      haven't chosen their own in "macOS RDP". With "udp", which is off at first,
 #                                      pictures can go over UDP, on the same port.
 #                                      "idle" and "longest" are minutes after which a client is disconnected that does
-#                                      nothing, or at all: 5 or more, or 0 for never
+#                                      nothing, or at all: 5 or more, or 0 for never. The "certificate" that clients see
+#                                      is a PKCS#12 file (.pfx) with its password in another file, or a PEM file with its
+#                                      key, or what somebody issued for a "request"; "self", as at first, is one that this
+#                                      Mac signs itself
+#   sudo service.sh request            prints a request for a certificate with this Mac's names, for a certificate
+#                                      authority. The key stays here
 #   sudo service.sh join <file>        makes a computer account of the domain this Mac's, and disconnects nobody. The
 #                                      file, which "--computer" takes too, has what domain.sh or the administrator
 #                                      chose, as JSON: name (mac.example.com), realm, account (without the $) and
@@ -285,13 +291,42 @@ can_run() {
         { echo "this build has drivers without a profile from Apple, which needs System Integrity Protection off: see docs/setup-guide.md, or build with DRIVERS=0" >&2; exit 1; }
 }
 
+# Prints the user ID of the account, and makes its folder, which nobody else can read.
+private() {
+    local uid
+    uid="$(account)"
+    [ -d "$D/private" ] || mkdir -m 700 "$D/private"
+    chown "$uid:$uid" "$D/private"
+    echo "$uid"
+}
+
+# The connection service $1 takes the certificate in the file $2, whose password is in the file $3 if it has one, and
+# prints what it calls it. As its own account, which alone can read the keys. An update that isn't proven can go back to
+# the certificate from before.
+take_certificate() {
+    local file keep
+    for file in "$2" ${3:+"$3"}; do [ -f "$file" ] || { echo "no such file: $file" >&2; exit 1; }; done
+    private > /dev/null
+    keep="$({ cat "$D/settings" "$BEFORE/settings" 2> /dev/null || true; } | sed -n 's/^certificate=\(..*\)$/\1/p' | paste -sd, -)"
+    { printf '%s\n' "$([ -z "$3" ] || cat "$3")"; cat "$2"; } |
+        (cd / && sudo -u "$ACCOUNT" "$1" certificate --cert-dir "$D/private/cert" ${keep:+--keep "$keep"})
+}
+
+request() {
+    root
+    local names
+    [ -x "$D/connection" ] && [ -d "$D/private" ] || { echo "the main service isn't installed" >&2; exit 1; }
+    names="$({ sed -n 's/^name=//p' "$D/computer" 2> /dev/null || true; sed -n 's/^names=//p' "$D/settings" | tr ',' '\n'; } |
+        awk 'NF && !seen[tolower($0)]++' | paste -sd, -)"
+    [[ "$names" =~ ^[A-Za-z0-9.,-]+$ ]] || { echo "this Mac has no names for clients yet" >&2; exit 1; }
+    (cd / && sudo -u "$ACCOUNT" "$D/connection" certificate --cert-dir "$D/private/cert" --request "$names")
+}
+
 # The connection service $1 checks the computer account in the file $2 with the domain, and takes it over.
 join_with() {
     local uid what
     [ -f "$2" ] || { echo "no such file: $2" >&2; exit 1; }
-    uid="$(account)"
-    [ -d "$D/private" ] || mkdir -m 700 "$D/private"
-    chown "$uid:$uid" "$D/private"
+    uid="$(private)"
     install -m 400 -o "$uid" -g "$uid" "$2" "$D/private/from"
     # The domain controller that has just made the account: the others may not have heard of it.
     what="$(plutil -extract kdc raw "$D/private/from" 2>/dev/null)" || what="${3:-}"
@@ -315,13 +350,13 @@ join() {
 
 on() {
     root
-    local port=3389 logon=domain udp=off idle=0 longest=0 names='' kdc='' keys='' computer='' from='' was console options=() uid file name value app_id
+    local port=3389 logon=domain udp=off idle=0 longest=0 names='' kdc='' keys='' computer='' certificate='' take='' take_password='' from='' was console options=() uid file name value app_id
     # The client is warned 2 minutes before.
     local minutes='^(0|[5-9]|[1-9][0-9]{1,4})$'
     # What was chosen before. Only root can write there.
     while IFS='=' read -r name value; do
         case "$name" in port) port="$value" ;; logon) logon="$value" ;; names) names="$value" ;; kdc) kdc="$value" ;; udp) udp="$value" ;;
-            idle) idle="$value" ;; longest) longest="$value" ;; esac
+            idle) idle="$value" ;; longest) longest="$value" ;; certificate) certificate="$value" ;; esac
     done < <(cat "$D/settings" 2> /dev/null || true)
     was="$logon"
     # At first, Ctrl+C and Win+E do what someone from Windows expects.
@@ -341,6 +376,8 @@ on() {
             --idle) idle="$2" ;;
             --longest) longest="$2" ;;
             --keys) keys="$2" ;;
+            --certificate) take="$2" ;;
+            --certificate-password) take_password="$2" ;;
             *) usage ;;
         esac
         shift 2
@@ -388,6 +425,12 @@ on() {
     xattr -dr com.apple.quarantine "$D/new" 2> /dev/null || true
     # Before anything stops.
     [ -z "$computer" ] || join_with "$D/new/connection" "$computer" "$kdc"
+    case "$take" in
+        '') ;;
+        self) certificate='' ;;
+        *) certificate="$(take_certificate "$D/new/connection" "$take" "$take_password")" ;;
+    esac
+    [[ "$certificate" =~ ^([0-9a-f]{16})?$ ]] || { echo "not a certificate: $certificate" >&2; exit 1; }
 
     # From the console, whose signature covers it.
     rm -rf "$D/ifd-macrdp.bundle"
@@ -411,22 +454,20 @@ on() {
     fi
     stop
     [ ! -d "$BEFORE" ] || shown > "$BEFORE/shown"
-    uid="$(account)"
+    uid="$(private)"
     dscl . -read "/Groups/$GROUP" > /dev/null 2>&1 || dseditgroup -o create -r "Remote Desktop Users" "$GROUP"
     rm -rf "$D/Session Agent.app"
     for file in "Session Agent.app" manager connection service.sh; do mv -f "$D/new/$file" "$D/$file"; done
     rmdir "$D/new"
-    # The certificate, which clients remember, stays there.
-    [ -d "$D/private" ] || mkdir -m 700 "$D/private"
-    chown "$uid:$uid" "$D/private"
     [ -f "$D/users" ] || (umask 077; : > "$D/users")
-    printf 'logon=%s\nport=%s\nnames=%s\nkdc=%s\nudp=%s\nidle=%s\nlongest=%s\n' "$logon" "$port" "$names" "$kdc" "$udp" "$idle" "$longest" > "$D/settings"
+    printf 'logon=%s\nport=%s\nnames=%s\nkdc=%s\nudp=%s\nidle=%s\nlongest=%s\ncertificate=%s\n' "$logon" "$port" "$names" "$kdc" "$udp" "$idle" "$longest" "$certificate" > "$D/settings"
     chmod 644 "$D/settings" "$D/team"
     options=(--computer "$D/private/computer")
     [ "$logon" = domain ] || options=(--passwords "$D/private/passwords")
     [ -z "$names" ] || options+=(--names "$names")
     [ -z "$kdc" ] || [ "$logon" = local ] || options+=(--kdc "$kdc")
     [ "$udp" = off ] || options+=(--udp)
+    [ -z "$certificate" ] || options+=(--certificate "$certificate")
     options+=(--idle-minutes "$idle" --session-minutes "$longest")
 
     for person in 0 $(people); do agent_log "$person"; done
@@ -555,13 +596,13 @@ check() {
     "$D/manager" check "$RUN" "$@"
 }
 
-usage() { sed -n '2,29s/^# //p' "$0" >&2; exit 2; }
+usage() { sed -n '2,35s/^# //p' "$0" >&2; exit 2; }
 
 main() {
     local command="${1:-}"
     [ $# -eq 0 ] || shift
     case "$command" in
-        on | off | join | add | password | pair | reader | forget | back | watch | awake | check) "$command" "$@" ;;
+        on | off | join | request | add | password | pair | reader | forget | back | watch | awake | check) "$command" "$@" ;;
         allow) add "${1:-}" ;;
         *) usage ;;
     esac

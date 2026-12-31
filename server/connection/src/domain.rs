@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ironrdp_tokio::reqwest::ReqwestNetworkClient;
-use link::check::{Answer, Domain};
+use link::check::{Answer, Certificate, Domain};
 use sspi::generator::GeneratorState;
 use sspi::{ErrorKind, Kerberos};
 
@@ -21,14 +21,15 @@ pub struct Checker {
     /// None without a domain.
     pub domain: Option<crate::Domain>,
     pub local: Option<Arc<Local>>,
+    pub certificate: Option<Certificate>,
 }
 
 impl Checker {
     pub async fn check(self) -> Domain {
-        let Self { port, names, domain, local } = self;
+        let Self { port, names, domain, local, certificate } = self;
         let Some(domain) = domain else {
             let local = local.map(|local| local.accounts());
-            return Domain { port, names, realm: None, answer: Answer::Works { ahead: 0 }, computer: None, local };
+            return Domain { port, names, realm: None, answer: Answer::Works { ahead: 0 }, computer: None, local, certificate };
         };
         let (config, computer) = (domain.config.borrow().clone(), domain.computer.borrow().clone());
         let (realm, answer) = match Kerberos::new_server_from_config(config.kerberos_config, config.server_properties) {
@@ -38,7 +39,7 @@ impl Checker {
             }
             Err(error) => (None, Answer::Refused(error.to_string())),
         };
-        Domain { port, names, realm, answer, computer: Some(computer), local: None }
+        Domain { port, names, realm, answer, computer: Some(computer), local: None, certificate }
     }
 }
 

@@ -46,6 +46,8 @@ final class Service: ObservableObject {
     @Published var local = false
     /// What is installed.
     @Published private(set) var usesLocal = false
+    /// One that somebody chose, instead of one that this Mac signs itself.
+    @Published private(set) var usesCertificate = false
     /// `local` is only what is chosen on its page, until the change is made there.
     var isLocal: Bool { state == .missing ? local : usesLocal }
     /// The accounts that have a remote password.
@@ -113,7 +115,9 @@ final class Service: ObservableObject {
         let files = FileManager.default
         let computer = Self.lines(of: "computer")
         joined = computer["account"].map { Computer(name: computer["name"] ?? "", realm: computer["realm"] ?? "", account: $0) }
-        usesLocal = Self.lines(of: "settings")["logon"] == "local"
+        let settings = Self.lines(of: "settings")
+        usesLocal = settings["logon"] == "local"
+        usesCertificate = !(settings["certificate"] ?? "").isEmpty
         withPassword = ((try? String(contentsOfFile: Self.folder + "/passwords", encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
         guard files.fileExists(atPath: Self.folder + "/manager") else { return state = .missing }
         let same = ["manager", "connection", "service.sh", "Session Agent.app/Contents/MacOS/agent"].allSatisfy {
@@ -184,17 +188,20 @@ final class Service: ObservableObject {
         }
     }
 
-    func install(changingLogon: Bool = false) async {
+    /// `also` are more options of service.sh.
+    @discardableResult
+    func install(changingLogon: Bool = false, also: [String] = []) async -> Bool {
         let local = changingLogon ? local : isLocal
         var arguments = ["on", "--from", programs, "--port", port.trimmed, "--names", names.trimmed, "--kdc", kdc.trimmed,
                          "--logon", local ? "local" : "domain",
                          "--udp", udp ? "on" : "off",
-                         "--idle", String(idle), "--longest", String(longest)]
+                         "--idle", String(idle), "--longest", String(longest)] + also
         // One that is installed joins without it, and nobody is disconnected.
         let account = state == .missing && !local ? accountFile() : nil
         defer { if let account { try? FileManager.default.removeItem(at: account) } }
         if let account { arguments += ["--computer", account.path] }
-        if await does(L("正在安装…", "Installing…"), programs, arguments) {
+        let done = await does(L("正在安装…", "Installing…"), programs, arguments)
+        if done {
             oneTime = nil
             await onlyInstalledPasskeys()
             await lookForDrivers()
@@ -209,6 +216,13 @@ final class Service: ObservableObject {
         try? await Task.sleep(for: .seconds(4))
         busy = nil
         await check()
+        return done
+    }
+
+    /// Only this person and root can read it.
+    func privateFile(_ contents: Data) -> URL? {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        return FileManager.default.createFile(atPath: file.path, contents: contents, attributes: [.posixPermissions: 0o600]) ? file : nil
     }
 
     func remove() async {
@@ -286,16 +300,12 @@ final class Service: ObservableObject {
         await check()
     }
 
-    /// What service.sh reads. Only this person and root can.
+    /// What service.sh reads.
     private func accountFile() -> URL? {
         guard let oneTime else { return nil }
         var account = ["name": choice.name, "realm": choice.realm, "account": choice.account, "password": oneTime]
         account["kdc"] = joinsAt
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        guard let json = try? JSONSerialization.data(withJSONObject: account),
-              FileManager.default.createFile(atPath: file.path, contents: json, attributes: [.posixPermissions: 0o600])
-        else { return nil }
-        return file
+        return (try? JSONSerialization.data(withJSONObject: account)).flatMap(privateFile)
     }
 
     func add(_ account: String, _ user: String) async {
@@ -305,9 +315,7 @@ final class Service: ObservableObject {
 
     /// Gives the account a remote password, and lets it log on.
     func add(_ account: String, password: String) async -> Bool {
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        guard FileManager.default.createFile(atPath: file.path, contents: Data(password.utf8), attributes: [.posixPermissions: 0o600])
-        else { return false }
+        guard let file = privateFile(Data(password.utf8)) else { return false }
         defer { try? FileManager.default.removeItem(at: file) }
         let done = await does(L("正在设置远程密码…", "Setting the remote password…"), Self.folder, ["password", account, file.path])
         await check()
@@ -335,8 +343,7 @@ final class Service: ObservableObject {
 
     /// macOS asks for the card's PIN meanwhile, which only that command knows.
     private func pair(_ arguments: [String]) async {
-        let said = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        guard FileManager.default.createFile(atPath: said.path, contents: nil, attributes: [.posixPermissions: 0o600]) else { return }
+        guard let said = privateFile(Data()) else { return }
         defer { try? FileManager.default.removeItem(at: said) }
         let watch = Task {
             while !Task.isCancelled {
@@ -351,7 +358,7 @@ final class Service: ObservableObject {
     }
 
     /// Runs service.sh as root. macOS asks for an administrator first.
-    private func does(_ what: String, _ folder: String, _ arguments: [String], output: URL? = nil) async -> Bool {
+    func does(_ what: String, _ folder: String, _ arguments: [String], output: URL? = nil) async -> Bool {
         busy = what
         defer { busy = nil }
         var command = (["/bin/bash", folder + "/service.sh"] + arguments).map(quoted).joined(separator: " ")
@@ -369,6 +376,7 @@ final class Service: ObservableObject {
     }
 
     private static func explained(_ errors: String) -> String {
+        if let known = explainedCertificate(errors) { return known }
         // As ../service.sh says it.
         if errors.contains("give yourself a remote password first") {
             return L("换了以后没有人能登录。先给自己设置远程密码。", "Nobody could log on after that. Give yourself a remote password first.")

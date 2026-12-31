@@ -209,6 +209,7 @@ struct ConsoleView: View {
             minutes($service.idle, L("空闲多久后断开", "Disconnect when idle for"))
             minutes($service.longest, L("每次最多连接", "Longest connection"))
         }
+        if service.state == .current { CertificateSection(service: service) }
         Section {
             if service.state == .missing {
                 HStack {
@@ -229,7 +230,7 @@ struct ConsoleView: View {
         }
     }
 
-    private static var disconnects: String {
+    static var disconnects: String {
         L("更新或应用设置会断开正在用的人，他们的程序不会关闭。10 分钟内没有人连进桌面，就自动换回原来的版本和设置。",
           "Updating or applying disconnects whoever is connected. Their programs keep running. If nobody gets to a desktop within 10 minutes, the version and settings from before come back.")
     }

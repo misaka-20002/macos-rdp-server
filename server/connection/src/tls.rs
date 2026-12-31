@@ -1,4 +1,5 @@
-//! The certificate, made at the first start, and renewed before it ends.
+//! The certificate: one that the administrator chose, or one of this Mac's own, made at the first start and renewed
+//! before it ends.
 
 use std::fs;
 use std::io::{ErrorKind, Write as _};
@@ -11,6 +12,8 @@ use anyhow::{Context as _, Result};
 use rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
 use x509_cert::der::Decode as _;
+
+use crate::certificate::{self, Own};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// Less than macOS takes at most (825 days).
@@ -28,7 +31,7 @@ fn is_good(file: &Path, now: SystemTime) -> bool {
 }
 
 /// Writes all of it or nothing, for this account alone.
-fn write(file: &Path, text: &str) -> Result<()> {
+pub fn write(file: &Path, text: &str) -> Result<()> {
     let new = file.with_extension("new");
     let mut to = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&new)?;
     to.write_all(text.as_bytes())?;
@@ -54,8 +57,34 @@ fn make(cert_file: &Path, key_file: &Path, name: &str, now: SystemTime) -> Resul
     write(cert_file, &params.self_signed(&key)?.pem())
 }
 
-/// With the public key, which CredSSP binds the logon to.
-pub fn acceptor(folder: &Path, name: &str) -> Result<(TlsAcceptor, Vec<u8>)> {
+pub struct Tls {
+    pub acceptor: TlsAcceptor,
+    /// CredSSP binds the logon to it.
+    pub public_key: Vec<u8>,
+    pub certificate: link::check::Certificate,
+}
+
+/// `chosen` is the certificate that the administrator chose. If it can't be used, this Mac's own takes its place, because
+/// nobody could repair that from afar.
+pub fn open(folder: &Path, name: &str, chosen: Option<&str>) -> Result<Tls> {
+    let (own, trouble) = match chosen.map(|id| certificate::open(folder, id, SystemTime::now())) {
+        Some(Ok(own)) => (own, None),
+        Some(Err(error)) => {
+            let error = format!("{error:#}");
+            tracing::warn!(error, "the chosen certificate can't be used; taking this Mac's own");
+            (self_signed(folder, name)?, Some(error))
+        }
+        None => (self_signed(folder, name)?, None),
+    };
+    let leaf = own.chain.first().context("no certificate in cert.pem")?.clone();
+    let shown = certificate::describe(&leaf, chosen.is_some() && trouble.is_none(), trouble)?;
+    let parsed = x509_cert::Certificate::from_der(&leaf)?;
+    let public_key = parsed.tbs_certificate.subject_public_key_info.subject_public_key.raw_bytes().to_vec();
+    let config = ServerConfig::builder().with_no_client_auth().with_single_cert(own.chain, own.key)?;
+    Ok(Tls { acceptor: TlsAcceptor::from(Arc::new(config)), public_key, certificate: shown })
+}
+
+fn self_signed(folder: &Path, name: &str) -> Result<Own> {
     let (cert_file, key_file) = (folder.join("cert.pem"), folder.join("key.pem"));
     let now = SystemTime::now();
     if !key_file.exists() || !is_good(&cert_file, now) {
@@ -63,12 +92,9 @@ pub fn acceptor(folder: &Path, name: &str) -> Result<(TlsAcceptor, Vec<u8>)> {
         tracing::info!("making a certificate");
         make(&cert_file, &key_file, name, now)?;
     }
-    let certs = rustls_pemfile::certs(&mut fs::read(&cert_file)?.as_slice()).collect::<Result<Vec<_>, _>>()?;
+    let chain = rustls_pemfile::certs(&mut fs::read(&cert_file)?.as_slice()).collect::<Result<Vec<_>, _>>()?;
     let key = rustls_pemfile::private_key(&mut fs::read(&key_file)?.as_slice())?.context("no key in key.pem")?;
-    let parsed = x509_cert::Certificate::from_der(certs.first().context("no certificate in cert.pem")?)?;
-    let public_key = parsed.tbs_certificate.subject_public_key_info.subject_public_key.raw_bytes().to_vec();
-    let config = ServerConfig::builder().with_no_client_auth().with_single_cert(certs, key)?;
-    Ok((TlsAcceptor::from(Arc::new(config)), public_key))
+    Ok(Own { chain, key })
 }
 
 #[cfg(test)]
@@ -79,14 +105,14 @@ mod tests {
     fn a_new_certificate_keeps_the_key() {
         let folder = std::env::temp_dir().join(format!("tls-test-{}", std::process::id()));
         let cert = folder.join("cert.pem");
-        let (_, key) = acceptor(&folder, "mac").unwrap();
+        let key = open(&folder, "mac", None).unwrap().public_key;
         let first = fs::read(&cert).unwrap();
-        acceptor(&folder, "mac").unwrap();
+        open(&folder, "mac", None).unwrap();
         assert_eq!(fs::read(&cert).unwrap(), first, "it is good for long");
         // One that ends in a month.
         make(&cert, &folder.join("key.pem"), "mac", SystemTime::now() - LASTS + 30 * DAY).unwrap();
         let old = fs::read(&cert).unwrap();
-        assert_eq!(acceptor(&folder, "mac").unwrap().1, key);
+        assert_eq!(open(&folder, "mac", None).unwrap().public_key, key);
         assert_ne!(fs::read(&cert).unwrap(), old);
         assert!(is_good(&cert, SystemTime::now()));
         fs::remove_dir_all(folder).unwrap();

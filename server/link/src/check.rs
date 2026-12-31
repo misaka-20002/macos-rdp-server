@@ -48,6 +48,23 @@ pub struct Domain {
     pub computer: Option<Computer>,
     /// The Mac accounts that have a password for remote logons, if people log on with that and not with a domain.
     pub local: Option<Vec<String>>,
+    #[serde(default)]
+    pub certificate: Option<Certificate>,
+}
+
+/// The certificate that clients see.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Certificate {
+    /// By the administrator. If not, this Mac signed it itself.
+    pub chosen: bool,
+    pub names: Vec<String>,
+    pub issuer: String,
+    /// In seconds since 1970.
+    pub until: u64,
+    pub sha1: String,
+    pub sha256: String,
+    /// Why the chosen one isn't used.
+    pub trouble: Option<String>,
 }
 
 /// The Mac's computer account in the domain.

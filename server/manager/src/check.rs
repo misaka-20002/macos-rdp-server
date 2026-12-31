@@ -2,11 +2,13 @@
 //! this has them, for the Terminal (`manager check`) and for the settings window.
 
 use std::collections::BTreeMap;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, ensure, Result};
-use link::check::{l, Answer, Computer, Domain, Finding, Level, Text};
+use link::check::{l, Answer, Certificate, Computer, Domain, Finding, Level, Text};
 use link::control::{FromSettings, Places, ToSettings, VERSION};
 use tokio::net::UnixStream;
+use x509_cert::der::DateTime;
 
 use crate::turns::LOGIN_WINDOW;
 
@@ -95,6 +97,9 @@ pub fn no_manager(error: &str) -> Vec<Finding> {
 pub fn findings(known: &Known) -> Vec<Finding> {
     let mut found = Vec::new();
     service(known, &mut found);
+    if let Some(Service::Says(domain)) = &known.service {
+        found.extend(domain.certificate.iter().flat_map(|shown| certificate(shown, &domain.names, SystemTime::now())));
+    }
     people(known, &mut found);
     permissions(known, &mut found);
     system(known, &mut found);
@@ -213,6 +218,67 @@ fn service(known: &Known, found: &mut Vec<Finding>) {
             let what = l(format!("计算机账户 {account} 的密码更换不了"), format!("The password of {account} can't be changed"));
             found.push(more(Level::Note, what, l(format!("现在的密码继续用。（{why}）"), format!("The last one stays. ({why})"))));
         }
+    }
+}
+
+/// Days before the end of a chosen certificate, which nobody renews by itself.
+const ENDS_SOON: u64 = 30;
+
+/// What clients see of this Mac before anybody has logged on.
+fn certificate(shown: &Certificate, names: &[String], now: SystemTime) -> Vec<Finding> {
+    let date = DateTime::from_unix_duration(Duration::from_secs(shown.until))
+        .map_or_else(|_| "?".into(), |date| format!("{}-{:02}-{:02}", date.year(), date.month(), date.day()));
+    let prints = format!("SHA-1 {}, SHA-256 {}", shown.sha1, shown.sha256);
+    if !shown.chosen {
+        let mut found = vec![more(
+            Level::Good,
+            l(format!("证书由这台 Mac 自己签名，用到 {date}"), format!("This Mac signed its certificate itself, until {date}")),
+            l(
+                format!("客户端问要不要相信它时，先核对指纹：{prints}"),
+                format!("When a client asks whether to trust it, compare the fingerprint first: {prints}"),
+            ),
+        )];
+        if let Some(why) = &shown.trouble {
+            let what = l("选的证书用不了，先用这台 Mac 自己签名的", "The chosen certificate can't be used; this Mac's own takes its place");
+            let instead = l(format!("在 Admin Console 的“服务”里换一张。（{why}）"), format!("Choose another one under Service in the Admin Console. ({why})"));
+            found.push(more(Level::Note, what, instead));
+        }
+        return found;
+    }
+    let mut found = vec![more(
+        Level::Good,
+        l(format!("证书由 {} 签发，用到 {date}", shown.issuer), format!("{} issued the certificate, until {date}", shown.issuer)),
+        l(format!("指纹：{prints}"), format!("Its fingerprint: {prints}")),
+    )];
+    let days = shown.until.saturating_sub(now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()) / (24 * 60 * 60);
+    if days < ENDS_SOON {
+        found.push(more(
+            Level::Note,
+            l(format!("证书再过 {days} 天就到期"), format!("The certificate ends in {days} days")),
+            l(
+                "在 Admin Console 的“服务”里换上新的。到期以后，服务下次启动时改用这台 Mac 自己签名的。",
+                "Choose a new one under Service in the Admin Console. Once it has ended, this Mac's own takes its place at the next start.",
+            ),
+        ));
+    }
+    // Nobody issues one for a short name.
+    let missing = names.iter().filter(|name| name.contains('.') && !shown.names.iter().any(|shown| covers(shown, name)));
+    let missing = missing.map(String::as_str).collect::<Vec<_>>().join(", ");
+    if !missing.is_empty() {
+        found.push(more(
+            Level::Note,
+            l(format!("证书里没有这些名字：{missing}"), format!("The certificate isn't for these names: {missing}")),
+            l("用它们连接的客户端可能会看到警告。", "Clients that connect to them may see a warning."),
+        ));
+    }
+    found
+}
+
+/// Whether the name in a certificate, which can start with a wildcard, is good for this one.
+fn covers(shown: &str, name: &str) -> bool {
+    match (shown.strip_prefix("*."), name.split_once('.')) {
+        (Some(shown), Some((_, domain))) => shown.eq_ignore_ascii_case(domain),
+        _ => shown.eq_ignore_ascii_case(name),
     }
 }
 
@@ -495,7 +561,7 @@ mod tests {
         let names = vec!["mac.example.com".to_owned()];
         let answer = Answer::Works { ahead: 0 };
         Known {
-            service: Some(Service::Says(Domain { port: 3389, names, realm: Some("EXAMPLE.COM".into()), answer, computer: None, local: None })),
+            service: Some(Service::Says(Domain { port: 3389, names, realm: Some("EXAMPLE.COM".into()), answer, computer: None, local: None, certificate: None })),
             cant_start: None,
             accounts: Ok(vec![account("ann", &["ann@EXAMPLE.COM"], true, true), account("guest", &[], false, false)]),
             system: System { sleeps_after: Some(0), card_reader: true, ..System::default() },
@@ -588,6 +654,33 @@ mod tests {
         assert_eq!(with(&["ann"])[..2], [domain.clone(), (Level::Note, can, fix("pair", "ann"))]);
         let may_not = (Level::Note, "guest may not log on remotely".to_owned(), fix("allow", "guest"));
         assert_eq!(with(&["guest"]), [domain, (Level::Note, none, fix("password", "ann")), may_not]);
+    }
+
+    #[test]
+    fn the_certificate_is_checked() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_798_675_200);
+        let days = |days: u64| 1_798_675_200 + days * 24 * 60 * 60;
+        let good = Certificate {
+            chosen: true,
+            names: vec!["mac.example.com".into(), "*.example.org".into()],
+            issuer: "CN=Example CA".into(),
+            until: days(30),
+            sha1: "ab".into(),
+            sha256: "cd".into(),
+            trouble: None,
+        };
+        let with = |shown: &Certificate, names: &[&str]| {
+            let names = names.iter().map(|&name| name.to_owned()).collect::<Vec<_>>();
+            certificate(shown, &names, now).into_iter().map(|found| (found.level, found.what.en)).collect::<Vec<_>>()
+        };
+        let issued = |until: &str| (Level::Good, format!("CN=Example CA issued the certificate, until {until}"));
+        assert_eq!(with(&good, &["MAC.example.com", "mac", "rdp.example.org"]), [issued("2027-01-30")]);
+        let missing = "The certificate isn't for these names: a.b.example.org, example.org".to_owned();
+        assert_eq!(with(&good, &["a.b.example.org", "example.org"]), [issued("2027-01-30"), (Level::Note, missing)]);
+        let soon = Certificate { until: days(29), ..good.clone() };
+        assert_eq!(with(&soon, &[]), [issued("2027-01-29"), (Level::Note, "The certificate ends in 29 days".into())]);
+        let own = Certificate { chosen: false, trouble: Some("gone".into()), ..good };
+        assert_eq!(with(&own, &["other.example.com"]).iter().map(|found| found.0).collect::<Vec<_>>(), [Level::Good, Level::Note]);
     }
 
     #[test]
