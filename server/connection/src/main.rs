@@ -193,6 +193,7 @@ struct Watch {
 
 impl ConnectionHandler for Watch {
     fn on_connection_info(&mut self, info: &ConnectionInfo) {
+        info!(client = self.events.client, build = info.client_build, "the client's version");
         let mac = info
             .client_general_capabilities
             .as_ref()
@@ -559,12 +560,12 @@ async fn start(args: Args) -> Result<()> {
     let computer = args.computer.map(|path| computer::Keeper::open(path, args.names.clone(), args.kdc)).transpose()?;
     let names = computer.as_ref().map_or_else(|| with_short(args.names), computer::Keeper::names);
     let name = names.first().map_or("macos-rdp-server", String::as_str);
-    let tls::Tls { acceptor: tls, public_key, certificate } = tls::open(&args.cert_dir, name, args.certificate.as_deref())?;
+    let tls::Tls { acceptor: tls, for_udp, public_key, certificate } = tls::open(&args.cert_dir, name, args.certificate.as_deref())?;
     let check = check_agents(&args.agent_identifier)?;
     let clients = TcpListener::bind(args.listen).await.with_context(|| args.listen.to_string())?;
     // Clients do without it.
     let udp = if args.udp {
-        let listening = Udp::listen(args.listen, Arc::clone(tls.config())).await;
+        let listening = Udp::listen(args.listen, for_udp).await;
         listening.inspect_err(|error| warn!(%error, "no UDP")).ok()
     } else {
         None
