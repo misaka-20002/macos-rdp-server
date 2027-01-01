@@ -342,21 +342,17 @@ request() {
 
 # The connection service $1 checks the computer account in the file $2 with the domain, and takes it over.
 join_with() {
-    local uid what
+    local what
     [ -f "$2" ] || { echo "no such file: $2" >&2; exit 1; }
-    uid="$(private)"
-    install -m 400 -o "$uid" -g "$uid" "$2" "$D/private/from"
+    private > /dev/null
     # The domain controller that has just made the account: the others may not have heard of it.
-    what="$(plutil -extract kdc raw "$D/private/from" 2>/dev/null)" || what="${3:-}"
-    # Not as root: it speaks with the network.
-    if ! (cd / && sudo -u "$ACCOUNT" "$1" join --from "$D/private/from" --computer "$D/private/computer" ${what:+--kdc "$what"}); then
-        rm -f "$D/private/from"
-        exit 1
-    fi
+    what="$(plutil -extract kdc raw "$2" 2>/dev/null)" || what="${3:-}"
+    # Not as root: it speaks with the network. Nor does root write the file into the folder of that account, as for
+    # `passwords`.
+    (cd / && exec sudo -u "$ACCOUNT" "$1" join --computer "$D/private/computer" ${what:+--kdc "$what"}) < "$2" || exit 1
     # For the settings window. The password isn't in it.
-    for what in name realm account; do echo "$what=$(plutil -extract "$what" raw "$D/private/from")"; done > "$D/computer"
+    for what in name realm account; do echo "$what=$(plutil -extract "$what" raw "$2")"; done > "$D/computer"
     chmod 644 "$D/computer"
-    rm -f "$D/private/from"
 }
 
 join() {

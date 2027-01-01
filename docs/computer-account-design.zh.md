@@ -101,7 +101,7 @@ New-ADComputer -Name MAC-RDP -SAMAccountName 'MAC-RDP$' -DNSHostName mac.example
 | `sspi-kerberos` | 用 `MAC-RDP$` 这样的计算机账户登录；同一个服务名可以有两个密钥；让外面能用 salt 算出密钥 |
 | `server/connection` | 新文件 `computer.rs`：读写状态、加入、更换。登录配置能在运行中替换，只影响新连接 |
 | `server/link`、`server/manager` | 检查里多了几条：是否已加入、上次更换的时间、失败原因 |
-| `server/service.sh` | `join` 和 `on --computer`。一次性密码经由 0600 的文件传递，由 `_macrdp` 账户运行 `connection join` 去试，成功才换 |
+| `server/service.sh` | `join` 和 `on --computer`。一次性密码经标准输入交给 `_macrdp` 账户运行的 `connection join` 去试，成功才换 |
 | `server/domain.sh` | 用管理员的登录建账户、设一次性密码、移交名字 |
 | `server/setup` | 加入、生成命令、“继续”和“重新加入…” |
 | `docs/setup-guide*.md` | 只讲这种方式 |

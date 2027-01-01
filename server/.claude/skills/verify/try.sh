@@ -46,8 +46,8 @@ join() {
     ln -sf /usr/bin/kdestroy.heimdal "$W/bin/kdestroy"
     printf 'Only-a-trial-1\nOne-time-trial-1\n' | PATH="$W/bin:$PATH" ./domain.sh --realm EXAMPLE.COM --admin Administrator \
         --name "$NAME" --account MAC-TRIAL --kdc 127.0.0.1 --services "TERMSRV/$NAME,TERMSRV/mac-trial" "$@"
-    (umask 077; echo "{\"name\":\"$NAME\",\"realm\":\"EXAMPLE.COM\",\"account\":\"MAC-TRIAL\",\"password\":\"One-time-trial-1\"}" > "$W/private/from")
-    target/debug/connection join --from "$W/private/from" --computer "$W/private/computer" --kdc 127.0.0.1
+    echo "{\"name\":\"$NAME\",\"realm\":\"EXAMPLE.COM\",\"account\":\"MAC-TRIAL\",\"password\":\"One-time-trial-1\"}" |
+        target/debug/connection join --computer "$W/private/computer" --kdc 127.0.0.1
 }
 
 other() {

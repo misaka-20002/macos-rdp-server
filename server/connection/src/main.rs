@@ -464,13 +464,11 @@ fn check_agents(_: &str) -> Result<peers::Check> {
     Ok(Box::new(|_| None))
 }
 
-/// `connection join`: checks a computer account that an administrator has just made, and makes it this Mac's.
+/// `connection join`: takes a computer account that an administrator has just made from standard input, with the one-time
+/// password, checks it, and makes it this Mac's.
 #[derive(Parser)]
 #[command(bin_name = "connection join")]
 struct Join {
-    /// What the administrator chose, with the one-time password.
-    #[arg(long)]
-    from: PathBuf,
     #[arg(long)]
     computer: PathBuf,
     #[arg(long)]
@@ -529,8 +527,8 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     if std::env::args_os().nth(1).is_some_and(|first| first == "join") {
-        let Join { from, computer, kdc } = Join::parse_from(std::env::args_os().skip(1));
-        let has_name = computer::join(&from, &computer, kdc.as_deref()).await?;
+        let Join { computer, kdc } = Join::parse_from(std::env::args_os().skip(1));
+        let has_name = computer::join(std::io::stdin(), &computer, kdc.as_deref()).await?;
         println!("joined; the name is {}", if has_name { "the account's" } else { "still another account's, or nobody's" });
         return Ok(());
     }

@@ -70,6 +70,11 @@ impl Domain for FakeDomain {
     }
 }
 
+/// As it comes from the administrator.
+fn typed(account: &Account) -> Vec<u8> {
+    serde_json::to_vec(account).unwrap()
+}
+
 /// A folder with an account that the administrator has just made.
 struct Disk(PathBuf);
 
@@ -297,20 +302,19 @@ async fn the_check_hears_whose_the_name_is() {
 #[tokio::test]
 async fn a_mac_can_join_again_while_the_service_runs() {
     let disk = Disk::new("join");
-    let (from, mut domain) = (disk.0.join("from"), FakeDomain::new("one-time"));
+    let mut domain = FakeDomain::new("one-time");
     let mut keeper = Keeper::open(disk.path(), vec![], None).unwrap();
     keeper.look(&mut domain, START).await;
     let before = disk.account().password;
 
     // The administrator has reset the account, but this isn't the new password.
     domain.password.set("another".into());
-    joining().save(&from).unwrap();
-    assert!(join_with(&from, &disk.path(), &mut domain, START).await.is_err());
+    assert!(join_with(&*typed(&joining()), &disk.path(), &mut domain, START).await.is_err());
     assert_eq!(disk.account().password, before);
 
-    Account { password: Zeroizing::new("another".into()), ..joining() }.save(&from).unwrap();
+    let another = Account { password: Zeroizing::new("another".into()), ..joining() };
     domain.has_name = true;
-    assert!(join_with(&from, &disk.path(), &mut domain, START).await.unwrap());
+    assert!(join_with(&*typed(&another), &disk.path(), &mut domain, START).await.unwrap());
     assert_eq!(disk.account().password.as_str(), domain.password());
     keeper.look(&mut domain, START + MINUTE).await;
     assert_eq!(keeper.account.password.as_str(), domain.password());
@@ -320,16 +324,26 @@ async fn a_mac_can_join_again_while_the_service_runs() {
 #[tokio::test]
 async fn a_join_that_was_interrupted_goes_on() {
     let disk = Disk::new("join-again");
-    let (from, mut domain) = (disk.0.join("from"), FakeDomain::new("one-time"));
-    fs::rename(disk.path(), &from).unwrap();
+    let mut domain = FakeDomain::new("one-time");
+    fs::remove_file(disk.path()).unwrap();
     // The domain took the new password, and then the power went.
     let next = Zeroizing::new("next".to_owned());
     Account { next: Some(next), ..joining() }.save(&disk.0.join("computer.joining")).unwrap();
     domain.password.set("next".into());
 
-    join_with(&from, &disk.path(), &mut domain, START).await.unwrap();
+    join_with(&*typed(&joining()), &disk.path(), &mut domain, START).await.unwrap();
 
     assert_eq!(disk.account().password.as_str(), "next");
+}
+
+#[tokio::test]
+async fn what_is_too_long_or_not_an_account_is_refused() {
+    let disk = Disk::new("join-nonsense");
+    let (mut domain, before) = (FakeDomain::new("one-time"), disk.account().password);
+    for from in [&[b' '; MAX_FROM + 1][..], b"", b"{}", br#"{"name":"../x","realm":"R","account":"A","password":"one-time"}"#] {
+        assert!(join_with(from, &disk.path(), &mut domain, START).await.is_err());
+    }
+    assert_eq!((domain.changes, disk.account().password), (0, before));
 }
 
 #[tokio::test]

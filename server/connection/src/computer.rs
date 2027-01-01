@@ -3,7 +3,7 @@
 //! See ../docs/computer-account-design.zh.md.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read as _, Write as _};
+use std::io::{Read, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -46,6 +46,9 @@ const LOOK: Duration = Duration::from_secs(15);
 /// For an answer to one message.
 const ANSWER: Duration = Duration::from_secs(20);
 
+/// Of what the administrator chose, in bytes.
+const MAX_FROM: usize = 64 * 1024;
+
 type Password = Zeroizing<String>;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -79,8 +82,11 @@ struct Account {
 
 impl Account {
     fn load(path: &Path) -> Result<Self> {
-        let bytes = read_private_file(path, "computer account")?;
-        let account: Self = serde_json::from_slice(&bytes).with_context(|| format!("computer account {}", path.display()))?;
+        Self::parse(&read_private_file(path, "computer account")?).with_context(|| path.display().to_string())
+    }
+
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        let account: Self = serde_json::from_slice(bytes).context("computer account")?;
         for name in [&account.name, &account.realm, &account.account] {
             ensure!(is_host(name), "computer account: \"{name}\" is not a name");
         }
@@ -385,12 +391,16 @@ fn lock(path: &Path, wait: bool) -> Result<Option<File>> {
 
 /// Takes the account over from the administrator: `from` has its names and the one-time password. The running service
 /// finds it at `path` soon. Returns whether the Mac's name is the account's already.
-pub async fn join(from: &Path, path: &Path, kdc: Option<&str>) -> Result<bool> {
+pub async fn join(from: impl Read, path: &Path, kdc: Option<&str>) -> Result<bool> {
     join_with(from, path, &mut Controllers::new(kdc)?, now()).await
 }
 
-async fn join_with(from: &Path, path: &Path, domain: &mut impl Domain, now: u64) -> Result<bool> {
-    let mut account = Account::load(from)?;
+async fn join_with(from: impl Read, path: &Path, domain: &mut impl Domain, now: u64) -> Result<bool> {
+    // All at once: what a growing buffer leaves behind isn't wiped.
+    let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_FROM + 1));
+    from.take(MAX_FROM as u64 + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= MAX_FROM, "the computer account is too long");
+    let mut account = Account::parse(&bytes)?;
     account.realm.make_ascii_uppercase();
     let _lock = lock(path, true)?;
     // It isn't the service's before it works. If the last try was interrupted, the domain may have the next password.
