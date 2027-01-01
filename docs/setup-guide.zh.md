@@ -229,7 +229,7 @@ sudo sysadminctl -addUser ann -fullName "Ann" -UID 510 -password -
 sudo "/Library/Application Support/macrdp-main-service/service.sh" password ann
 ```
 
-> 设置了 Platform SSO 的 Mac 账户会自动对应到它的域账户。其中的**管理员不用添加就能远程连接**。
+> 设置了 Platform SSO 的 Mac 账户会自动对应到它的域账户。其中的**管理员不用添加就能远程连接**。如果又在这里给这个 Mac 账户加了域账户，就只认加上的，Platform SSO 的那个不再算数。
 
 **5.3 快捷键（每个人自己选）**
 

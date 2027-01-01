@@ -532,6 +532,8 @@ add() {
     root
     local account="${1:-}" user="${2:-}" list
     person "$account"
+    # Its own name, not another way to write it: the links of Platform SSO have that one.
+    account="$(id -un "$account")"
     if [ -n "$user" ]; then
         [[ "$user" =~ ^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+$ ]] || { echo "not of the form user@REALM: $user" >&2; exit 1; }
         list="$(awk -F= -v user="$user" '{ name = $1; gsub(/[ \t]/, "", name) } tolower(name) != tolower(user)' "$D/users")"

@@ -111,8 +111,10 @@ impl ThisMac {
             let Some((account, uid)) = line.split_once(char::is_whitespace) else { continue };
             let Ok(uid) = uid.trim().parse::<i64>() else { continue };
             let Some(uid) = u32::try_from(uid).ok().filter(|uid| *uid >= FIRST_PERSON) else { continue };
-            // A name in the list counts more than the link of Platform SSO.
-            let links = linked.0.iter().filter(|(user, _)| !named.0.iter().any(|(other, _)| other.is(user)));
+            // The list counts more than the links of Platform SSO, as in `rights::account_of`.
+            let links = linked.0.iter().filter(|(user, whose)| {
+                !named.names(whose) && !named.0.iter().any(|(other, _)| other.is(user))
+            });
             let users = named.0.iter().chain(links).filter(|(_, whose)| whose == account);
             accounts.push(Account {
                 uid,

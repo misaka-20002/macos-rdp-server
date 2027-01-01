@@ -4,7 +4,8 @@
 //! turned off doesn't log on.
 //!
 //! macOS knows whose account it is once Platform SSO is set up for it. A list ([`Users`]) can name the account of a
-//! person whose name in Active Directory is another one. It doesn't give anyone the right.
+//! person whose name in Active Directory is another one; the link of that account doesn't count then. It doesn't give
+//! anyone the right.
 
 use anyhow::{bail, Context as _, Result};
 
@@ -63,6 +64,13 @@ impl Users {
         let first = accounts.next()?;
         accounts.all(|other| other == first).then_some(first)
     }
+
+    /// Whether the list says who `account` belongs to. Then a link of Platform SSO doesn't: its name may be nobody's in
+    /// Active Directory, and whoever makes an account with it there would get this one.
+    pub fn names(&self, account: &str) -> bool {
+        // As macOS compares them.
+        self.0.iter().any(|(_, named)| named.eq_ignore_ascii_case(account))
+    }
 }
 
 /// What the Mac knows about its accounts. The real one is [`ThisMac`].
@@ -78,7 +86,11 @@ pub fn account_of(name: &[String], realm: &str, named: &Users, mac: &impl Accoun
         Some(account) => account.to_owned(),
         None => {
             let linked = mac.linked().context("reading the accounts that Platform SSO linked")?;
-            linked.account(name, realm).context("no Mac account, or more than one, is linked to this user")?.to_owned()
+            let account = linked.account(name, realm).context("no Mac account, or more than one, is linked to this user")?;
+            if named.names(account) {
+                bail!("{account} is linked to this user, but the list of users names another one for it");
+            }
+            account.to_owned()
         }
     };
     if !mac.may_log_on(&account).with_context(|| format!("reading the rights of {account}"))? {
@@ -204,19 +216,36 @@ mod tests {
 
     #[test]
     fn a_person_gets_their_own_account_if_it_has_the_right() {
-        let named = Users::parse("bob.b@EXAMPLE.COM = bob\ncarol@OTHER.COM = carol\n").unwrap();
+        let named = Users::parse("bob.b@EXAMPLE.COM = bob\n").unwrap();
         let account = |user: &str, realm: &str| account_of(&[user.to_owned()], realm, &named, &Fake);
         assert_eq!(account("Alice", "EXAMPLE.COM").unwrap(), "alice");
         assert_eq!(account("bob.b", "EXAMPLE.COM").unwrap(), "bob");
         // Without the right, linked or named.
         assert!(account("carol", "EXAMPLE.COM").unwrap_err().to_string().contains(GROUP));
-        assert!(account("carol", "OTHER.COM").unwrap_err().to_string().contains(GROUP));
+        let named = Users::parse("carol@OTHER.COM = carol\n").unwrap();
+        let error = account_of(&["carol".to_owned()], "OTHER.COM", &named, &Fake).unwrap_err();
+        assert!(error.to_string().contains(GROUP));
         // Unknown, of another domain, and linked to two accounts.
         assert!(account("mallory", "EXAMPLE.COM").is_err());
         assert!(account("alice", "OTHER.COM").is_err());
         assert!(account("dave", "EXAMPLE.COM").is_err());
         assert!(turned_off("AuthenticationAuthority: ;ShadowHash;HASHLIST:<x> ;DisabledUser;;"));
         assert!(!turned_off("AuthenticationAuthority: ;ShadowHash;HASHLIST:<x>"));
+    }
+
+    #[test]
+    fn a_link_does_not_count_for_an_account_in_the_list() {
+        let account = |named: &str, user: &str| {
+            account_of(&[user.to_owned()], "EXAMPLE.COM", &Users::parse(named).unwrap(), &Fake).ok()
+        };
+        // macOS doesn't tell the letters apart either.
+        for named in ["asmith@EXAMPLE.COM = alice", "asmith@EXAMPLE.COM = Alice"] {
+            assert!(account(named, "asmith").is_some());
+            assert_eq!(account(named, "alice"), None, "{named}");
+        }
+        // Both, if the list says so. Other accounts keep their links.
+        assert_eq!(account("asmith@EXAMPLE.COM = alice\nalice@EXAMPLE.COM = alice", "alice").as_deref(), Some("alice"));
+        assert_eq!(account("bob.b@EXAMPLE.COM = bob", "alice").as_deref(), Some("alice"));
     }
 
     #[test]

@@ -229,7 +229,7 @@ With local logon, give `ann` a **remote password** there instead, and click "Set
 sudo "/Library/Application Support/macrdp-main-service/service.sh" password ann
 ```
 
-> A Mac account with Platform SSO belongs to its domain account by itself. **Administrators among them can connect without being added.**
+> A Mac account with Platform SSO belongs to its domain account by itself. **Administrators among them can connect without being added.** Once you add a domain account for that Mac account here, only the added ones count, and the one from Platform SSO no longer does.
 
 **5.3 Shortcuts (up to each person)**
 
