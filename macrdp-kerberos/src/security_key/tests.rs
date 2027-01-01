@@ -183,9 +183,11 @@ fn answers_keep_only_ctaps_fields() {
     assert_eq!(response(true, &[]), [OPERATION_DENIED]);
 }
 
+const BROWSER: u64 = 7;
+
 /// The Mac's end of the key.
 struct Mac {
-    to_key: mpsc::UnboundedSender<Report>,
+    to_key: mpsc::UnboundedSender<Event<Report>>,
     from_key: mpsc::UnboundedReceiver<Report>,
     assembler: Assembler,
 }
@@ -194,9 +196,10 @@ impl Mac {
     fn plug_in(bridge: Bridge) -> Self {
         let (to_key, incoming) = mpsc::unbounded_channel();
         let (out, from_key) = mpsc::unbounded_channel();
-        tokio::spawn(serve(bridge, incoming, move |r: &Report| {
+        let send = move |r: &Report| {
             let _ = out.send(*r);
-        }));
+        };
+        tokio::spawn(serve(bridge, incoming, send, |_| {}));
         Self {
             to_key,
             from_key,
@@ -205,8 +208,12 @@ impl Mac {
     }
 
     fn send(&self, channel: u32, command: u8, data: &[u8]) {
+        self.send_as(BROWSER, channel, command, data);
+    }
+
+    fn send_as(&self, sender: u64, channel: u32, command: u8, data: &[u8]) {
         for report in reports(channel, command, data) {
-            self.to_key.send(report).unwrap();
+            self.to_key.send(Event::Report(sender, report)).unwrap();
         }
     }
 
@@ -311,6 +318,64 @@ async fn canceling_closes_the_clients_prompt_and_frees_the_key() {
 
     mac.send(other, PING, &[1]);
     assert_eq!(mac.answer().await.data, [1]);
+}
+
+#[tokio::test]
+async fn a_channel_is_only_for_the_program_that_asked_for_it() {
+    let (bridge, log) = test_client(false);
+    let mut mac = Mac::plug_in(bridge);
+    let channel = mac.open().await;
+    let ask = [&[GET_ASSERTION][..], &sign_in(vec![])].concat();
+    mac.send(channel, CBOR, &ask);
+    assert_eq!(mac.next().await.command, KEEPALIVE_CMD);
+
+    // Another one can't cancel it, start the channel over, or put a word in.
+    for (command, data) in [(CANCEL, &[][..]), (INIT, &[0; 8]), (PING, &[1]), (CBOR, &ask)] {
+        mac.send_as(8, channel, command, data);
+    }
+    for _ in 0..3 {
+        assert_eq!(mac.next().await.command, KEEPALIVE_CMD);
+    }
+    mac.send(channel, CANCEL, &[]);
+    assert_eq!(mac.answer().await.data, [KEEPALIVE_CANCEL]);
+    assert_eq!(log.lock().unwrap().iter().filter(|call| *call == "WebAuthn").count(), 1);
+
+    // Nor in the middle of a message.
+    let message = reports(channel, PING, &[5; 100]);
+    mac.to_key.send(Event::Report(BROWSER, message[0])).unwrap();
+    mac.to_key.send(Event::Report(8, message[1])).unwrap();
+    mac.to_key.send(Event::Report(BROWSER, message[1])).unwrap();
+    assert_eq!(mac.answer().await.data, [5; 100]);
+}
+
+#[tokio::test]
+async fn when_nobody_can_tell_who_sent_what_all_start_over() {
+    let (bridge, _log) = test_client(false);
+    let mut mac = Mac::plug_in(bridge);
+    let channel = mac.open().await;
+    mac.send(channel, CBOR, &[&[GET_ASSERTION][..], &sign_in(vec![])].concat());
+    assert_eq!(mac.next().await.command, KEEPALIVE_CMD);
+    mac.to_key.send(Event::Confused).unwrap();
+    mac.send(channel, PING, &[1]);
+    assert_eq!(mac.answer().await.data, [ERR_INVALID_CHANNEL]);
+    let again = mac.open().await;
+    assert_ne!(again, channel);
+    mac.send(again, PING, &[1]);
+    assert_eq!(mac.answer().await.data, [1]);
+}
+
+/// What macOS says of processes: this one's, and one of macOS's own.
+#[cfg(target_os = "macos")]
+#[test]
+fn processes_have_an_owner_and_a_start() {
+    let process = |pid| crate::virtual_hid::process(pid);
+    // SAFETY: getuid has no preconditions.
+    let me = unsafe { libc::getuid() };
+    let this = process(std::process::id() as i32).unwrap();
+    assert_eq!(this.uids, [me; 2]);
+    assert!(this.started.0 > 1_600_000_000);
+    assert_eq!(process(1).map(|launchd| launchd.uids), Some([0; 2]));
+    assert_eq!(process(-1), None);
 }
 
 /// Without the entitlement, as in tests, macOS must refuse rather than crash.

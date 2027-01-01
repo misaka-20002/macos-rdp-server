@@ -171,7 +171,7 @@ impl Handler {
             usage: (0x0D, 0x04),
             display_uuid: Some(&uuid),
         };
-        let Some(device) = Device::new(&description, |_| {}) else {
+        let Some(device) = Device::new(&description, |_| {}, drop) else {
             tracing::warn!(
                 "touch: macOS refused a virtual touch screen, so fingers act as the mouse. The app \
                  needs the com.apple.developer.hid.virtual.device entitlement and Accessibility"

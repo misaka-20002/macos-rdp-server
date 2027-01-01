@@ -14,7 +14,7 @@ pub struct Description<'a> {
 }
 
 #[cfg(target_os = "macos")]
-pub use macos::{display_uuid, Device};
+pub use macos::{display_uuid, process, Device, Service};
 
 #[cfg(not(target_os = "macos"))]
 pub struct Device;
@@ -23,12 +23,28 @@ pub struct Device;
 impl Device {
     pub fn new(
         _description: &Description<'_>,
-        _received: impl Fn(&[u8]) + Send + 'static,
+        _received: impl Fn(Option<&[u8]>) + Send + 'static,
+        _service: impl FnOnce(Service),
     ) -> Option<Self> {
         None
     }
 
     pub fn send(&self, _report: &[u8]) {}
+}
+
+#[cfg(not(target_os = "macos"))]
+pub struct Service;
+
+#[cfg(not(target_os = "macos"))]
+impl Service {
+    pub fn clients(&self) -> Vec<crate::security_key::Client> {
+        Vec::new()
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn process(_pid: i32) -> Option<crate::security_key::Process> {
+    None
 }
 
 #[cfg(target_os = "macos")]
@@ -37,13 +53,14 @@ mod macos {
     use std::ptr;
 
     use block2::RcBlock;
-    use core_foundation::base::{CFType, TCFType as _};
+    use core_foundation::base::{CFType, CFTypeRef, TCFType};
     use core_foundation::data::CFData;
     use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
     use core_foundation::number::CFNumber;
     use core_foundation::string::{CFString, CFStringRef};
 
     use super::Description;
+    use crate::security_key::{Client, Process};
 
     type DeviceRef = *mut c_void;
     type Queue = *mut c_void;
@@ -62,6 +79,17 @@ mod macos {
         fn IOHIDUserDeviceSetCancelHandler(device: DeviceRef, handler: &block2::Block<dyn Fn()>);
         fn IOHIDUserDeviceActivate(device: DeviceRef);
         fn IOHIDUserDeviceCancel(device: DeviceRef);
+        fn IOHIDUserDeviceCopyService(device: DeviceRef) -> u32;
+        fn IORegistryEntryGetChildIterator(entry: u32, plane: *const c_char, children: *mut u32) -> i32;
+        fn IOIteratorNext(iterator: u32) -> u32;
+        fn IORegistryEntryGetRegistryEntryID(entry: u32, id: *mut u64) -> i32;
+        fn IORegistryEntryCreateCFProperty(
+            entry: u32,
+            key: CFStringRef,
+            allocator: *const c_void,
+            options: u32,
+        ) -> CFTypeRef;
+        fn IOObjectRelease(object: u32) -> i32;
         fn IOHIDUserDeviceHandleReportWithTimeStamp(
             device: DeviceRef,
             timestamp: u64,
@@ -113,11 +141,13 @@ mod macos {
     unsafe impl Sync for Device {}
 
     impl Device {
-        /// `received` gets the reports that macOS sends to the device. `None` when macOS refuses,
-        /// and off the Mac's screen, where the device could act on another person's desktop.
+        /// `received` gets the reports that macOS sends to the device, None for one that isn't for it. `service` gets
+        /// the device as others see it, before the first report. `None` when macOS refuses, and off the Mac's screen,
+        /// where the device could act on another person's desktop.
         pub fn new(
             description: &Description<'_>,
-            received: impl Fn(&[u8]) + Send + 'static,
+            received: impl Fn(Option<&[u8]>) + Send + 'static,
+            service: impl FnOnce(Service),
         ) -> Option<Self> {
             let off_screen = description.display_uuid.is_some()
                 && crate::config_bool::env(TOUCH_OFF_SCREEN, false);
@@ -152,9 +182,11 @@ mod macos {
                     let ours = off_screen || crate::console::on_console();
                     if ours && kind == REPORT_TYPE_OUTPUT && !report.is_null() {
                         // SAFETY: macOS passes `length` readable bytes for the call.
-                        received(unsafe {
+                        received(Some(unsafe {
                             std::slice::from_raw_parts(report, usize::try_from(length).unwrap_or(0))
-                        });
+                        }));
+                    } else {
+                        received(None);
                     }
                     0
                 },
@@ -171,6 +203,7 @@ mod macos {
                 if device.is_null() {
                     return None;
                 }
+                service(Service(IOHIDUserDeviceCopyService(device)));
                 let queue = dispatch_queue_create(c"macrdp.virtual-hid".as_ptr(), ptr::null());
                 IOHIDUserDeviceRegisterSetReportBlock(device, &set_report);
                 IOHIDUserDeviceSetDispatchQueue(device, queue);
@@ -200,6 +233,82 @@ mod macos {
             if status != 0 {
                 tracing::debug!(status, "virtual HID device: a report was not delivered");
             }
+        }
+    }
+
+    /// A device in macOS's registry.
+    pub struct Service(u32);
+
+    impl Service {
+        /// The programs that have the device open.
+        pub fn clients(&self) -> Vec<Client> {
+            let mut clients = Vec::new();
+            below(self.0, &mut clients);
+            clients
+        }
+    }
+
+    impl Drop for Service {
+        fn drop(&mut self) {
+            // SAFETY: this type has the only reference. 0 is none, which macOS refuses.
+            unsafe { IOObjectRelease(self.0) };
+        }
+    }
+
+    fn below(entry: u32, clients: &mut Vec<Client>) {
+        let mut children = 0;
+        // SAFETY: the entry is alive or 0, and `children` writable. What is found is released once.
+        unsafe {
+            if IORegistryEntryGetChildIterator(entry, c"IOService".as_ptr(), &mut children) != 0 {
+                return;
+            }
+            loop {
+                let child = IOIteratorNext(children);
+                if child == 0 {
+                    break;
+                }
+                clients.extend(client(child));
+                below(child, clients);
+                IOObjectRelease(child);
+            }
+            IOObjectRelease(children);
+        }
+    }
+
+    /// The entry, if it is a program's connection.
+    fn client(entry: u32) -> Option<Client> {
+        let creator = property(entry, "IOUserClientCreator")?.downcast_into::<CFString>()?.to_string();
+        let pid = creator.strip_prefix("pid ")?.split(',').next()?.parse().ok()?;
+        let state = property(entry, "DebugState")?.downcast_into::<CFDictionary>()?;
+        let sent = state.find(CFString::from_static_string("SetReportCnt").as_CFTypeRef()).and_then(|sent| {
+            // SAFETY: the dictionary holds objects of CoreFoundation, alive as long as it is.
+            unsafe { CFType::wrap_under_get_rule(*sent) }.downcast_into::<CFNumber>()?.to_i64()
+        })?;
+        let mut id = 0;
+        // SAFETY: as above; `id` is writable.
+        (unsafe { IORegistryEntryGetRegistryEntryID(entry, &mut id) } == 0).then_some(Client { id, pid, sent: sent as u32 })
+    }
+
+    fn property(entry: u32, key: &'static str) -> Option<CFType> {
+        let key = CFString::from_static_string(key);
+        // SAFETY: the entry is alive. The property is null or an object that the caller owns.
+        unsafe {
+            let value = IORegistryEntryCreateCFProperty(entry, key.as_concrete_TypeRef(), ptr::null(), 0);
+            (!value.is_null()).then(|| CFType::wrap_under_create_rule(value))
+        }
+    }
+
+    /// None if there is no such process, or macOS doesn't say.
+    pub fn process(pid: i32) -> Option<Process> {
+        // SAFETY: proc_bsdinfo is plain data, which the call fills in up to its size.
+        unsafe {
+            let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+            let size = size_of::<libc::proc_bsdinfo>() as i32;
+            let info_at = ptr::from_mut(&mut info).cast();
+            (libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, info_at, size) == size).then_some(Process {
+                uids: [info.pbi_uid, info.pbi_ruid],
+                started: (info.pbi_start_tvsec, info.pbi_start_tvusec),
+            })
         }
     }
 

@@ -6,12 +6,17 @@
 //! CTAPHID and CTAP2 on the Mac's side, `webauthn::Bridge` on the client's. The
 //! device itself comes from `virtual_hid`.
 //!
+//! Only this person's programs and macOS's own may use it, and a channel belongs to
+//! the program that asked for it (`senders`). What the key says, every program that
+//! has it open hears, as with a real one.
+//!
 //! The key holds nothing. Each request opens the client's own prompt, and what
 //! it can't pass on (PIN, reset, extensions) it doesn't offer.
 
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use ironrdp_rdpewa::pdu::{decode_all, encode_to_vec, CborKey, CborValue};
@@ -21,8 +26,12 @@ use ironrdp_rdpewa::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-use crate::virtual_hid::{Description, Device};
+use crate::virtual_hid::{Description, Device, Service};
 use crate::webauthn::{random_id, Bridge, Refusal};
+
+mod senders;
+use senders::{Event, Senders};
+pub use senders::{Client, Process};
 
 const REPORT: usize = 64;
 type Report = [u8; REPORT];
@@ -164,24 +173,37 @@ struct Operation {
     cancel: Option<oneshot::Sender<()>>,
 }
 
+/// As many channels as programs may have at a time. The oldest one goes first.
+const MAX_CHANNELS: usize = 256;
+
 /// Answers the Mac's reports until `incoming` closes.
 async fn serve(
     bridge: Bridge,
-    mut incoming: mpsc::UnboundedReceiver<Report>,
+    mut incoming: mpsc::UnboundedReceiver<Event<Report>>,
     send: impl Fn(&Report),
+    refused: impl Fn(&str),
 ) {
     let reply = |channel, command, data: &[u8]| {
         reports(channel, command, data).iter().for_each(&send);
     };
     let mut assembler = Assembler::default();
     let mut channels = 0u32;
+    // Whose each one is.
+    let mut owners = BTreeMap::<u32, u64>::new();
     let mut operation: Option<Operation> = None;
     let mut keepalive = tokio::time::interval(KEEPALIVE);
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        let report = tokio::select! {
-            report = incoming.recv() => match report {
-                Some(report) => report,
+        let (sender, report) = tokio::select! {
+            event = incoming.recv() => match event {
+                Some(Event::Report(sender, report)) => (sender, report),
+                Some(Event::Confused) => {
+                    refused("nobody can tell whose it is; all programs have to start over");
+                    owners.clear();
+                    operation = None;
+                    assembler = Assembler::default();
+                    continue;
+                }
                 None => return,
             },
             (channel, answer) = async {
@@ -201,6 +223,12 @@ async fn serve(
                 continue;
             }
         };
+        let channel = u32::from_be_bytes([report[0], report[1], report[2], report[3]]);
+        // Without an answer, which the channel's own program would take for its.
+        if owners.get(&channel).is_some_and(|owner| *owner != sender) {
+            refused("the channel is another program's");
+            continue;
+        }
         let message = match assembler.feed(&report, Instant::now()) {
             Ok(Some(message)) => message,
             Ok(None) => continue,
@@ -214,7 +242,7 @@ async fn serve(
             command,
             data,
         } = message;
-        let known = channel != 0 && channel <= channels;
+        let known = owners.contains_key(&channel);
         match command {
             INIT if data.len() != 8 => reply(channel, ERROR, &[ERR_INVALID_LEN]),
             INIT if channel == BROADCAST || known => {
@@ -226,6 +254,10 @@ async fn serve(
                     channel
                 } else {
                     channels += 1;
+                    owners.insert(channels, sender);
+                    if owners.len() > MAX_CHANNELS {
+                        owners.pop_first();
+                    }
                     channels
                 };
                 let mut answer = data;
@@ -489,7 +521,23 @@ const DESCRIPTOR: [u8; 34] = [
     0xC0,
 ];
 
-fn plug_in(reports: mpsc::UnboundedSender<Report>) -> Option<Device> {
+/// The key as macOS has it.
+#[derive(Default)]
+struct Plugged(OnceLock<Service>);
+
+impl senders::Mac for Arc<Plugged> {
+    fn clients(&self) -> Vec<Client> {
+        self.0.get().map(Service::clients).unwrap_or_default()
+    }
+
+    fn process(&self, pid: i32) -> Option<Process> {
+        crate::virtual_hid::process(pid)
+    }
+}
+
+fn plug_in(
+    events: mpsc::UnboundedSender<Event<Report>>,
+) -> Option<(Device, Senders<Arc<Plugged>>)> {
     let description = Description {
         name: "Remote client's authenticator",
         product: 0x0001,
@@ -497,13 +545,14 @@ fn plug_in(reports: mpsc::UnboundedSender<Report>) -> Option<Device> {
         usage: (0xF1D0, 0x01),
         display_uuid: None,
     };
-    Device::new(&description, move |report| match report.try_into() {
-        Ok(report) => drop(reports.send(report)),
-        Err(_) => tracing::debug!(
-            length = report.len(),
-            "security key: a report of another size"
-        ),
-    })
+    let plugged = Arc::new(Plugged::default());
+    // SAFETY: getuid has no preconditions.
+    let senders = Senders::new(Arc::clone(&plugged), unsafe { libc::getuid() });
+    let receive = senders.receiver(move |event| drop(events.send(event))).ok()?;
+    let received = move |report: Option<&[u8]>| receive(report.and_then(|r| r.try_into().ok()));
+    // Before the first report can come.
+    let device = Device::new(&description, received, |service| drop(plugged.0.set(service)))?;
+    Some((device, senders))
 }
 
 /// Plugs the key in while a client with WebAuthn is connected.
@@ -518,8 +567,8 @@ pub async fn run(bridge: Bridge) {
             tokio::time::sleep(Duration::from_secs(1)).await;
             continue;
         }
-        let (reports, incoming) = mpsc::unbounded_channel();
-        let Some(key) = plug_in(reports) else {
+        let (events, incoming) = mpsc::unbounded_channel();
+        let Some((key, senders)) = plug_in(events) else {
             if !std::mem::replace(&mut warned, true) {
                 tracing::warn!(
                     "security key: macOS refused it. The app needs the \
@@ -532,7 +581,8 @@ pub async fn run(bridge: Bridge) {
         };
         tracing::info!("security key: connected to macOS");
         tokio::select! {
-            () = serve(bridge.clone(), incoming, |report| key.send(report)) => {}
+            () = serve(bridge.clone(), incoming, |report| key.send(report), |why| senders.refused(why)) => {}
+            () = look(&senders) => {}
             _ = active.wait_for(|active| !*active) => {}
             // It belongs to this person, and macOS shows it to whoever is on the screen.
             () = off_the_screen() => {}
@@ -542,6 +592,16 @@ pub async fn run(bridge: Bridge) {
 }
 
 const RETRY: Duration = Duration::from_secs(30);
+
+/// Often enough that no process ID comes round again in between: there are about 100,000.
+const LOOK: Duration = Duration::from_secs(10);
+
+async fn look<M: senders::Mac>(senders: &Senders<M>) {
+    loop {
+        tokio::time::sleep(LOOK).await;
+        senders.look();
+    }
+}
 
 async fn off_the_screen() {
     while crate::console::on_console() {
