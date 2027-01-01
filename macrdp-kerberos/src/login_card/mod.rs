@@ -90,8 +90,8 @@ async fn serve(mut driver: UnixStream, reader: &Reader) -> std::io::Result<()> {
     }
 }
 
-/// Serves the reader to the driver, which runs as root. Ends the driver's connections with itself: while the driver has
-/// one, it doesn't look for a client's card.
+/// Serves the reader to the driver, which runs as root. Ends the driver's connections with itself: the driver
+/// learns from it that the card is gone.
 async fn serve_all(listener: UnixListener, reader: Reader) {
     let mut drivers = JoinSet::new();
     loop {
@@ -249,7 +249,7 @@ async fn pair(account: &str, uid: u32) -> Result<()> {
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
-        ensure!(card.was_read(), "macOS doesn't find the card: install the reader with install-ifd-handler.sh --no-usb");
+        ensure!(card.was_read(), "macOS doesn't find the card: install the reader with service.sh reader");
         tokio::time::sleep(Duration::from_secs(2)).await;
         // On another thread, since this one is the card.
         let list = || std::process::Command::new("/usr/sbin/sc_auth").arg("identities").output();

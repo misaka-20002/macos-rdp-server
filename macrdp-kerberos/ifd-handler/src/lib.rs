@@ -1,38 +1,29 @@
 //! macrdp PC/SC **IFD handler** — the user-space reader driver macOS's
 //! SmartCardServices (`com.apple.ifdreader.slotd`) loads. It implements the
-//! public **IFDHandler v3.0** C ABI and forwards every card operation to the
-//! macrdp process over a tiny Unix-socket protocol; macrdp turns those into
-//! MS-RDPESC calls to the *client's* real reader. Written from scratch so we
-//! don't ship the GPL `vpcd` from vsmartcard.
+//! public **IFDHandler v3.0** C ABI and forwards every card operation over a
+//! tiny Unix-socket protocol to the card for logging in (`src/login_card` in
+//! macrdp-kerberos), which is there while someone logs in to the Mac over Remote
+//! Desktop. Written from scratch so we don't ship the GPL `vpcd` from vsmartcard.
 //!
-//! slotd loads this only when a USB device matching the bundle Info.plist's
-//! `ifdVendorID`/`ifdProductID` is present (the macOS hotplug-trigger quirk).
+//! slotd loads this when `/etc/reader.conf` names it, or when a USB device
+//! matching the bundle Info.plist's `ifdVendorID`/`ifdProductID` is present.
 //! It then calls the `IFDH*` functions below; we declare ourselves NOT
 //! thread-safe (see `IFDHGetCapabilities`) so slotd serializes the calls, and a
 //! single global `Mutex` guards the connection + cached ATR.
 //!
-//! The socket is `~/Library/Application Support/macrdp/scard.sock` in the
-//! console user's home, and the handler talks to it only if the server runs as
-//! that user (`getpeereid`): whoever answers acts as the card reader for macOS,
-//! so another account must not be able to. macrdp in turn serves only root
-//! (slotd) or its own user. (It used to be 127.0.0.1:40242, open to every
-//! account.)
+//! The socket is `/var/run/macrdp-login-card.sock`, which only root can create,
+//! and the handler talks to it only if root serves it (`getpeereid`): whoever
+//! answers acts as the card reader for macOS, for every user. There is no other
+//! source of cards: a reader that took them from a user's home would let that
+//! user act as a card for the others.
 //!
-//! Before that socket the handler asks another one, `/var/run/macrdp-login-card.sock`,
-//! which only root can create. A virtual card is there while someone logs in to
-//! the Mac over Remote Desktop (`src/login_card` in macrdp). While it is there,
-//! it is the card in the reader, also at the login window.
-//!
-//! Protocol (handler → macrdp request / macrdp → handler reply):
+//! Protocol (handler → card request / card → handler reply):
 //!   POWER_ON  (1)            → [status:u8]; if 0: [atr_len:u8][atr…]  (1 = no card)
 //!   POWER_OFF (2)            → [status:u8]
 //!   TRANSMIT  (3)[send_len:u32][apdu…][recv_len:u32] → [status:u8]; if 0: [resp_len:u32][resp…]
 //!   PRESENCE  (4)            → [present:u8]   (1 = card present)
 //! (multi-byte lengths are big-endian.) `recv_len` is the caller's recv-buffer
-//! size (`*RxLength`), forwarded so the server requests exactly that much from
-//! the client's card instead of a fixed cap — needed for extended-length APDU
-//! responses. When macrdp isn't listening (no client / no redirected reader)
-//! connects fail and we report "no card".
+//! size (`*RxLength`). When nobody logs in, connects fail and we report "no card".
 
 #![allow(non_snake_case)]
 
@@ -83,38 +74,9 @@ const CMD_POWER_OFF: u8 = 2;
 const CMD_TRANSMIT: u8 = 3;
 const CMD_PRESENCE: u8 = 4;
 
-/// The bridge's socket, under the console user's home — must match
-/// `src/rdpdr/smartcard.rs` in macrdp.
-const SOCKET: &str = "Library/Application Support/macrdp/scard.sock";
-
-/// The socket of the card for logging in — must match `src/login_card` in macrdp.
+/// The socket of the card for logging in — must match `src/login_card`
+/// in macrdp-kerberos.
 const LOGIN_CARD: &str = "/var/run/macrdp-login-card.sock";
-
-/// The console user (the owner of /dev/console), or `None` at the login window.
-/// macrdp runs in that user's session.
-fn console_uid() -> Option<u32> {
-    use std::os::unix::fs::MetadataExt;
-    let uid = std::fs::metadata("/dev/console").ok()?.uid();
-    (uid != 0).then_some(uid)
-}
-
-/// `uid`'s home directory.
-fn home_of(uid: u32) -> Option<std::path::PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
-    let mut buf = vec![0 as libc::c_char; 4096];
-    let mut out: *mut libc::passwd = std::ptr::null_mut();
-    // SAFETY: every pointer is valid for the call; `out` is null on failure.
-    let rc = unsafe { libc::getpwuid_r(uid, &mut pw, buf.as_mut_ptr(), buf.len(), &mut out) };
-    if rc != 0 || out.is_null() || pw.pw_dir.is_null() {
-        return None;
-    }
-    // SAFETY: pw_dir points into `buf`, NUL-terminated.
-    let dir = unsafe { std::ffi::CStr::from_ptr(pw.pw_dir) };
-    Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(
-        dir.to_bytes(),
-    )))
-}
 
 /// The user at the other end of a connected Unix socket.
 fn peer_uid(s: &UnixStream) -> Option<u32> {
@@ -130,42 +92,9 @@ fn connect_login_card() -> Option<UnixStream> {
     (peer_uid(&stream) == Some(0)).then_some(stream)
 }
 
-/// Where the card in the reader comes from.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-enum Source {
-    /// The card for logging in, which root serves.
-    Login,
-    /// The client's card, from the console user's macrdp.
-    #[default]
-    Client,
-}
-
-/// What to say when macOS asks for the card: where it comes from now, and
-/// whether it is there. A card that takes another one's place must first be
-/// reported as gone, or macOS would go on with the old one.
-fn card_now(before: Source, was_there: bool, login: bool, client: impl FnOnce() -> bool) -> (Source, bool) {
-    let now = if login { Source::Login } else { Source::Client };
-    if now != before && was_there {
-        return (now, false);
-    }
-    (now, login || client())
-}
-
-/// Connect to the bridge of the console user's macrdp, refusing a socket served
-/// by anyone else: whoever answers acts as the card reader for macOS.
-fn connect_bridge() -> Option<UnixStream> {
-    let uid = console_uid()?;
-    let stream = UnixStream::connect(home_of(uid)?.join(SOCKET)).ok()?;
-    (peer_uid(&stream) == Some(uid)).then_some(stream)
-}
-
 #[derive(Default)]
 struct State {
-    login: Option<UnixStream>,
-    client: Option<UnixStream>,
-    source: Source,
-    /// The last answer to "is a card there".
-    present: bool,
+    stream: Option<UnixStream>,
     atr: Vec<u8>,
 }
 
@@ -175,28 +104,21 @@ fn state() -> &'static Mutex<State> {
 }
 
 impl State {
-    /// Ensure a live connection to macrdp, dialing on demand. Returns the stream
-    /// or `None` if macrdp isn't listening (no client / no redirected reader).
+    /// Ensure a live connection to the card, dialing on demand. Returns the
+    /// stream or `None` if there is no card.
     fn conn(&mut self) -> Option<&mut UnixStream> {
-        let (stream, connect): (_, fn() -> Option<UnixStream>) = match self.source {
-            Source::Login => (&mut self.login, connect_login_card),
-            Source::Client => (&mut self.client, connect_bridge),
-        };
-        if stream.is_none() {
-            let s = connect()?;
+        if self.stream.is_none() {
+            let s = connect_login_card()?;
             let _ = s.set_read_timeout(Some(IO_TIMEOUT));
             let _ = s.set_write_timeout(Some(IO_TIMEOUT));
-            *stream = Some(s);
+            self.stream = Some(s);
         }
-        stream.as_mut()
+        self.stream.as_mut()
     }
 
     /// Drop the connection so the next op redials (after any I/O error).
     fn reset(&mut self) {
-        match self.source {
-            Source::Login => self.login = None,
-            Source::Client => self.client = None,
-        }
+        self.stream = None;
         self.atr.clear();
     }
 }
@@ -349,7 +271,7 @@ pub extern "C" fn IFDHSetProtocolParameters(
     _PTS2: u8,
     _PTS3: u8,
 ) -> ResponseCode {
-    // The client's real reader negotiates the protocol; accept whatever slotd asks.
+    // The card speaks whatever slotd asks for.
     IFD_SUCCESS
 }
 
@@ -412,7 +334,7 @@ pub extern "C" fn IFDHPowerICC(
     }
 }
 
-/// Forward one command APDU to the client's card and return its response.
+/// Forward one command APDU to the card and return its response.
 #[no_mangle]
 pub extern "C" fn IFDHTransmitToICC(
     _Lun: Dword,
@@ -426,8 +348,7 @@ pub extern "C" fn IFDHTransmitToICC(
     if RxLength.is_null() {
         return IFD_COMMUNICATION_ERROR;
     }
-    // Caller's recv-buffer capacity; forwarded so the server requests exactly
-    // this much from the card (extended responses need more than a fixed cap).
+    // Caller's recv-buffer capacity; the card is told it, as the protocol says.
     let recv_cap: u32 = unsafe { *RxLength };
     let cap = recv_cap as usize;
     let apdu: Vec<u8> = if TxLength == 0 || TxBuffer.is_null() {
@@ -490,19 +411,12 @@ pub extern "C" fn IFDHControl(
 #[no_mangle]
 pub extern "C" fn IFDHICCPresence(_Lun: Dword) -> ResponseCode {
     let mut s = state().lock().unwrap();
-    let (before, was_there) = (s.source, s.present);
-    // macrdp not listening → no card
-    let mut there = |source| {
-        s.source = source;
-        let present = with_conn(&mut s, |c| {
-            c.write_all(&[CMD_PRESENCE])?;
-            read_u8(c)
-        });
-        present == Ok(1)
-    };
-    let login = there(Source::Login);
-    let (source, present) = card_now(before, was_there, login, || there(Source::Client));
-    (s.source, s.present) = (source, present);
+    // Nobody serves a card → no card. One that takes another's place ends the
+    // connection first, so macOS hears that the old one is gone.
+    let present = with_conn(&mut s, |c| {
+        c.write_all(&[CMD_PRESENCE])?;
+        read_u8(c)
+    }) == Ok(1);
     if present {
         IFD_ICC_PRESENT
     } else {
@@ -519,26 +433,6 @@ mod tests {
         let (a, _b) = UnixStream::pair().unwrap();
         // SAFETY: getuid has no preconditions.
         assert_eq!(peer_uid(&a), Some(unsafe { libc::getuid() }));
-    }
-
-    #[test]
-    fn a_card_that_replaces_another_is_gone_first() {
-        use Source::{Client, Login};
-        assert_eq!(card_now(Client, false, false, || false), (Client, false));
-        assert_eq!(card_now(Client, false, false, || true), (Client, true));
-        assert_eq!(card_now(Client, false, true, || panic!("not asked")), (Login, true));
-        assert_eq!(card_now(Client, true, true, || panic!("not asked")), (Login, false));
-        assert_eq!(card_now(Login, true, true, || panic!("not asked")), (Login, true));
-        assert_eq!(card_now(Login, true, false, || true), (Client, false));
-        assert_eq!(card_now(Client, false, false, || true), (Client, true));
-    }
-
-    #[test]
-    fn home_of_finds_this_users_home() {
-        // SAFETY: getuid has no preconditions.
-        let me = unsafe { libc::getuid() };
-        let home = home_of(me).expect("a home directory");
-        assert_eq!(Some(home.as_os_str()), std::env::var_os("HOME").as_deref());
     }
 
     #[test]

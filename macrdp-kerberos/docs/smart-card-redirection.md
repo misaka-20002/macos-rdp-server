@@ -2,7 +2,7 @@
 
 > **This is macrdp's text for its own server**, which isn't here any more, nor are `macrdp.app`, its controller and
 > `--enable-smartcard-redirection`. Here, `server/service.sh reader` installs the reader, and needs no USB device; it is
-> for login cards. `packaging/install-ifd-handler.sh` still works from a checkout as described.
+> for login cards only: it no longer looks for `scard.sock` in a user's home, so a client's card can't be used through it.
 
 Use a smart card plugged into the connecting client from macOS apps
 (`--enable-smartcard-redirection`) — setup, the USB-trigger caveat, and the
