@@ -374,7 +374,9 @@ fn processes_have_an_owner_and_a_start() {
     let this = process(std::process::id() as i32).unwrap();
     assert_eq!(this.uids, [me; 2]);
     assert!(this.started.0 > 1_600_000_000);
-    assert_eq!(process(1).map(|launchd| launchd.uids), Some([0; 2]));
+    let launchd = process(1).unwrap();
+    assert_eq!(launchd.uids, [0; 2]);
+    assert!((1_600_000_000..=this.started.0).contains(&launchd.started.0));
     assert_eq!(process(-1), None);
 }
 

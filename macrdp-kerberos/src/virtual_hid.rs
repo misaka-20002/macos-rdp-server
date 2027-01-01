@@ -298,18 +298,31 @@ mod macos {
         }
     }
 
-    /// None if there is no such process, or macOS doesn't say.
+    /// None if there is no such process. proc_pidinfo says nothing of other people's without root.
     pub fn process(pid: i32) -> Option<Process> {
-        // SAFETY: proc_bsdinfo is plain data, which the call fills in up to its size.
-        unsafe {
-            let mut info: libc::proc_bsdinfo = std::mem::zeroed();
-            let size = size_of::<libc::proc_bsdinfo>() as i32;
-            let info_at = ptr::from_mut(&mut info).cast();
-            (libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, info_at, size) == size).then_some(Process {
-                uids: [info.pbi_uid, info.pbi_ruid],
-                started: (info.pbi_start_tvsec, info.pbi_start_tvusec),
-            })
-        }
+        // `struct kinfo_proc` of sys/sysctl.h, which libc doesn't have, and where in it things are.
+        const SIZE: usize = 648;
+        const STARTED: usize = 0;
+        const PID: usize = 40;
+        const REAL_USER: usize = 392;
+        const USER: usize = 420;
+        let mut query = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+        let mut info = [0u8; SIZE];
+        let mut size = SIZE;
+        // SAFETY: both are writable and as long as they are said to be.
+        let status = unsafe {
+            let (query_at, info_at) = (query.as_mut_ptr(), info.as_mut_ptr().cast());
+            libc::sysctl(query_at, query.len() as u32, info_at, &mut size, ptr::null_mut(), 0)
+        };
+        let number = |at: usize| info[at..at + 4].try_into().map(u32::from_ne_bytes).unwrap_or_default();
+        // Nothing comes back for one that isn't there.
+        (status == 0 && size == SIZE && number(PID) == pid as u32).then(|| Process {
+            uids: [number(USER), number(REAL_USER)],
+            started: (
+                info[STARTED..STARTED + 8].try_into().map(u64::from_ne_bytes).unwrap_or_default(),
+                number(STARTED + 8).into(),
+            ),
+        })
     }
 
     impl Drop for Device {
